@@ -15,6 +15,7 @@ import concurrent.futures
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -44,9 +45,9 @@ MODEL_ALIASES = {
         "desc": "AllenAI OLMoE 1B-7B Instruct (Q4_K_M mixed Q4_K+Q6_K, ~4.2 GB, 3-plane v3, Apache-2.0)",
     },
     "gpt-oss-20b": {
-        "url": "https://huggingface.co/unsloth/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-Q4_K_M.gguf",
-        "filename": "gpt-oss-20b-Q4_K_M.gguf",
-        "desc": "OpenAI GPT-OSS 20B (MXFP4 experts, ~11.6 GB, 3-plane MSB-MXFP4 v3, Apache-2.0)",
+        "url": "https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-MXFP4.gguf",
+        "filename": "gpt-oss-20b-MXFP4.gguf",
+        "desc": "OpenAI GPT-OSS 20B (MXFP4 experts, 12.1 GB, 1.36 GiB Spine, 100% 3-plane MSB-MXFP4, Apache-2.0)",
     },
     "qwen3-30b": {
         "url": "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
@@ -69,9 +70,17 @@ MODEL_ALIASES = {
         "desc": "Zhipu GLM-4.7-Flash 31B A3B (Q4_K_M, ~18.3 GB, 1.46 GiB Spine, 100% 3-plane v3, MIT)",
     },
     "qwen3.6-35b": {
-        "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-        "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-        "desc": "Alibaba Qwen3.6-35B-A3B (UD-Q4_K_M, ~22.1 GB, 2.38 GiB Spine, v3, Apache-2.0)",
+        "url": "https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        "filename": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+        "desc": "Alibaba Qwen3.6-35B-A3B (Q4_K_M, 22.1 GB, 1.54 GiB Spine, 100% 3-plane v3, Apache-2.0)",
+    },
+    "qwen4-35b": {
+        "urls": [
+            ("https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"),
+            ("https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"),
+            ("https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"),
+        ],
+        "desc": "Alibaba Qwen4-35B-A3B (Q4_K_M, 32.9 GB -> 3.02 GiB Spine + v4 NVMe PLE 10.73 GiB + 100% 3-plane Q4_K, Apache-2.0)",
     },
     "deepseek-coder-v2-lite": {
         "url": "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
@@ -105,14 +114,35 @@ def physical_cores() -> int:
     return max(1, (os.cpu_count() or 4) // 2)
 
 
+_SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+
+
 def spine_stem_path(gguf_path: Path) -> Path:
-    """Return path with '.spine.gguf' or '.gguf' stripped so companions map cleanly."""
+    """Return path with '.spine.gguf', '-NNNNN-of-MMMMM.gguf', or '.gguf' stripped so companions map cleanly."""
     name = gguf_path.name
     if name.endswith(".spine.gguf"):
         return gguf_path.with_name(name[:-len(".spine.gguf")])
+    m = _SPLIT_RE.match(name)
+    if m:
+        return gguf_path.with_name(m.group(1))
     if name.endswith(".gguf"):
         return gguf_path.with_name(name[:-len(".gguf")])
     return gguf_path.with_suffix("")
+
+
+def total_gguf_input_bytes(gguf_path: Path) -> int:
+    """Sum byte size of a single GGUF or all sibling shards of a split GGUF."""
+    m = _SPLIT_RE.match(gguf_path.name)
+    if not m:
+        return gguf_path.stat().st_size
+    prefix, _, total_s = m.groups()
+    total_n = int(total_s)
+    sz = 0
+    for idx in range(1, total_n + 1):
+        cand = gguf_path.with_name(f"{prefix}-{idx:05d}-of-{total_s}.gguf")
+        if cand.exists():
+            sz += cand.stat().st_size
+    return sz or gguf_path.stat().st_size
 
 
 def default_pack_path(gguf_path: Path) -> Path:
@@ -128,7 +158,7 @@ def default_pack_path(gguf_path: Path) -> Path:
 
 
 def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: bool = True,
-                  cliques: str = None, spine_out: Path = None) -> Path:
+                  cliques: str = None, spine_out: Path = None, ple_min_mb: int = None) -> Path:
     if gguf_path.name.endswith(".spine.gguf"):
         if pack_path.exists() and pack_path.stat().st_size > 4096:
             return pack_path
@@ -142,7 +172,7 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
     if not STMOE_PACK.exists():
         sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
 
-    gguf_sz = gguf_path.stat().st_size
+    gguf_sz = total_gguf_input_bytes(gguf_path)
     need_bytes = int(gguf_sz * (0.95 if (v2 or no_q2) else 1.45))
     free_bytes = shutil.disk_usage(pack_path.parent).free
     if free_bytes < need_bytes:
@@ -155,7 +185,7 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
     tmp_path = pack_path.with_suffix(".stmoe.tmp")
     print(f"[stratamoe] First-time optimization: repacking MoE experts into 4 KiB-aligned sidecar...")
     print(f"  Source : {gguf_path}")
-    print(f"  Sidecar: {pack_path} ({'v3 universal 3-plane (0% dup)' if v2 else ('Tier-H only' if no_q2 else 'Tier-H + Q2_S')})")
+    print(f"  Sidecar: {pack_path} ({'v3/v4 universal 3-plane (0% dup)' if v2 else ('Tier-H only' if no_q2 else 'Tier-H + Q2_S')})")
     cmd = [str(STMOE_PACK), "pack", str(gguf_path), str(tmp_path), "--sidecar",
            "--threads", str(physical_cores())]
     if v2:
@@ -164,6 +194,8 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
         cmd.append("--no-q2")
     if cliques:
         cmd += ["--cliques", str(cliques)]
+    if ple_min_mb is not None:
+        cmd += ["--ple-min-mb", str(ple_min_mb)]
     if spine_out is not None:
         cmd += ["--spine", str(spine_out)]
     rc = subprocess.call(cmd)
@@ -177,7 +209,8 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
 
 def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: int,
                      hobbit_tau: float, turbo_beta: float, stats: bool,
-                     audit_tau: float = 1.20, missstop: bool = True) -> dict:
+                     audit_tau: float = 1.20, missstop: bool = True,
+                     ple_cache_mb: int = 64) -> dict:
     env = os.environ.copy()
     mode_map = {
         "exact": "exact",
@@ -195,6 +228,7 @@ def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: in
     env["STRATAMOE_TURBO_BETA"] = f"{turbo_beta:.3f}"
     env["STRATAMOE_AUDIT_TAU"] = f"{audit_tau:.3f}"
     env["STRATAMOE_MISSSTOP"] = "1" if missstop else "0"
+    env["STRATAMOE_PLE_CACHE_MB"] = str(ple_cache_mb)
     env["STRATAMOE_STATS"] = "1" if stats else "0"
     ld = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"{BIN_STRATA}:{ld}" if ld else str(BIN_STRATA)
@@ -289,6 +323,7 @@ def cmd_pack(args):
         v2=use_v2,
         cliques=args.cliques,
         spine_out=(spine_out if args.spine else None),
+        ple_min_mb=args.ple_min_mb,
     )
 
 
@@ -394,7 +429,11 @@ def cmd_pull(args):
 
     if target in MODEL_ALIASES:
         spec = MODEL_ALIASES[target]
-        download_url_zero_bloat(spec["url"], out_dir / spec["filename"], spec["desc"])
+        if "urls" in spec:
+            for u, fn in spec["urls"]:
+                download_url_zero_bloat(u, out_dir / fn, f"{spec['desc']} :: {fn}")
+        else:
+            download_url_zero_bloat(spec["url"], out_dir / spec["filename"], spec["desc"])
         return
 
     if target.startswith("http://") or target.startswith("https://"):
@@ -405,6 +444,16 @@ def cmd_pull(args):
     if ":" in target and "/" in target.split(":", 1)[0]:
         repo, path_in_repo = target.split(":", 1)
         fname = path_in_repo.rstrip("/").split("/")[-1]
+        m = _SPLIT_RE.match(fname)
+        if m:
+            prefix, _, total_s = m.groups()
+            total_n = int(total_s)
+            parent_rel = path_in_repo[:len(path_in_repo) - len(fname)]
+            for idx in range(1, total_n + 1):
+                s_fn = f"{prefix}-{idx:05d}-of-{total_s}.gguf"
+                s_url = f"https://huggingface.co/{repo}/resolve/main/{parent_rel}{s_fn}"
+                download_url_zero_bloat(s_url, out_dir / s_fn, f"Hugging Face {repo} :: {parent_rel}{s_fn} (shard {idx}/{total_n})")
+            return
         url = f"https://huggingface.co/{repo}/resolve/main/{path_in_repo}"
         download_url_zero_bloat(url, out_dir / fname, f"Hugging Face {repo} :: {path_in_repo}")
         return
@@ -508,7 +557,8 @@ def launch_llama(binary_name: str, args, extra_args: list):
     threads = args.threads or physical_cores()
     env = build_strata_env(pack_path, args.preset, args.cache, args.reserve,
                            args.hobbit_tau, args.turbo_beta, not args.no_stats,
-                           audit_tau=args.audit_tau, missstop=not args.no_missstop)
+                           audit_tau=args.audit_tau, missstop=not args.no_missstop,
+                           ple_cache_mb=args.ple_cache_mb)
 
     cmd = [
         str(bin_path),
@@ -597,6 +647,7 @@ def add_common_runtime_args(p):
     p.add_argument("--preset", choices=["exact", "bitaudit", "adaptive", "balanced", "hobbit", "turbo"], default="bitaudit",
                    help="exact=100%% lossless 4b; bitaudit=margin-certified 2.5-3b; adaptive=max-speed survival 2.5-3b")
     p.add_argument("--cache", default="auto", help="Hot-expert RAM cache in MiB or 'auto' (default: auto)")
+    p.add_argument("--ple-cache-mb", type=int, default=64, help="Bounded 4 KiB page cache in MiB for v4 offloaded PLE/Engram tables (default: 64)")
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
     p.add_argument("--ctx", type=int, default=8192, help="Context window tokens (default: 8192)")
     p.add_argument("--threads", type=int, default=None, help="CPU threads (default: physical core count)")
@@ -632,6 +683,7 @@ def main():
     p_pack.add_argument("--spine", action="store_true", help="Also emit zero-duplication .spine.gguf (for 1x-size disk / HF publishing)")
     p_pack.add_argument("--spine-only", action="store_true", help="Only extract zero-duplication .spine.gguf (keeps existing .v2.stmoe)")
     p_pack.add_argument("--spine-out", default=None, help="Custom output path for .spine.gguf")
+    p_pack.add_argument("--ple-min-mb", type=int, default=None, help="Offload per_layer_token_embd.weight >= N MiB to v4 Zone 3 (default: 256)")
     p_pack.add_argument("--no-q2", action="store_true", help="Omit Tier-L Q2_S shadow arena (legacy v1 only)")
     p_pack.add_argument("--force", action="store_true", help="Overwrite existing .stmoe / .spine.gguf")
 

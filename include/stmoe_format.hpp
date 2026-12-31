@@ -65,6 +65,8 @@ enum class ArchType : uint32_t {
     OLMOE        = 6,
     DEEPSEEK_MOE = 7,
     MIXTRAL_MOE  = 8,
+    QWEN4_EXP    = 9,
+    DEEPSEEK4    = 10,
 };
 
 // Per-role tensor layout inside an expert record (v3)
@@ -154,7 +156,17 @@ struct alignas(64) StmoeHeader {
     uint64_t layer_desc_offset;    // 4 KiB-aligned offset of LayerExpertDesc[n_layers] (0 in v1/v2)
     uint64_t layer_desc_bytes;     // n_layers * sizeof(LayerExpertDesc) (0 in v1/v2)
 
-    uint8_t reserved[4096 - 128 - 256 - 16]; // Padded cleanly to 4 KiB
+    // v4 extension fields: NVMe-offloaded sparse PLE / Engram lookup table ("per_layer_token_embd.weight")
+    // Zero in all existing v1/v2/v3 packs -> 100% backwards-compatible!
+    uint64_t ple_offset;           // 4 KiB-aligned file offset of raw per_layer_token_embd.weight blob
+    uint64_t ple_bytes;            // Exact byte size of per_layer_token_embd.weight (0 if absent)
+    uint64_t ple_n_rows;           // Number of rows ne[1] (e.g. 160,003,584 for Qwen4-35B-A3B)
+    uint32_t ple_row_elems;        // Elements per row ne[0] (e.g. 128 for Qwen4, 256 for DeepSeek-V4.1)
+    uint32_t ple_row_bytes;        // Byte stride per row (e.g. 72 B for 128 IQ4_NL)
+    uint32_t ple_ggml_type;        // GGML type ID (e.g. 20 = IQ4_NL, 2 = Q4_0, 30 = BF16, 8 = Q8_0)
+    uint32_t ple_pad;
+
+    uint8_t reserved[4096 - 128 - 256 - 16 - 40]; // Padded cleanly to 4 KiB
 };
 
 static_assert(sizeof(StmoeHeader) <= 4096, "StmoeHeader must fit inside 4 KiB");
@@ -174,6 +186,11 @@ static constexpr uint32_t FLAG_K_EQ_V_GLOBAL       = 1u << 2;
 static constexpr uint32_t FLAG_BITPLANE_V2         = 1u << 3; // Uses progressive 3-plane bitplanes (v2 or v3)
 static constexpr uint32_t FLAG_CLIQUE_ORDERED      = 1u << 4; // lba_map_ uses co-activation clique disk ordering
 static constexpr uint32_t FLAG_PER_LAYER_DESC      = 1u << 5; // v3 per-layer/per-role LayerExpertDesc table present
+static constexpr uint32_t FLAG_HAS_PLE_TABLE       = 1u << 6; // v4 NVMe-offloaded per_layer_token_embd.weight zone
+
+inline bool has_ple_table(const StmoeHeader& h) {
+    return ((h.flags & FLAG_HAS_PLE_TABLE) != 0) && h.ple_bytes > 0 && h.ple_row_bytes > 0 && h.ple_n_rows > 0;
+}
 
 inline bool is_v3_universal(const StmoeHeader& h) {
     return (h.version >= STMOE_VERSION_V3) && ((h.flags & FLAG_PER_LAYER_DESC) != 0);

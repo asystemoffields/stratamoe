@@ -117,7 +117,7 @@ static const char* ggml_type_name_str(uint32_t t) {
         case 14: return "Q6_K"; case 15: return "Q8_K"; case 16: return "IQ2_XXS"; case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS"; case 19: return "IQ1_S"; case 20: return "IQ4_NL"; case 21: return "IQ3_S";
         case 22: return "IQ2_S"; case 23: return "IQ4_XS"; case 29: return "IQ1_M"; case 30: return "BF16";
-        case 34: return "TQ1_0"; case 35: return "TQ2_0"; case 39: return "MXFP4";
+        case 34: return "TQ1_0"; case 35: return "TQ2_0"; case 39: return "MXFP4"; case 43: return "F8_E4M3";
         default: return "RAW";
     }
 }
@@ -156,6 +156,7 @@ static uint64_t ggml_exact_nbytes(uint32_t ttype, uint64_t nel) {
         case 34: return (nel / 256) * 54;             // TQ1_0
         case 35: return (nel / 256) * 66;             // TQ2_0
         case 39: return (nel / 32) * 17;              // MXFP4
+        case 43: return nel * 1;                      // F8_E4M3
         default: return 0; // Fall back to offset delta
     }
 }
@@ -412,16 +413,20 @@ static bool is_routed_expert_tensor(const std::string& name, uint32_t& out_layer
     return false;
 }
 
+static bool is_offloaded_ple_tensor(const GgufTensor& t, uint64_t ple_min_bytes) {
+    return (t.name == "per_layer_token_embd.weight") && (t.dims.size() >= 2) && (t.nbytes >= ple_min_bytes);
+}
+
 // ============================================================================
-// Zero-Duplication .spine.gguf Writer (Strips Routed Expert Weights to 0 Bytes!)
+// Zero-Duplication .spine.gguf Writer (Strips Routed Experts + Offloaded PLE!)
 // ============================================================================
 static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel& gm,
-                             const std::string& out_spine_path) {
+                             const std::string& out_spine_path, uint64_t ple_min_bytes) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<const GgufTensor*> spine_tensors;
     std::vector<const GgufTensor*> expert_tensors;
     spine_tensors.reserve(gm.tensors.size());
-    uint64_t spine_bytes = 0, expert_bytes = 0;
+    uint64_t spine_bytes = 0, expert_bytes = 0, ple_bytes = 0;
 
     for (const auto& t : gm.tensors) {
         uint32_t L = 0;
@@ -429,6 +434,9 @@ static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel&
         if (is_routed_expert_tensor(t.name, L, kind)) {
             expert_tensors.push_back(&t);
             expert_bytes += t.nbytes;
+        } else if (is_offloaded_ple_tensor(t, ple_min_bytes)) {
+            expert_tensors.push_back(&t);
+            ple_bytes += t.nbytes;
         } else {
             spine_tensors.push_back(&t);
             spine_bytes += t.nbytes;
@@ -532,29 +540,34 @@ static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel&
     printf("[stmoe_pack] Wrote zero-dup Spine GGUF: %s\n", out_spine_path.c_str());
     printf("  Spine tensors : %zu (%.2f GiB on disk, in %.1fs)\n",
            spine_tensors.size(), out_size / (1024.0 * 1024.0 * 1024.0), dt);
-    printf("  Stripped exps : %zu (%.2f GiB omitted -> stored only in .v2.stmoe)\n",
-           expert_tensors.size(), expert_bytes / (1024.0 * 1024.0 * 1024.0));
+    if (ple_bytes > 0) {
+        printf("  Stripped exps : %zu (%.2f GiB experts + %.2f GiB PLE/Engram -> stored only in .v2.stmoe)\n",
+               expert_tensors.size(), expert_bytes / 1073741824.0, ple_bytes / 1073741824.0);
+    } else {
+        printf("  Stripped exps : %zu (%.2f GiB omitted -> stored only in .v2.stmoe)\n",
+               expert_tensors.size(), expert_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
     return true;
 }
 
-static int cmd_spine_gguf(const std::string& in_path, const std::string& out_spine_path) {
+static int cmd_spine_gguf(const std::string& in_path, const std::string& out_spine_path, uint64_t ple_min_bytes) {
     std::vector<int> shard_fds;
     auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
     GgufModel gm;
     if (!open_gguf_all_shards(in_path, shard_fds, gm)) { close_shards(); return 1; }
-    bool ok = write_spine_gguf(shard_fds, gm, out_spine_path);
+    bool ok = write_spine_gguf(shard_fds, gm, out_spine_path, ple_min_bytes);
     for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close_shards();
     return ok ? 0 : 1;
 }
 
 // ============================================================================
-// Mode 1: High-Speed Single-Pass Universal GGUF -> .stmoe (v1 / v2 / v3) Repacker
+// Mode 1: High-Speed Single-Pass Universal GGUF -> .stmoe (v1 / v2 / v3 / v4 PLE) Repacker
 // ============================================================================
 static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path,
                          bool build_q2, bool sidecar, bool v2_bitplane, bool force_v3,
                          const std::string& cliques_path, const std::string& spine_out_path,
-                         int n_threads) {
+                         int n_threads, uint64_t ple_min_bytes) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<int> shard_fds;
     auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
@@ -577,9 +590,11 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     else if (arch == "qwen3next") hdr.arch = (uint32_t)ArchType::QWEN3_NEXT;
     else if (arch == "gpt-oss")   hdr.arch = (uint32_t)ArchType::GPT_OSS;
     else if (arch == "olmoe")     hdr.arch = (uint32_t)ArchType::OLMOE;
-    else if (arch == "deepseek2") hdr.arch = (uint32_t)ArchType::DEEPSEEK_MOE;
-    else if (arch == "llama")     hdr.arch = (uint32_t)ArchType::MIXTRAL_MOE;
-    else                          hdr.arch = (uint32_t)ArchType::GENERIC_MOE;
+    else if (arch == "deepseek2")  hdr.arch = (uint32_t)ArchType::DEEPSEEK_MOE;
+    else if (arch == "deepseek4" || arch == "deepseek41") hdr.arch = (uint32_t)ArchType::DEEPSEEK4;
+    else if (arch == "qwen4exp")   hdr.arch = (uint32_t)ArchType::QWEN4_EXP;
+    else if (arch == "llama")      hdr.arch = (uint32_t)ArchType::MIXTRAL_MOE;
+    else                           hdr.arch = (uint32_t)ArchType::GENERIC_MOE;
     hdr.flags = (arch == "gemma4" ? (FLAG_PARALLEL_SHARED_MLP | FLAG_K_EQ_V_GLOBAL) : 0);
 
     hdr.n_layers           = get_m("block_count", 30);
@@ -597,6 +612,7 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
              gm.meta_str.count("general.name") ? gm.meta_str["general.name"].c_str() : arch.c_str());
 
     std::vector<const GgufTensor*> spine_tensors;
+    const GgufTensor* ple_tensor = nullptr;
     struct LayerExpRefs {
         const GgufTensor* gate_up = nullptr;
         const GgufTensor* gate    = nullptr;
@@ -616,6 +632,8 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
             else if (kind == "ffn_gate_exps.weight") lexps[L].gate    = &t;
             else if (kind == "ffn_up_exps.weight")   lexps[L].up      = &t;
             else if (kind == "ffn_down_exps.weight") lexps[L].down    = &t;
+        } else if (is_offloaded_ple_tensor(t, ple_min_bytes)) {
+            ple_tensor = &t;
         } else {
             spine_tensors.push_back(&t);
         }
@@ -849,6 +867,18 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     hdr.tier_l_total_bytes = can_q2 ? (total_exps * hdr.tier_l_record_bytes) : 0;
 
     uint64_t final_size = hdr.tier_l_offset + hdr.tier_l_total_bytes;
+
+    // Optional Zone 3: NVMe-offloaded sparse PLE / Engram lookup table ("per_layer_token_embd.weight")
+    if (ple_tensor && ple_tensor->dims.size() >= 2 && ple_tensor->dims[1] > 0) {
+        hdr.ple_offset    = align_up(final_size, STMOE_ALIGN);
+        hdr.ple_bytes     = ple_tensor->nbytes;
+        hdr.ple_n_rows    = ple_tensor->dims[1];
+        hdr.ple_row_elems = (uint32_t)ple_tensor->dims[0];
+        hdr.ple_row_bytes = (uint32_t)(ple_tensor->nbytes / ple_tensor->dims[1]);
+        hdr.ple_ggml_type = ple_tensor->ttype;
+        hdr.flags        |= FLAG_HAS_PLE_TABLE;
+        final_size        = align_up(hdr.ple_offset + hdr.ple_bytes, STMOE_ALIGN);
+    }
 
     // Optional Co-Activation Clique ordering (CLIQ0001)
     std::vector<uint16_t> lba_map((size_t)total_exps);
@@ -1124,12 +1154,44 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
         }
     }
 
+    // 4. Stream Zone 3: PLE / Engram sparse table verbatim (4 KiB-aligned, zero OS cache bloat!)
+    if (ple_tensor && has_ple_table(hdr)) {
+        auto tp0 = std::chrono::steady_clock::now();
+        printf("[stmoe_pack] Streaming PLE/Engram table '%s' (%llu rows x %u elems, %s, %.2f GiB) -> Zone 3...\n",
+               ple_tensor->name.c_str(), (unsigned long long)hdr.ple_n_rows, hdr.ple_row_elems,
+               ggml_type_name_str(hdr.ple_ggml_type), hdr.ple_bytes / 1073741824.0);
+        fflush(stdout);
+        std::vector<uint8_t> ple_buf(16ULL * 1024 * 1024);
+        int sfd = shard_fds[ple_tensor->shard_idx];
+        uint64_t src_off = ple_tensor->shard_data_offset + ple_tensor->rel_offset;
+        uint64_t dst_off = hdr.ple_offset;
+        uint64_t rem = hdr.ple_bytes;
+        uint64_t since_sync = 0;
+        while (rem > 0) {
+            size_t chunk = (size_t)std::min<uint64_t>(rem, ple_buf.size());
+            if (!pread_all(sfd, ple_buf.data(), chunk, src_off)) { ::close(ofd); close_shards(); return 1; }
+            if (!pwrite_all(ofd, ple_buf.data(), chunk, dst_off)) { ::close(ofd); close_shards(); return 1; }
+            src_off += chunk;
+            dst_off += chunk;
+            rem -= chunk;
+            since_sync += chunk;
+            if (since_sync >= 128ULL * 1024 * 1024) {
+                fdatasync(ofd);
+                posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+                posix_fadvise(sfd, 0, 0, POSIX_FADV_DONTNEED);
+                since_sync = 0;
+            }
+        }
+        double dp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        printf("  PLE/Engram Zone 3 written (%.2f GiB in %.1fs)\n", hdr.ple_bytes / 1073741824.0, dp);
+    }
+
     fsync(ofd);
     posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(ofd);
 
     if (!spine_out_path.empty()) {
-        if (!write_spine_gguf(shard_fds, gm, spine_out_path)) {
+        if (!write_spine_gguf(shard_fds, gm, spine_out_path, ple_min_bytes)) {
             close_shards();
             return 1;
         }
@@ -1331,6 +1393,7 @@ int main(int argc, char** argv) {
     std::string cliques_path;
     std::string spine_out_path;
     uint32_t layers = 30;
+    uint64_t ple_min_bytes = 256ULL * 1024 * 1024; // Auto-offload PLE/Engram tables >= 256 MiB
     int threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--no-q2") == 0) build_q2 = false;
@@ -1339,11 +1402,12 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--v3") == 0) { v2_bitplane = true; force_v3 = true; }
         else if (strcmp(argv[i], "--cliques") == 0 && i + 1 < argc) cliques_path = argv[++i];
         else if (strcmp(argv[i], "--spine") == 0 && i + 1 < argc) spine_out_path = argv[++i];
+        else if (strcmp(argv[i], "--ple-min-mb") == 0 && i + 1 < argc) ple_min_bytes = (uint64_t)atoll(argv[++i]) * 1024ULL * 1024ULL;
         else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layers = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
-    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, v2_bitplane, force_v3, cliques_path, spine_out_path, threads);
-    if (mode == "spine" && argc >= 4) return cmd_spine_gguf(argv[2], argv[3]);
+    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, v2_bitplane, force_v3, cliques_path, spine_out_path, threads, ple_min_bytes);
+    if (mode == "spine" && argc >= 4) return cmd_spine_gguf(argv[2], argv[3], ple_min_bytes);
     if (mode == "gen-gemma4-26b" && argc >= 3) return cmd_gen_gemma4_26b(argv[2], build_q2, layers);
     fprintf(stderr, "Invalid arguments\n");
     return 1;

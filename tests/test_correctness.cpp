@@ -821,6 +821,174 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
            max_err_q4k, max_err_q6k, max_err_mx);
 }
 
+// ============================================================================
+// TEST 7: StrataMoE v4 NVMe PLE/Engram Zone 3 + 0-Tensor Split Shard + Page Straddle
+// ============================================================================
+static void test_v4_ple_engram_offload(const std::string& pack_bin, const std::string& tmp_dir) {
+    printf("[TEST 7] StrataMoE v4 PLE/Engram Zone 3 + 0-Tensor Split Shard + O_DIRECT Page-Straddle...\n");
+    std::mt19937 rng(777);
+    const uint32_t NL = 2, NE = 4, H = 256, M = 256;
+    const size_t SZ_Q4K = (size_t)(H * M / 256) * sizeof(BlockQ4_K);
+    const uint64_t PLE_COLS = 128; // Qwen4-35B-A3B exact head_dim!
+    const uint64_t PLE_ROWS = 200; // 200 * 72 B = 14,400 B (3.52 4K pages -> multiple 4K straddles + mid-page EOF!)
+    const uint32_t PLE_ROW_B = (uint32_t)((PLE_COLS / 32) * 18); // IQ4_NL = 72 B/row
+
+    std::vector<uint8_t> dense0(H * 4);
+    std::vector<uint8_t> l1_g(NE * SZ_Q4K), l1_u(NE * SZ_Q4K), l1_d(NE * SZ_Q4K);
+    std::vector<uint8_t> ple_data((size_t)(PLE_ROWS * PLE_ROW_B));
+    for (auto* v : {&dense0, &l1_g, &l1_u, &l1_d, &ple_data})
+        for (auto& b : *v) b = (uint8_t)(rng() & 0xFF);
+
+    std::string sh1 = tmp_dir + "/v4_ple-00001-of-00002.gguf";
+    std::string sh2 = tmp_dir + "/v4_ple-00002-of-00002.gguf";
+    std::string stmoe_v4 = tmp_dir + "/v4_ple.v2.stmoe";
+    std::string spine_v4 = tmp_dir + "/v4_ple.spine.gguf";
+
+    // Shard 1: 0-tensor metadata-only shard (mirrors ggml-org/Qwen4-35B-A3B-GGUF shard 1!)
+    {
+        FILE* f = fopen(sh1.c_str(), "wb");
+        assert(f != nullptr);
+        auto w_u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+        auto w_u64 = [&](uint64_t v) { fwrite(&v, 8, 1, f); };
+        auto w_str = [&](const std::string& s) { w_u64(s.size()); fwrite(s.data(), 1, s.size(), f); };
+        auto w_kv_u32 = [&](const std::string& k, uint32_t v) { w_str(k); w_u32(4); w_u32(v); };
+        auto w_kv_str = [&](const std::string& k, const std::string& v) { w_str(k); w_u32(8); w_str(v); };
+        fwrite("GGUF", 1, 4, f);
+        w_u32(3); w_u64(0); w_u64(7);
+        w_kv_u32("split.no", 0);
+        w_kv_u32("split.count", 2);
+        w_kv_str("general.architecture", "qwen4exp");
+        w_kv_u32("qwen4exp.block_count", NL);
+        w_kv_u32("qwen4exp.embedding_length", H);
+        w_kv_u32("qwen4exp.expert_count", NE);
+        w_kv_u32("qwen4exp.expert_used_count", 2);
+        long pos = ftell(f);
+        long pad = (long)align_up((uint64_t)pos, 32) - pos;
+        if (pad > 0) { std::vector<uint8_t> z(pad, 0); fwrite(z.data(), 1, pad, f); }
+        fclose(f);
+    }
+    // Shard 2: Dense Spine + Routed Experts + IQ4_NL per_layer_token_embd.weight
+    {
+        FILE* f = fopen(sh2.c_str(), "wb");
+        assert(f != nullptr);
+        auto w_u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+        auto w_u64 = [&](uint64_t v) { fwrite(&v, 8, 1, f); };
+        auto w_str = [&](const std::string& s) { w_u64(s.size()); fwrite(s.data(), 1, s.size(), f); };
+        auto w_kv_u32 = [&](const std::string& k, uint32_t v) { w_str(k); w_u32(4); w_u32(v); };
+        fwrite("GGUF", 1, 4, f);
+        w_u32(3); w_u64(5); w_u64(2);
+        w_kv_u32("split.no", 1);
+        w_kv_u32("split.count", 2);
+
+        uint64_t off = 0;
+        w_str("blk.0.ffn_gate.weight"); w_u32(1); w_u64(H); w_u32(0); w_u64(off);
+        off = align_up(off + dense0.size(), 32);
+        w_str("per_layer_token_embd.weight"); w_u32(2); w_u64(PLE_COLS); w_u64(PLE_ROWS); w_u32(20); w_u64(off);
+        off = align_up(off + ple_data.size(), 32);
+        auto w_t3 = [&](const std::string& n, uint64_t sz) {
+            w_str(n); w_u32(3); w_u64(H); w_u64(M); w_u64(NE); w_u32(12); w_u64(off);
+            off = align_up(off + sz, 32);
+        };
+        w_t3("blk.1.ffn_gate_exps.weight", l1_g.size());
+        w_t3("blk.1.ffn_up_exps.weight",   l1_u.size());
+        w_t3("blk.1.ffn_down_exps.weight", l1_d.size());
+
+        long pos = ftell(f);
+        long pad = (long)align_up((uint64_t)pos, 32) - pos;
+        if (pad > 0) { std::vector<uint8_t> z(pad, 0); fwrite(z.data(), 1, pad, f); }
+        auto w_al = [&](const std::vector<uint8_t>& d) {
+            fwrite(d.data(), 1, d.size(), f);
+            size_t pd = (size_t)(align_up(d.size(), 32) - d.size());
+            if (pd > 0) { std::vector<uint8_t> zz(pd, 0); fwrite(zz.data(), 1, pd, f); }
+        };
+        w_al(dense0); w_al(ple_data); w_al(l1_g); w_al(l1_u); w_al(l1_d);
+        fclose(f);
+    }
+
+    std::string cmd = pack_bin + " pack " + sh1 + " " + stmoe_v4 +
+                      " --v2 --sidecar --ple-min-mb 0 --spine " + spine_v4;
+    assert(system(cmd.c_str()) == 0);
+
+    // Verify 4 KiB-aligned container & Zone 3 header fields
+    struct stat st_pk, st_sp, st_sh2;
+    assert(::stat(stmoe_v4.c_str(), &st_pk) == 0);
+    assert(::stat(spine_v4.c_str(), &st_sp) == 0);
+    assert(::stat(sh2.c_str(), &st_sh2) == 0);
+    assert((st_pk.st_size % 4096) == 0);
+    assert(st_sp.st_size < st_sh2.st_size / 3);
+
+    DirectIoEngine io;
+    assert(io.open_file(stmoe_v4.c_str(), 64));
+    void* hbuf = nullptr;
+    assert(posix_memalign(&hbuf, 4096, 4096) == 0);
+    assert(io.read_sync(0, hbuf, 4096));
+    StmoeHeader hdr; memcpy(&hdr, hbuf, sizeof(hdr)); free(hbuf);
+
+    assert(hdr.arch == (uint32_t)ArchType::QWEN4_EXP);
+    assert(has_ple_table(hdr));
+    assert((hdr.ple_offset % 4096) == 0);
+    assert(hdr.ple_bytes == ple_data.size());
+    assert(hdr.ple_n_rows == PLE_ROWS);
+    assert(hdr.ple_row_elems == PLE_COLS);
+    assert(hdr.ple_row_bytes == PLE_ROW_B);
+    assert(hdr.ple_ggml_type == 20); // IQ4_NL
+
+    // Read every single row via 4 KiB O_DIRECT pages, reconstructing 4 KiB page-straddling rows
+    uint64_t n_pages = (hdr.ple_bytes + 4095ULL) / 4096ULL;
+    void* pmem = nullptr;
+    assert(posix_memalign(&pmem, 4096, (size_t)n_pages * 4096ULL) == 0);
+    std::vector<IoRequest> reqs;
+    for (uint64_t pg = 0; pg < n_pages; ++pg) {
+        IoRequest r{};
+        r.file_offset = hdr.ple_offset + pg * 4096ULL;
+        r.length      = 4096;
+        r.dst_buf     = (uint8_t*)pmem + pg * 4096ULL;
+        r.tag         = pg;
+        reqs.push_back(r);
+    }
+    io.enqueue_batch_sorted(reqs);
+    uint32_t done = 0;
+    std::vector<IoCompletion> cq;
+    while (done < n_pages) {
+        cq.clear();
+        io.wait_and_reap(1, cq);
+        for (const auto& c : cq) { assert(c.result == 4096); done++; }
+    }
+    int straddles = 0;
+    uint8_t row_tmp[128];
+    for (uint64_t r = 0; r < PLE_ROWS; ++r) {
+        uint64_t boff = r * PLE_ROW_B;
+        uint64_t pg0  = boff >> 12;
+        uint32_t inpg = (uint32_t)(boff & 4095ULL);
+        uint32_t l0   = std::min<uint32_t>(PLE_ROW_B, 4096u - inpg);
+        uint32_t l1   = PLE_ROW_B - l0;
+        memcpy(row_tmp, (uint8_t*)pmem + pg0 * 4096ULL + inpg, l0);
+        if (l1 > 0) {
+            memcpy(row_tmp + l0, (uint8_t*)pmem + (pg0 + 1) * 4096ULL, l1);
+            straddles++;
+        }
+        assert(memcmp(row_tmp, ple_data.data() + boff, PLE_ROW_B) == 0);
+    }
+    assert(straddles >= 3);
+    free(pmem);
+
+    // Verify .spine.gguf retains dense0 & stratamoe.spine_only, strips split.count & PLE payload
+    FILE* sf = fopen(spine_v4.c_str(), "rb");
+    assert(sf != nullptr);
+    std::vector<uint8_t> sbuf((size_t)st_sp.st_size);
+    assert(fread(sbuf.data(), 1, sbuf.size(), sf) == sbuf.size());
+    fclose(sf);
+    const char* tag_sp = "stratamoe.spine_only";
+    const char* tag_sc = "split.count";
+    assert(std::search(sbuf.begin(), sbuf.end(), tag_sp, tag_sp + strlen(tag_sp)) != sbuf.end());
+    assert(std::search(sbuf.begin(), sbuf.end(), tag_sc, tag_sc + strlen(tag_sc)) == sbuf.end());
+    assert(std::search(sbuf.begin(), sbuf.end(), dense0.begin(), dense0.end()) != sbuf.end());
+    assert(std::search(sbuf.begin(), sbuf.end(), ple_data.begin(), ple_data.begin() + 64) == sbuf.end());
+
+    printf("  0-tensor split shard + %llu IQ4_NL PLE rows (%d 4K straddles, 100%% O_DIRECT exact) + stripped .spine.gguf -> PASS!\n",
+           (unsigned long long)PLE_ROWS, straddles);
+}
+
 int main(int argc, char** argv) {
     std::string pack_bin = (argc > 1) ? argv[1] : "./bin/stmoe_pack";
     std::string tmp_dir  = (argc > 2) ? argv[2] : ".test_tmp";
@@ -830,6 +998,7 @@ int main(int argc, char** argv) {
     test_gguf_repack_and_iouring(pack_bin, tmp_dir);
     test_bitplane_dual_pool_cache();
     test_universal_v3_and_multiquant_kernels(pack_bin, tmp_dir);
+    test_v4_ple_engram_offload(pack_bin, tmp_dir);
     printf("\nALL STRATAMOE CORRECTNESS TESTS PASSED!\n");
     return 0;
 }

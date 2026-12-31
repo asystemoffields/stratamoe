@@ -294,10 +294,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..1bd5a84
+index 0000000..d05f1af
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2322 @@
+@@ -0,0 +1,2742 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -371,6 +371,7 @@ index 0000000..1bd5a84
 +    float bp3_thresh        = 0.135f;// Survival-weighted energy threshold for b=3 (16.78 dB)
 +    float base_ratio        = -1.0f; // -1 = auto (0.556 exact, 0.72 bitaudit/adaptive)
 +    int   mtp_reserve_mb    = 0;     // Extra RAM reserved upfront when MTP drafter loads after target warmup
++    int   ple_cache_mb      = 64;    // Bounded user-space 4 KiB page cache for offloaded PLE/Engram tables
 +    bool  missstop_enabled  = true;
 +    bool  print_stats       = false;
 +};
@@ -561,6 +562,284 @@ index 0000000..1bd5a84
 +}
 +
 +// ============================================================================
++// StrataPleEngine: Bounded 4-Way Set-Associative 4 KiB O_DIRECT + io_uring
++// Page Cache for NVMe-Offloaded PLE / Engram Tables (per_layer_token_embd.weight)
++// Unlocks Qwen4-35B-A3B (10.7 GiB PLE -> 64 MiB), DeepSeek-V4.1 (195 GiB -> 64 MiB)!
++// ============================================================================
++class StrataPleEngine {
++public:
++    static constexpr size_t PAGE_SIZE       = 4096;
++    static constexpr size_t WAYS            = 4;
++    static constexpr size_t MAX_CHUNK_ROWS  = 128;
++    static constexpr size_t MAX_CHUNK_PAGES = 256; // <= 2 pages per row (for row_bytes <= 4096)
++    static constexpr size_t DEDUP_SIZE      = 512; // Power-of-2 open-addressed intra-chunk page dedup
++    static constexpr uint64_t INVALID_PAGE  = ~0ULL;
++
++    struct PleRowRef {
++        const uint8_t * p0   = nullptr; // First page pointer (already offset by in-page byte offset)
++        const uint8_t * p1   = nullptr; // Second page pointer (offset 0) if straddling 4 KiB boundary
++        uint32_t        len0 = 0;       // Bytes in first page
++        uint32_t        len1 = 0;       // Bytes in second page (0 if non-straddling)
++    };
++
++    StrataPleEngine() = default;
++    ~StrataPleEngine() { destroy(); }
++
++    StrataPleEngine(const StrataPleEngine &) = delete;
++    StrataPleEngine & operator=(const StrataPleEngine &) = delete;
++
++    bool init(const char * pack_path, const StmoeHeader & hdr, int cache_mb) {
++        destroy();
++        if (!has_ple_table(hdr)) return false;
++        if (hdr.ple_row_bytes == 0 || hdr.ple_row_bytes > PAGE_SIZE) {
++            fprintf(stderr, "[StrataMoE v4 PLE] Unsupported row_bytes=%u (must be 1..4096)\n", hdr.ple_row_bytes);
++            return false;
++        }
++        if (!io_.open_file(pack_path, 256)) {
++            fprintf(stderr, "[StrataMoE v4 PLE] Failed to open O_DIRECT io_uring on '%s'\n", pack_path);
++            return false;
++        }
++
++        ple_offset_  = hdr.ple_offset;
++        ple_bytes_   = hdr.ple_bytes;
++        n_rows_      = hdr.ple_n_rows;
++        row_elems_   = hdr.ple_row_elems;
++        row_bytes_   = hdr.ple_row_bytes;
++        ggml_type_   = hdr.ple_ggml_type;
++        total_pages_ = (ple_bytes_ + PAGE_SIZE - 1ULL) / PAGE_SIZE;
++
++        int clamped_mb = std::max(4, std::min(512, cache_mb > 0 ? cache_mb : 64));
++        size_t target_pages = (size_t)clamped_mb * (1024ULL * 1024ULL / PAGE_SIZE);
++        size_t raw_sets = std::max<size_t>(16, target_pages / WAYS);
++        n_sets_ = 1;
++        while ((n_sets_ << 1) <= raw_sets) n_sets_ <<= 1;
++        set_mask_ = n_sets_ - 1;
++        n_slots_  = n_sets_ * WAYS;
++        cache_bytes_ = n_slots_ * PAGE_SIZE;
++
++        void * cm = mmap(nullptr, cache_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (cm == MAP_FAILED) {
++            io_.close_all();
++            return false;
++        }
++        cache_mem_ = (uint8_t *)cm;
++
++        void * sm = nullptr;
++        if (posix_memalign(&sm, PAGE_SIZE, MAX_CHUNK_PAGES * PAGE_SIZE) != 0) {
++            munmap(cache_mem_, cache_bytes_);
++            cache_mem_ = nullptr;
++            io_.close_all();
++            return false;
++        }
++        scratch_mem_ = (uint8_t *)sm;
++
++        tags_.assign(n_slots_, INVALID_PAGE);
++        ticks_.assign(n_slots_, 0);
++        pending_misses_.reserve(MAX_CHUNK_PAGES);
++        io_reqs_.reserve(MAX_CHUNK_PAGES);
++        cq_tmp_.reserve(MAX_CHUNK_PAGES);
++        memset(dedup_gen_, 0, sizeof(dedup_gen_));
++        cur_dedup_gen_ = 0;
++
++        enabled_ = true;
++        return true;
++    }
++
++    void destroy() {
++        io_.close_all();
++        if (cache_mem_) { munmap(cache_mem_, cache_bytes_); cache_mem_ = nullptr; }
++        if (scratch_mem_) { free(scratch_mem_); scratch_mem_ = nullptr; }
++        tags_.clear();
++        ticks_.clear();
++        enabled_ = false;
++    }
++
++    bool     enabled()   const { return enabled_; }
++    size_t   cache_mib() const { return cache_bytes_ / (1024ULL * 1024ULL); }
++    uint64_t hits()      const { return hits_; }
++    uint64_t misses()    const { return misses_; }
++    double   io_ms()     const { return io_ms_; }
++    uint64_t n_rows()    const { return n_rows_; }
++    uint32_t row_elems() const { return row_elems_; }
++    uint32_t row_bytes() const { return row_bytes_; }
++    uint32_t ggml_type() const { return ggml_type_; }
++
++    int32_t *         chunk_ids_buf()           { return chunk_ids_; }
++    const PleRowRef & chunk_ref(size_t k) const { return chunk_refs_[k]; }
++
++    // Phase 1 (Thread 0 ONLY): Resolve cache hits without modifying cache_mem_, and fetch all unique
++    // missed 4 KiB pages into scratch_mem_ in a single elevator-sorted io_uring O_DIRECT batch.
++    void prepare_chunk(size_t count) {
++        pending_misses_.clear();
++        io_reqs_.clear();
++        if (++cur_dedup_gen_ == 0) {
++            memset(dedup_gen_, 0, sizeof(dedup_gen_));
++            cur_dedup_gen_ = 1;
++        }
++
++        auto resolve_page = [&](uint64_t pg) -> const uint8_t * {
++            if (pg >= total_pages_) pg = total_pages_ - 1;
++            const size_t set  = hash_page(pg);
++            const size_t base = set * WAYS;
++            for (size_t w = 0; w < WAYS; ++w) {
++                if (tags_[base + w] == pg) {
++                    ticks_[base + w] = ++clock_;
++                    hits_++;
++                    return cache_mem_ + (base + w) * PAGE_SIZE;
++                }
++            }
++            // Check intra-chunk dedup table (coalesces repeated hits to same missed 4 KiB page)
++            size_t h = (size_t)(((pg * 0x9E3779B97F4A7C15ULL) >> 32) & (DEDUP_SIZE - 1));
++            for (size_t probe = 0; probe < DEDUP_SIZE; ++probe) {
++                size_t idx = (h + probe) & (DEDUP_SIZE - 1);
++                if (dedup_gen_[idx] != cur_dedup_gen_) {
++                    uint32_t slot = (uint32_t)pending_misses_.size();
++                    dedup_gen_[idx]  = cur_dedup_gen_;
++                    dedup_pg_[idx]   = pg;
++                    dedup_slot_[idx] = slot;
++                    pending_misses_.push_back({pg, slot});
++                    uint8_t * dst = scratch_mem_ + (size_t)slot * PAGE_SIZE;
++                    IoRequest req;
++                    req.file_offset = ple_offset_ + pg * PAGE_SIZE;
++                    req.length      = (uint32_t)PAGE_SIZE;
++                    req.dst_buf     = dst;
++                    req.tag         = slot;
++                    io_reqs_.push_back(req);
++                    misses_++;
++                    return dst;
++                }
++                if (dedup_pg_[idx] == pg) {
++                    hits_++;
++                    return scratch_mem_ + (size_t)dedup_slot_[idx] * PAGE_SIZE;
++                }
++            }
++            // Unreachable since count <= 128 -> <= 256 unique pages < DEDUP_SIZE=512
++            return scratch_mem_;
++        };
++
++        for (size_t k = 0; k < count; ++k) {
++            uint64_t rid = (chunk_ids_[k] >= 0 && (uint64_t)chunk_ids_[k] < n_rows_)
++                         ? (uint64_t)chunk_ids_[k] : 0ULL;
++            uint64_t byte_off = rid * (uint64_t)row_bytes_;
++            uint64_t pg0      = byte_off >> 12;
++            uint32_t in_pg    = (uint32_t)(byte_off & (PAGE_SIZE - 1ULL));
++            uint32_t len0     = std::min<uint32_t>(row_bytes_, (uint32_t)PAGE_SIZE - in_pg);
++            uint32_t len1     = row_bytes_ - len0;
++
++            const uint8_t * p0 = resolve_page(pg0);
++            const uint8_t * p1 = (len1 > 0) ? resolve_page(pg0 + 1) : nullptr;
++            chunk_refs_[k] = { p0 + in_pg, p1, len0, len1 };
++        }
++
++        if (!io_reqs_.empty()) {
++            auto t0 = std::chrono::steady_clock::now();
++            io_.enqueue_batch_sorted(io_reqs_);
++            uint32_t expected = (uint32_t)io_reqs_.size();
++            uint32_t done = 0;
++            while (done < expected) {
++                cq_tmp_.clear();
++                int n = io_.wait_and_reap(1, cq_tmp_);
++                if (n <= 0) {
++                    if (io_.inflight() == 0) break;
++                    continue;
++                }
++                for (const auto & c : cq_tmp_) {
++                    if (c.result < 0) {
++                        fprintf(stderr, "[StrataMoE v4 PLE] O_DIRECT read error %d (slot=%lu)\n",
++                                c.result, (unsigned long)c.tag);
++                    }
++                    done++;
++                }
++            }
++            io_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        }
++    }
++
++    // Phase 3 (Thread 0 ONLY, after all worker threads finish dequantizing chunk):
++    // Commit newly fetched scratch_mem_ pages into the 4-way set-associative cache_mem_.
++    void commit_chunk_misses() {
++        for (const auto & pm : pending_misses_) {
++            const size_t set  = hash_page(pm.page_id);
++            const size_t base = set * WAYS;
++            size_t victim = 0;
++            uint64_t min_tick = UINT64_MAX;
++            bool already = false;
++            for (size_t w = 0; w < WAYS; ++w) {
++                if (tags_[base + w] == pm.page_id) {
++                    ticks_[base + w] = ++clock_;
++                    already = true;
++                    break;
++                }
++                if (tags_[base + w] == INVALID_PAGE) {
++                    victim = w;
++                    min_tick = 0;
++                    break;
++                }
++                if (ticks_[base + w] < min_tick) {
++                    min_tick = ticks_[base + w];
++                    victim = w;
++                }
++            }
++            if (!already) {
++                memcpy(cache_mem_ + (base + victim) * PAGE_SIZE,
++                       scratch_mem_ + (size_t)pm.scratch_slot * PAGE_SIZE,
++                       PAGE_SIZE);
++                tags_[base + victim]  = pm.page_id;
++                ticks_[base + victim] = ++clock_;
++            }
++        }
++        pending_misses_.clear();
++    }
++
++private:
++    struct PendingMiss {
++        uint64_t page_id;
++        uint32_t scratch_slot;
++    };
++
++    inline size_t hash_page(uint64_t pg) const {
++        uint64_t x = pg * 0x9E3779B97F4A7C15ULL;
++        x ^= (x >> 30);
++        return (size_t)(x & set_mask_);
++    }
++
++    bool     enabled_     = false;
++    uint64_t ple_offset_  = 0;
++    uint64_t ple_bytes_   = 0;
++    uint64_t n_rows_      = 0;
++    uint32_t row_elems_   = 0;
++    uint32_t row_bytes_   = 0;
++    uint32_t ggml_type_   = 0;
++    uint64_t total_pages_ = 0;
++
++    size_t   n_sets_      = 0;
++    size_t   set_mask_    = 0;
++    size_t   n_slots_     = 0;
++    size_t   cache_bytes_ = 0;
++    uint8_t * cache_mem_   = nullptr;
++    uint8_t * scratch_mem_ = nullptr;
++
++    std::vector<uint64_t> tags_;
++    std::vector<uint64_t> ticks_;
++    uint64_t clock_  = 0;
++    uint64_t hits_   = 0;
++    uint64_t misses_ = 0;
++    double   io_ms_  = 0.0;
++
++    int32_t   chunk_ids_[MAX_CHUNK_ROWS];
++    PleRowRef chunk_refs_[MAX_CHUNK_ROWS];
++    uint32_t  dedup_gen_[DEDUP_SIZE];
++    uint64_t  dedup_pg_[DEDUP_SIZE];
++    uint32_t  dedup_slot_[DEDUP_SIZE];
++    uint32_t  cur_dedup_gen_ = 0;
++
++    DirectIoEngine            io_;
++    std::vector<PendingMiss>  pending_misses_;
++    std::vector<IoRequest>    io_reqs_;
++    std::vector<IoCompletion> cq_tmp_;
++};
++
++// ============================================================================
 +// Global StrataRuntime (unified v1 + v2 progressive bitplane engine)
 +// ============================================================================
 +class StrataRuntime {
@@ -640,8 +919,9 @@ index 0000000..1bd5a84
 +        HostMemStatus m = query_host_memory();
 +        int cache_mb = cfg_.cache_mb_override;
 +        if (cache_mb < 0) {
-+            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - 340;
-+            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 32ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb : avail_for_cache;
++            int64_t ple_mb = ple_engine_.enabled() ? (int64_t)ple_engine_.cache_mib() : 0;
++            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - ple_mb - 340;
++            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 32ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb - ple_mb : avail_for_cache;
 +            avail_for_cache = std::min(avail_for_cache, phys_cap_mb);
 +            if (avail_for_cache < 128) avail_for_cache = 128;
 +            int64_t max_model_mb = (int64_t)(hdr_.tier_h_total_bytes / 1048576ULL) + 16;
@@ -1135,6 +1415,8 @@ index 0000000..1bd5a84
 +    std::vector<ActiveExpert> & active_exps() { return active_exps_; }
 +    StrataCache & cache() { return cache_; }
 +    BitplaneCache & bp_cache() { return bp_cache_; }
++    bool has_ple() const { return ple_engine_.enabled(); }
++    StrataPleEngine & ple_engine() { return ple_engine_; }
 +    uint16_t slot_to_expert(uint32_t layer, uint32_t dslot) const {
 +        return inv_lba_map_[(size_t)layer * hdr_.n_experts + dslot];
 +    }
@@ -1302,6 +1584,15 @@ index 0000000..1bd5a84
 +                        stat_prefill_bytes_ / 1e9,
 +                        (unsigned long)bp_cache_.governor_shrinks(),
 +                        (unsigned long)m.mem_avail_mib, (unsigned long)m.swap_used_mib);
++                if (ple_engine_.enabled()) {
++                    uint64_t ptot = ple_engine_.hits() + ple_engine_.misses();
++                    fprintf(stderr,
++                            "[StrataMoE v4 PLE] Lookups=%lu pages | PageHit=%.1f%% (%lu hits / %lu NVMe 4K reads) | TotalPLE_IO=%.1f ms | Cache=%zu MiB\n",
++                            (unsigned long)ptot,
++                            ptot > 0 ? (100.0 * ple_engine_.hits() / (double)ptot) : 0.0,
++                            (unsigned long)ple_engine_.hits(), (unsigned long)ple_engine_.misses(),
++                            ple_engine_.io_ms(), ple_engine_.cache_mib());
++                }
 +            } else {
 +                fprintf(stderr,
 +                        "\n[StrataMoE Telemetry] steps=%lu | CacheHit=%.1f%% (%zu/%u slots) | "
@@ -1461,10 +1752,21 @@ index 0000000..1bd5a84
 +        if (const char * y = getenv("STRATAMOE_BP3_THRESH"))  cfg_.bp3_thresh       = (float)atof(y);
 +        if (const char * br= getenv("STRATAMOE_BASE_RATIO"))  cfg_.base_ratio       = (float)atof(br);
 +        if (const char * mr= getenv("STRATAMOE_MTP_RESERVE_MB")) cfg_.mtp_reserve_mb = atoi(mr);
++        if (const char * pc= getenv("STRATAMOE_PLE_CACHE_MB"))   cfg_.ple_cache_mb   = atoi(pc);
 +        if (const char * ms= getenv("STRATAMOE_MISSSTOP"))    cfg_.missstop_enabled = (atoi(ms) != 0);
 +        if (const char * s = getenv("STRATAMOE_STATS"))       cfg_.print_stats      = (atoi(s) != 0);
 +        if (const char * tr= getenv("STRATAMOE_TRACE_OUT")) {
 +            if (*tr) trace_fp_ = fopen(tr, "wb");
++        }
++
++        if (has_ple_table(hdr_)) {
++            if (ple_engine_.init(pack_path, hdr_, cfg_.ple_cache_mb)) {
++                fprintf(stderr,
++                        "[StrataMoE v4] Offloaded PLE/Engram table '%s' (%llu rows x %u elems, %.2f GiB -> %zu MiB user-space 4K cache, 0 MiB OS bloat!)\n",
++                        "per_layer_token_embd.weight",
++                        (unsigned long long)hdr_.ple_n_rows, hdr_.ple_row_elems,
++                        hdr_.ple_bytes / 1073741824.0, ple_engine_.cache_mib());
++            }
 +        }
 +
 +        for (int i = 0; i < 16; ++i) surv_probs_[i] = 1.0f;
@@ -1514,6 +1816,7 @@ index 0000000..1bd5a84
 +    DirectIoEngine io_;
 +    StrataCache cache_;
 +    BitplaneCache bp_cache_;
++    StrataPleEngine ple_engine_;
 +    std::vector<uint16_t> lba_map_, inv_lba_map_;
 +    std::vector<std::vector<float>> layer_probs_;
 +
@@ -2454,6 +2757,107 @@ index 0000000..1bd5a84
 +}
 +
 +// ============================================================================
++// StrataPleTraits: Custom GGML_OP_GET_ROWS Compute Path for Offloaded PLE/Engram
++// ============================================================================
++class StrataPleTraits : public ggml::cpu::tensor_traits {
++public:
++    bool work_size(int, const struct ggml_tensor *, size_t & size) override {
++        size = 0;
++        return true;
++    }
++
++    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * dst) override {
++        if (dst->op != GGML_OP_GET_ROWS) return false;
++        auto & rt = StrataRuntime::instance();
++        if (!rt.enabled() || !rt.has_ple()) return false;
++
++        const ggml_tensor * src0 = dst->src[0];
++        const ggml_tensor * src1 = dst->src[1];
++        if (!src0 || !src1) return false;
++
++        auto & ple = rt.ple_engine();
++        const int64_t nc   = src0->ne[0];
++        const int64_t nr   = ggml_nelements(src1);
++        const int64_t ne10 = src1->ne[0];
++        const int64_t ne11 = src1->ne[1];
++        const size_t  nb10 = src1->nb[0];
++        const size_t  nb11 = src1->nb[1];
++        const size_t  nb12 = src1->nb[2];
++        const size_t  nb1  = dst->nb[1];
++        const size_t  nb2  = dst->nb[2];
++        const size_t  nb3  = dst->nb[3];
++
++        const int ith = params->ith;
++        const int nth = params->nth;
++        const ggml_type src_type = src0->type;
++        const ggml_to_float_t dequantize_row_q = ggml_get_type_traits(src_type)->to_float;
++
++        alignas(64) uint8_t tmp_row[StrataPleEngine::PAGE_SIZE];
++
++        for (int64_t base = 0; base < nr; base += (int64_t)StrataPleEngine::MAX_CHUNK_ROWS) {
++            const int64_t cnt = std::min<int64_t>((int64_t)StrataPleEngine::MAX_CHUNK_ROWS, nr - base);
++
++            // Phase 1 (Thread 0): Extract chunk row IDs, resolve cache hits, batch O_DIRECT misses
++            if (ith == 0) {
++                int32_t * ids_buf = ple.chunk_ids_buf();
++                for (int64_t k = 0; k < cnt; ++k) {
++                    const int64_t i   = base + k;
++                    const int64_t i12 = i / (ne11 * ne10);
++                    const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
++                    const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
++                    ids_buf[k] = *(const int32_t *)((const char *)src1->data + i10 * nb10 + i11 * nb11 + i12 * nb12);
++                }
++                ple.prepare_chunk((size_t)cnt);
++            }
++            if (nth > 1) ggml_barrier(params->threadpool);
++
++            // Phase 2 (All threads): Parallel straddle-safe copy & dequantization into dst
++            const int64_t dr = (cnt + nth - 1) / nth;
++            const int64_t k0 = dr * ith;
++            const int64_t k1 = std::min<int64_t>(k0 + dr, cnt);
++            for (int64_t k = k0; k < k1; ++k) {
++                const int64_t i   = base + k;
++                const int64_t i12 = i / (ne11 * ne10);
++                const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
++                const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
++                char * out_ptr    = (char *)dst->data + i10 * nb1 + i11 * nb2 + i12 * nb3;
++
++                const auto & ref = ple.chunk_ref((size_t)k);
++                const uint8_t * row_ptr = ref.p0;
++                if (ref.p1 != nullptr) {
++                    memcpy(tmp_row, ref.p0, ref.len0);
++                    memcpy(tmp_row + ref.len0, ref.p1, ref.len1);
++                    row_ptr = tmp_row;
++                }
++
++                if (src_type == GGML_TYPE_F32 || src_type == GGML_TYPE_I32) {
++                    memcpy(out_ptr, row_ptr, (size_t)nc * sizeof(float));
++                } else if (src_type == GGML_TYPE_F16) {
++                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)row_ptr, (float *)out_ptr, nc);
++                } else if (src_type == GGML_TYPE_BF16) {
++                    ggml_cpu_bf16_to_fp32((const ggml_bf16_t *)row_ptr, (float *)out_ptr, nc);
++                } else {
++                    GGML_ASSERT(dequantize_row_q != nullptr);
++                    dequantize_row_q((const void *)row_ptr, (float *)out_ptr, nc);
++                }
++            }
++            if (nth > 1) ggml_barrier(params->threadpool);
++
++            // Phase 3 (Thread 0): Commit fetched 4 KiB pages into 4-way cache_mem_
++            if (ith == 0) {
++                ple.commit_chunk_misses();
++            }
++        }
++        return true;
++    }
++};
++
++static StrataPleTraits * get_ple_traits() {
++    static StrataPleTraits inst;
++    return &inst;
++}
++
++// ============================================================================
 +// ggml_backend_buffer_type_t Implementation ("CPU_STRATAMOE")
 +// ============================================================================
 +static const char * strata_buft_get_name(ggml_backend_buffer_type_t) { return "CPU_STRATAMOE"; }
@@ -2465,6 +2869,9 @@ index 0000000..1bd5a84
 +    StrataRole role = ROLE_UNKNOWN;
 +    if (parse_expert_tensor_name(tensor->name, layer, role)) {
 +        tensor->extra = (void *) get_or_create_traits(layer, role);
++    } else if (strcmp(tensor->name, "per_layer_token_embd.weight") == 0 &&
++               StrataRuntime::instance().has_ple()) {
++        tensor->extra = (void *) get_ple_traits();
 +    }
 +    return GGML_STATUS_SUCCESS;
 +}
@@ -2503,6 +2910,19 @@ index 0000000..1bd5a84
 +    bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
 +        auto & rt = StrataRuntime::instance();
 +        if (!rt.enabled()) return false;
++        if (op->op == GGML_OP_GET_ROWS) {
++            if (!rt.has_ple()) return false;
++            if (!op->src[0] || !op->src[0]->buffer ||
++                op->src[0]->buffer->buft != ggml_backend_cpu_stratamoe_buffer_type()) {
++                return false;
++            }
++            if (strcmp(op->src[0]->name, "per_layer_token_embd.weight") != 0) return false;
++            if (ggml_n_dims(op->src[0]) != 2) return false;
++            if ((uint32_t) op->src[0]->type != rt.header().ple_ggml_type) return false;
++            if ((uint64_t) op->src[0]->ne[0] != (uint64_t) rt.header().ple_row_elems) return false;
++            if ((uint64_t) op->src[0]->ne[1] != rt.header().ple_n_rows) return false;
++            return true;
++        }
 +        if (op->op != GGML_OP_MUL_MAT_ID) return false;
 +        if (!op->src[0] || !op->src[0]->buffer ||
 +            op->src[0]->buffer->buft != ggml_backend_cpu_stratamoe_buffer_type()) {
@@ -2525,7 +2945,7 @@ index 0000000..1bd5a84
 +    }
 +
 +    ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
-+        if (op->op == GGML_OP_MUL_MAT_ID &&
++        if ((op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_GET_ROWS) &&
 +            op->src[0] && op->src[0]->buffer &&
 +            op->src[0]->buffer->buft == ggml_backend_cpu_stratamoe_buffer_type()) {
 +            return (ggml::cpu::tensor_traits *) op->src[0]->extra;
@@ -2855,7 +3275,7 @@ index 43d001b..6b3b61f 100644
              // Even though the model is done loading, we still honor
              // cancellation since we need to free allocations.
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 4fce1ea..173c3b0 100644
+index 4fce1ea..d6be5cc 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -10,6 +10,7 @@
@@ -2866,7 +3286,7 @@ index 4fce1ea..173c3b0 100644
  #include <cstring>
  #include <map>
  #include <set>
-@@ -43,7 +44,33 @@ struct llama_model_loader {
+@@ -43,7 +44,35 @@ struct llama_model_loader {
  
              offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
              if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
@@ -2876,7 +3296,9 @@ index 4fce1ea..173c3b0 100644
 +                bool stratamoe_spine_ok = false;
 +                if (const char * sp = std::getenv("STRATAMOE_PACK"); sp && *sp) {
 +                    const char * nm = ggml_get_name(tensor);
-+                    if (nm && std::strncmp(nm, "blk.", 4) == 0) {
++                    if (nm && std::strcmp(nm, "per_layer_token_embd.weight") == 0) {
++                        stratamoe_spine_ok = true;
++                    } else if (nm && std::strncmp(nm, "blk.", 4) == 0) {
 +                        const char * dot2 = std::strchr(nm + 4, '.');
 +                        if (dot2) {
 +                            const char * suf = dot2 + 1;
