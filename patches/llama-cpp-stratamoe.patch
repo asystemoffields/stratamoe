@@ -294,10 +294,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..d05f1af
+index 0000000..3e32b9f
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2742 @@
+@@ -0,0 +1,2819 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -920,8 +920,10 @@ index 0000000..d05f1af
 +        int cache_mb = cfg_.cache_mb_override;
 +        if (cache_mb < 0) {
 +            int64_t ple_mb = ple_engine_.enabled() ? (int64_t)ple_engine_.cache_mib() : 0;
-+            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - ple_mb - 340;
-+            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 32ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb - ple_mb : avail_for_cache;
++            // Tight 140 MiB safety cushion above os_reserve_mb (live Elastic Governor sheds suffixes
++            // immediately if MemAvailable ever dips below os_reserve_mb) + 52% elastic physical cap!
++            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - ple_mb - 140;
++            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 52ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb - ple_mb : avail_for_cache;
 +            avail_for_cache = std::min(avail_for_cache, phys_cap_mb);
 +            if (avail_for_cache < 128) avail_for_cache = 128;
 +            int64_t max_model_mb = (int64_t)(hdr_.tier_h_total_bytes / 1048576ULL) + 16;
@@ -931,7 +933,7 @@ index 0000000..d05f1af
 +        if (is_v2_) {
 +            float br = cfg_.base_ratio;
 +            if (br < 0.0f) {
-+                br = (max_plane_bytes_ == 0) ? 1.0f : ((cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.72f);
++                br = (max_plane_bytes_ == 0) ? 1.0f : ((cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.78f);
 +            }
 +            if (!bp_cache_.init(hdr_.n_layers, hdr_.n_experts,
 +                                (size_t) max_base_bytes_, (size_t) max_plane_bytes_,
@@ -1073,6 +1075,7 @@ index 0000000..d05f1af
 +                bool looks_like_probs = true;
 +                float sum_raw = 0.0f;
 +                for (int e = 0; e < n_expert; ++e) {
++                    if (!std::isfinite(lg[e])) continue; // masked-out expert group (-INFINITY)
 +                    if (lg[e] < -1e-4f || lg[e] > 1.001f) { looks_like_probs = false; break; }
 +                    sum_raw += lg[e];
 +                }
@@ -1417,6 +1420,29 @@ index 0000000..d05f1af
 +    BitplaneCache & bp_cache() { return bp_cache_; }
 +    bool has_ple() const { return ple_engine_.enabled(); }
 +    StrataPleEngine & ple_engine() { return ple_engine_; }
++
++    // Reusable quantized src1 cache across ROLE_UP -> ROLE_GATE (eliminates double Q8_K/Q8_0 quant/layer)
++    bool has_cached_src1(int layer, const void * src_ptr, enum ggml_type vtype, int64_t ne0, int64_t total_rows) const {
++        return src1_cache_layer_ == layer && src1_cache_ptr_ == src_ptr &&
++               src1_cache_type_ == vtype && src1_cache_ne0_ == ne0 && src1_cache_rows_ == total_rows;
++    }
++    void  * cached_src1_wdata()   { return src1_cache_buf_.data(); }
++    float * cached_src1_q8_sums() { return src1_cache_q8_sums_.data(); }
++    void store_cached_src1(int layer, const void * src_ptr, enum ggml_type vtype, int64_t ne0, int64_t total_rows,
++                           const void * wdata, size_t wbytes, const float * sums, size_t n_sums) {
++        src1_cache_buf_.resize(wbytes);
++        memcpy(src1_cache_buf_.data(), wdata, wbytes);
++        if (sums && n_sums > 0) {
++            src1_cache_q8_sums_.resize(n_sums);
++            memcpy(src1_cache_q8_sums_.data(), sums, n_sums * sizeof(float));
++        }
++        src1_cache_layer_ = layer;
++        src1_cache_ptr_   = src_ptr;
++        src1_cache_type_  = vtype;
++        src1_cache_ne0_   = ne0;
++        src1_cache_rows_  = total_rows;
++    }
++    void clear_cached_src1() { src1_cache_layer_ = -1; src1_cache_ptr_ = nullptr; }
 +    uint16_t slot_to_expert(uint32_t layer, uint32_t dslot) const {
 +        return inv_lba_map_[(size_t)layer * hdr_.n_experts + dslot];
 +    }
@@ -1852,6 +1878,15 @@ index 0000000..d05f1af
 +
 +    // Telemetry
 +    uint64_t token_step_ = 0, decode_batches_ = 0;
++
++    // Quantized src1 reuse across ROLE_UP -> ROLE_GATE
++    int                  src1_cache_layer_ = -1;
++    const void         * src1_cache_ptr_   = nullptr;
++    enum ggml_type       src1_cache_type_  = GGML_TYPE_COUNT;
++    int64_t              src1_cache_ne0_   = 0;
++    int64_t              src1_cache_rows_  = 0;
++    std::vector<uint8_t> src1_cache_buf_;
++    std::vector<float>   src1_cache_q8_sums_;
 +    int      last_batch_ntok_ = 1;
 +    uint64_t stat_q4_reads_ = 0, stat_q2_reads_ = 0, stat_skipped_ = 0;
 +    uint64_t stat_v2_base_reads_ = 0, stat_v2_p1_reads_ = 0, stat_v2_p0_reads_ = 0;
@@ -1978,24 +2013,18 @@ index 0000000..d05f1af
 +            const float * xsums = src1_q8_sums + flat_row * blk_stride;
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
 +
-+            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (; r + 3 < r1; r += 4)
-+                    dot4_bp4_q8_avx2(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                     p0_sl + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q8_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                                      p0_sl + r * blk_stride, xq, xsums, (int)ne00);
 +            } else if (depth >= 3 && p1_sl) {
-+                for (; r + 3 < r1; r += 4)
-+                    dot4_bp3_q8_avx2(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                     blk_stride, xq, xsums, dcol + r, (int)ne00);
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q8_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                                      nullptr, xq, xsums, (int)ne00);
 +            } else {
-+                for (; r + 3 < r1; r += 4)
-+                    dot4_bp2_q8_avx2(b_sl + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
-+            }
-+            for (; r < r1; ++r) {
-+                dcol[r] = dot1_bp_q8_avx2(b_sl + r * blk_stride,
-+                                          p1_sl ? (p1_sl + r * blk_stride) : nullptr,
-+                                          p0_sl ? (p0_sl + r * blk_stride) : nullptr,
-+                                          (int)depth, xq, xsums, (int)ne00);
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q8_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
++                                                      nullptr, xq, xsums, (int)ne00);
 +            }
 +        }
 +        return;
@@ -2041,11 +2070,18 @@ index 0000000..d05f1af
 +            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
-+            for (int64_t r = r0; r < r1; ++r) {
-+                dcol[r] = dot1_bp_q4_K_q8_K_avx2(b_sl + r * blk_stride,
-+                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
-+                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
-+                                                 (int)depth, xq, (int)ne00);
++            if (depth == 4 && p1_sl && p0_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p_stride,
++                                                             p0_sl + r * p_stride, xq, (int)ne00);
++            } else if (depth >= 3 && p1_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p_stride,
++                                                             nullptr, xq, (int)ne00);
++            } else {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
++                                                             nullptr, xq, (int)ne00);
 +            }
 +        }
 +        return;
@@ -2091,11 +2127,18 @@ index 0000000..d05f1af
 +            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
-+            for (int64_t r = r0; r < r1; ++r) {
-+                dcol[r] = dot1_bp_q6_K_q8_K_avx2(b_sl + r * blk_stride,
-+                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
-+                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
-+                                                 (int)depth, xq, (int)ne00);
++            if (depth == 4 && p1_sl && p0_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p_stride,
++                                                             p0_sl + r * p_stride, xq, (int)ne00);
++            } else if (depth >= 3 && p1_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p_stride,
++                                                             nullptr, xq, (int)ne00);
++            } else {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
++                                                             nullptr, xq, (int)ne00);
 +            }
 +        }
 +        return;
@@ -2143,11 +2186,18 @@ index 0000000..d05f1af
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * blk_stride;
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
-+            for (int64_t r = r0; r < r1; ++r) {
-+                dcol[r] = dot1_bp_mxfp4_q8_avx2(b_sl + r * blk_stride,
-+                                                p1_sl ? (p1_sl + r * blk_stride) : nullptr,
-+                                                p0_sl ? (p0_sl + r * blk_stride) : nullptr,
-+                                                (int)depth, xq, xsums, (int)ne00);
++            if (depth == 4 && p1_sl && p0_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                                            p0_sl + r * blk_stride, xq, xsums, (int)ne00);
++            } else if (depth >= 3 && p1_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                                            nullptr, xq, xsums, (int)ne00);
++            } else {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
++                                                            nullptr, xq, xsums, (int)ne00);
 +            }
 +        }
 +        return;
@@ -2359,12 +2409,17 @@ index 0000000..d05f1af
 +        };
 +        SharedCtrl * ctrl = (SharedCtrl *) wp;
 +
-+        // 1. Parallel quantize src1 -> Q8_0 + precompute per-block Q8 sums
-+        if (src1->type != vec_dot_type) {
++        // 1. Parallel quantize src1 -> Q8_K/Q8_0 (or reuse cached src1 from ROLE_UP on ROLE_GATE!)
++        const int64_t src1_total_rows = src1->ne[1] * src1->ne[2];
++        const bool src1_hit = (role_ != ROLE_DOWN && n_tokens <= 8 && src1->type != vec_dot_type &&
++                               rt.has_cached_src1(layer_, src1->data, vec_dot_type, src1->ne[0], src1_total_rows));
++        if (src1_hit) {
++            src1_wdata = rt.cached_src1_wdata();
++            q8_sums    = rt.cached_src1_q8_sums();
++        } else if (src1->type != vec_dot_type) {
 +            const int64_t ne10 = src1->ne[0];
 +            const int64_t ne11 = src1->ne[1];
-+            const int64_t ne12 = src1->ne[2];
-+            const int64_t total_rows = ne11 * ne12;
++            const int64_t total_rows = src1_total_rows;
 +            for (int64_t r = ith; r < total_rows; r += nth) {
 +                int64_t i11 = r % ne11;
 +                int64_t i12 = r / ne11;
@@ -2445,6 +2500,14 @@ index 0000000..d05f1af
 +
 +        ggml_barrier(params->threadpool);
 +
++        // Store freshly quantized src1 for instant reuse on ROLE_GATE (0 extra barriers!)
++        if (ith == 0 && !src1_hit && (role_ == ROLE_UP || role_ == ROLE_GATE) &&
++            n_tokens <= 8 && src1->type != vec_dot_type) {
++            size_t n_sums = (vec_dot_type == GGML_TYPE_Q8_0) ? (size_t)(src1_total_rows * (src1->ne[0] >> 5)) : 0;
++            rt.store_cached_src1(layer_, src1->data, vec_dot_type, src1->ne[0], src1_total_rows,
++                                 src1_wdata, (size_t)src1_total_rows * row_size, q8_sums, n_sums);
++        }
++
 +        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
 +
 +        // ====================================================================
@@ -2493,57 +2556,66 @@ index 0000000..d05f1af
 +
 +            auto t_comp_start = std::chrono::steady_clock::now();
 +            double comp_accum_ms = 0.0;
++            size_t ready_cnt = 0;
 +
 +            for (size_t idx = 0; idx < n_exps; ++idx) {
 +                if (!exps[idx].ready) continue;
 +                done_flags[idx] = 1;
++                ready_cnt++;
 +                run_one(exps[idx]);
 +            }
 +
-+            ggml_barrier(params->threadpool);
-+            if (ith == 0 && is_decode_like) {
-+                comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
-+            }
-+
-+            while (true) {
-+                if (ith == 0) {
-+                    int32_t cnt = 0;
-+                    while (true) {
-+                        rt.poll_ready();
-+                        bool any_left = false;
-+                        for (size_t idx = 0; idx < n_exps; ++idx) {
-+                            if (!done_flags[idx]) {
-+                                any_left = true;
-+                                if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[cnt++] = (int32_t) idx;
-+                            }
-+                        }
-+                        if (cnt > 0 || !any_left) break;
-+                        rt.wait_one_ready();
-+                    }
-+                    ctrl->batch_count = cnt;
-+                }
-+                ggml_barrier(params->threadpool);
-+
-+                int32_t bcnt = ctrl->batch_count;
-+                if (bcnt == 0) break;
-+
-+                auto t_b0 = std::chrono::steady_clock::now();
-+                for (int32_t bi = 0; bi < bcnt; ++bi) {
-+                    int32_t idx = ctrl->batch_idxs[bi];
-+                    done_flags[idx] = 1;
-+                    run_one(exps[idx]);
-+                }
++            if (ready_cnt < n_exps) {
 +                ggml_barrier(params->threadpool);
 +                if (ith == 0 && is_decode_like) {
-+                    comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
++                    comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
 +                }
++
++                while (true) {
++                    if (ith == 0) {
++                        int32_t cnt = 0;
++                        while (true) {
++                            rt.poll_ready();
++                            bool any_left = false;
++                            for (size_t idx = 0; idx < n_exps; ++idx) {
++                                if (!done_flags[idx]) {
++                                    any_left = true;
++                                    if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[cnt++] = (int32_t) idx;
++                                }
++                            }
++                            if (cnt > 0 || !any_left) break;
++                            rt.wait_one_ready();
++                        }
++                        ctrl->batch_count = cnt;
++                    }
++                    ggml_barrier(params->threadpool);
++
++                    int32_t bcnt = ctrl->batch_count;
++                    if (bcnt == 0) break;
++
++                    auto t_b0 = std::chrono::steady_clock::now();
++                    for (int32_t bi = 0; bi < bcnt; ++bi) {
++                        int32_t idx = ctrl->batch_idxs[bi];
++                        done_flags[idx] = 1;
++                        run_one(exps[idx]);
++                    }
++                    ggml_barrier(params->threadpool);
++                    if (ith == 0 && is_decode_like) {
++                        comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
++                    }
++                }
++            } else if (ith == 0 && is_decode_like) {
++                comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
 +            }
 +
 +            if (ith == 0 && is_decode_like) rt.add_moe_compute_ms(comp_accum_ms);
 +
 +            if (role_ == ROLE_DOWN) {
 +                ggml_barrier(params->threadpool);
-+                if (ith == 0) rt.finish_active_layer();
++                if (ith == 0) {
++                    rt.clear_cached_src1();
++                    rt.finish_active_layer();
++                }
 +                ggml_barrier(params->threadpool);
 +            }
 +            return true;
@@ -3001,15 +3073,20 @@ index 0000000..d05f1af
 +        return;
 +    }
 +
-+    // Early io_uring DMA prefetch: Gemma4 ("ffn_moe_prefetch-L") AND universal build_moe_ffn ("ffn_moe_topk-L")!
++    // Early io_uring DMA prefetch: Gemma4 ("ffn_moe_prefetch-L") AND universal build_moe_ffn
++    // ("ffn_moe_argsort-L" — non-empty ARGSORT compute node, since ffn_moe_topk is a skipped VIEW!)
 +    const char * player = nullptr;
 +    if      (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) player = tensor->name + 17;
++    else if (strncmp(tensor->name, "ffn_moe_argsort-",  16) == 0) player = tensor->name + 16;
 +    else if (strncmp(tensor->name, "ffn_moe_topk-",     13) == 0) player = tensor->name + 13;
 +    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
 +        int layer = atoi(player);
 +        const struct ggml_tensor * logits = tensor->src[0];
 +        if (logits && logits->op == GGML_OP_VIEW)    logits = logits->src[0];
 +        if (logits && logits->op == GGML_OP_ARGSORT) logits = logits->src[0];
++        if (logits && logits->op == GGML_OP_ADD && strncmp(logits->name, "ffn_moe_probs_biased-", 21) == 0 && logits->src[0]) {
++            logits = logits->src[0]; // unbiased probabilities (DeepSeek/GLM4 exp_probs_b)
++        }
 +        const float * ldata = (logits && logits->type == GGML_TYPE_F32) ? (const float *) logits->data : nullptr;
 +        size_t l_nb1 = logits ? logits->nb[1] : 0;
 +        int n_exp  = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
@@ -3215,6 +3292,79 @@ index eaa7e7f..786d852 100644
      return 0;
  }
  
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 709bdd7..52d3497 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2492,7 +2492,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * overlap_branch) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2512,7 +2513,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        overlap_branch
+     );
+ }
+ 
+@@ -2539,7 +2541,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         ggml_tensor * overlap_branch) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2691,6 +2694,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+ 
++    // StrataMoE: schedule parallel Shared Expert branch right after router top-k so io_uring
++    // O_DIRECT expert DMA runs concurrently with Shared Expert GEMV (100% identical math!).
++    if (overlap_branch != nullptr) {
++        if (const char * sp = getenv("STRATAMOE_PACK"); sp && *sp) {
++            ggml_build_forward_expand(gf, overlap_branch);
++        }
++    }
++
+     // benchmark only: the expert GEMMs use random ids, the router above is not changed
+     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 91f806d..1ca1c48 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1341,7 +1341,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * overlap_branch = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1366,7 +1367,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             ggml_tensor * overlap_branch = nullptr) const;
+ 
+     //
+     // inputs
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index 43d001b..6b3b61f 100644
 --- a/src/llama-model-loader.cpp
@@ -3344,6 +3494,53 @@ index 2ad84fe..28d19f6 100644
      if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
          for (const auto & dev : devices) {
              ggml_backend_dev_props props;
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index dff61a9..b4a224c 100644
+--- a/src/models/deepseek2.cpp
++++ b/src/models/deepseek2.cpp
+@@ -643,6 +643,15 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // Build FFN shared expert nodes first so StrataMoE can overlap them with MoE NVMe DMA
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++
+             // MoE branch
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+@@ -656,22 +665,12 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il,
+                 nullptr,
+-                model.layers[il].ffn_gate_up_exps);
++                model.layers[il].ffn_gate_up_exps,
++                nullptr, nullptr, 1e-5f, ffn_shexp);
+             cb(moe_out, "ffn_moe_out", il);
+ 
+-            // FFN shared expert
+-            {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+-                cur = ggml_add(ctx0, moe_out, ffn_shexp);
+-                cb(cur, "ffn_out", il);
+-            }
++            cur = ggml_add(ctx0, moe_out, ffn_shexp);
++            cb(cur, "ffn_out", il);
+         }
+         cur = ggml_add(ctx0, cur, ffn_inp);
+ 
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
 index b63df65..43425f8 100644
 --- a/src/models/gemma4.cpp
@@ -3407,3 +3604,236 @@ index b63df65..43425f8 100644
              cur_moe = build_norm(cur_moe,
                      model.layers[il].ffn_post_norm_2, nullptr,
                      LLM_NORM_RMS, il);
+diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
+index 222f162..e2d90da 100644
+--- a/src/models/glm4-moe.cpp
++++ b/src/models/glm4-moe.cpp
+@@ -357,6 +357,15 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // Build shared expert nodes first so StrataMoE can overlap them with MoE NVMe DMA
++            ggml_tensor * shared_out = build_ffn(cur,
++                    model.layers[il].ffn_up_shexp,   NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(shared_out, "ffn_shexp_out", il);
++
+             // Process routed experts using existing MoE infrastructure
+             ggml_tensor * routed_out = build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+@@ -368,18 +377,10 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     LLM_FFN_SILU, hparams.expert_weights_norm,
+                     hparams.expert_weights_scale,
+                     (llama_expert_gating_func_type) hparams.expert_gating_func,
+-                    il);
++                    il,
++                    nullptr, nullptr, nullptr, nullptr, 1e-5f, shared_out);
+             cb(routed_out, "ffn_moe_out", il);
+ 
+-            // Process shared expert on original input
+-            ggml_tensor * shared_out = build_ffn(cur,
+-                    model.layers[il].ffn_up_shexp,   NULL,
+-                    model.layers[il].ffn_gate_shexp, NULL,
+-                    model.layers[il].ffn_down_shexp, NULL,
+-                    NULL,
+-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cb(shared_out, "ffn_shexp_out", il);
+-
+             // Final output: routed_output + shared_output
+             cur = ggml_add(ctx0, routed_out, shared_out);
+             cb(cur, "ffn_out", il);
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 1f528ed..238f0ef 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -543,23 +543,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+     // Check if this is an MoE layer
+     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+-    // Add shared experts if present - following Qwen3Next reference implementation
++    // Build shared expert graph nodes first so StrataMoE can overlap them with MoE NVMe DMA
++    ggml_tensor * ffn_shexp = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
+@@ -578,11 +565,27 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+         shared_gate = ggml_sigmoid(ctx0, shared_gate);
+         cb(shared_gate, "shared_expert_gate_sigmoid", il);
+ 
+-
+         // Apply the gate to the shared expert output
+         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+         cb(ffn_shexp, "ffn_shexp_gated", il);
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            model.layers[il].ffn_gate_inp,
++            model.layers[il].ffn_up_exps,
++            model.layers[il].ffn_gate_exps,
++            model.layers[il].ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, model.layers[il].ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f, ffn_shexp);
++    cb(moe_out, "ffn_moe_out", il);
+ 
++    if (ffn_shexp != nullptr) {
+         // float experts (e.g. a BF16 MTP layer) and experts in host memory write F32, also with BF16 activations
+         cur = build_add_act(moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index a0f2535..8133085 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -563,24 +563,10 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
+ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+     // Check if this is an MoE layer
+     if (model.layers[il].ffn_gate_inp != nullptr) {
+-        // MoE branch
+-        ggml_tensor * moe_out =
+-            build_moe_ffn(cur,
+-                model.layers[il].ffn_gate_inp,
+-                model.layers[il].ffn_up_exps,
+-                model.layers[il].ffn_gate_exps,
+-                model.layers[il].ffn_down_exps,
+-                nullptr,
+-                n_expert, n_expert_used,
+-                LLM_FFN_SILU, true,
+-                hparams.expert_weights_scale,
+-                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-                nullptr, model.layers[il].ffn_gate_up_exps);
+-        cb(moe_out, "ffn_moe_out", il);
+-
+-        // Add shared experts if present - following Qwen3Next reference implementation
++        // Build shared expert graph nodes first so StrataMoE can overlap them with MoE NVMe DMA
++        ggml_tensor * ffn_shexp = nullptr;
+         if (model.layers[il].ffn_up_shexp != nullptr) {
+-            ggml_tensor * ffn_shexp =
++            ffn_shexp =
+                 build_ffn(cur,
+                     model.layers[il].ffn_up_shexp,   NULL,
+                     model.layers[il].ffn_gate_shexp, NULL,
+@@ -589,9 +575,6 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
+                     LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(ffn_shexp, "ffn_shexp", il);
+ 
+-            // Apply shared expert gating as in the reference implementation
+-            // The shared expert has its own gate that is sigmoided
+-            // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
+             ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+             cb(shared_gate, "shared_expert_gate", il);
+ 
+@@ -600,7 +583,25 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
+ 
+             ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+             cb(ffn_shexp, "ffn_shexp_gated", il);
++        }
++
++        // MoE branch
++        ggml_tensor * moe_out =
++            build_moe_ffn(cur,
++                model.layers[il].ffn_gate_inp,
++                model.layers[il].ffn_up_exps,
++                model.layers[il].ffn_gate_exps,
++                model.layers[il].ffn_down_exps,
++                nullptr,
++                n_expert, n_expert_used,
++                LLM_FFN_SILU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++                nullptr, model.layers[il].ffn_gate_up_exps,
++                nullptr, nullptr, 1e-5f, ffn_shexp);
++        cb(moe_out, "ffn_moe_out", il);
+ 
++        if (ffn_shexp != nullptr) {
+             cur = ggml_add(ctx0, moe_out, ffn_shexp);
+             cb(cur, "ffn_out", il);
+         } else {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8471746..bd4a72a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1612,23 +1612,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+-    // shared experts, as in the Qwen3Next reference
++    // Build shared expert graph nodes first so StrataMoE can overlap them with MoE NVMe DMA
++    ggml_tensor * ffn_shexp = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL,
+                 model.layers[il].ffn_gate_shexp, NULL,
+@@ -1637,7 +1624,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+         cb(ffn_shexp, "ffn_shexp", il);
+ 
+-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+         ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+         cb(shared_gate, "shared_expert_gate", il);
+ 
+@@ -1646,7 +1632,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ 
+         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+         cb(ffn_shexp, "ffn_shexp_gated", il);
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            model.layers[il].ffn_gate_inp,
++            model.layers[il].ffn_up_exps,
++            model.layers[il].ffn_gate_exps,
++            model.layers[il].ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, model.layers[il].ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f, ffn_shexp);
++    cb(moe_out, "ffn_moe_out", il);
+ 
++    if (ffn_shexp != nullptr) {
+         // float experts (the BF16 MTP layer of NVFP4 files) and experts in host memory write F32, also with BF16 activations
+         cur = build_add_act(moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);

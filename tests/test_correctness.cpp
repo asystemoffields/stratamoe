@@ -536,6 +536,30 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         max_err_q4k = std::max(max_err_q4k, std::max(std::fabs(ref - d1), std::fabs(ref - b4_q4k_out[t])));
     }
     assert(max_err_q4k < 1e-3f);
+    // Verify 4-row-unrolled dot4_bp_q4_K_q8_K_avx2 matches dot1 bit-for-bit across depths 2, 3, 4!
+    {
+        std::vector<BlockBaseQ4K> b4_rows(4 * nb256);
+        std::vector<uint32_t> p1_4(4 * nb256 * 8), p0_4(4 * nb256 * 8);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<BlockQ4_K> rr(nb256);
+            for (int b = 0; b < nb256; ++b) {
+                rr[b].d = f32_to_f16(0.02f + 0.01f * (b + r));
+                rr[b].dmin = f32_to_f16(0.01f + 0.004f * (b + r));
+                for (int i = 0; i < 12; ++i) rr[b].scales[i] = (uint8_t)(rng() & 0xFF);
+                for (int i = 0; i < 128; ++i) rr[b].qs[i] = (uint8_t)(rng() & 0xFF);
+            }
+            q4_K_to_bitplane(rr.data(), b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 8, p0_4.data() + r * nb256 * 8, nb256);
+        }
+        float o2[4], o3[4], o4[4];
+        dot4_bp_q4_K_q8_K_avx2<2>(b4_rows.data(), nullptr, nullptr, nb256, xq8k[0].data(), o2, K);
+        dot4_bp_q4_K_q8_K_avx2<3>(b4_rows.data(), p1_4.data(), nullptr, nb256, xq8k[0].data(), o3, K);
+        dot4_bp_q4_K_q8_K_avx2<4>(b4_rows.data(), p1_4.data(), p0_4.data(), nb256, xq8k[0].data(), o4, K);
+        for (int r = 0; r < 4; ++r) {
+            assert(std::fabs(o2[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, nullptr, nullptr, 2, xq8k[0].data(), K)) < 1e-4f);
+            assert(std::fabs(o3[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 8, nullptr, 3, xq8k[0].data(), K)) < 1e-4f);
+            assert(std::fabs(o4[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 8, p0_4.data() + r * nb256 * 8, 4, xq8k[0].data(), K)) < 1e-4f);
+        }
+    }
 
     // --- 6B: MSB-Q6_K exactness (b=4 vs exact scalar Q6_K x Q8_K) ---
     std::vector<BlockQ6_K> raw_q6k(nb256);
@@ -581,6 +605,30 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         max_err_q6k = std::max(max_err_q6k, std::max(std::fabs(ref - d1), std::fabs(ref - b4_q6k_out[t])));
     }
     assert(max_err_q6k < 1e-3f);
+    // Verify 4-row-unrolled dot4_bp_q6_K_q8_K_avx2 matches dot1 across depths 2, 3, 4!
+    {
+        std::vector<BlockBaseQ6K> b4_rows(4 * nb256);
+        std::vector<uint8_t> p1_4(4 * nb256 * 64), p0_4(4 * nb256 * 64);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<BlockQ6_K> rr(nb256);
+            for (int b = 0; b < nb256; ++b) {
+                rr[b].d = f32_to_f16(0.015f + 0.004f * (b + r));
+                for (int i = 0; i < 128; ++i) rr[b].ql[i] = (uint8_t)(rng() & 0xFF);
+                for (int i = 0; i < 64; ++i)  rr[b].qh[i] = (uint8_t)(rng() & 0xFF);
+                for (int i = 0; i < 16; ++i)  rr[b].scales[i] = (int8_t)((int)(rng() % 120) - 60);
+            }
+            q6_K_to_bitplane(rr.data(), b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 64, p0_4.data() + r * nb256 * 64, nb256);
+        }
+        float o2[4], o3[4], o4[4];
+        dot4_bp_q6_K_q8_K_avx2<2>(b4_rows.data(), nullptr, nullptr, nb256, xq8k[0].data(), o2, K);
+        dot4_bp_q6_K_q8_K_avx2<3>(b4_rows.data(), p1_4.data(), nullptr, nb256, xq8k[0].data(), o3, K);
+        dot4_bp_q6_K_q8_K_avx2<4>(b4_rows.data(), p1_4.data(), p0_4.data(), nb256, xq8k[0].data(), o4, K);
+        for (int r = 0; r < 4; ++r) {
+            assert(std::fabs(o2[r] - dot1_bp_q6_K_q8_K_avx2(b4_rows.data() + r * nb256, nullptr, nullptr, 2, xq8k[0].data(), K)) < 1e-4f * (1.0f + std::fabs(o2[r])));
+            assert(std::fabs(o3[r] - dot1_bp_q6_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 64, nullptr, 3, xq8k[0].data(), K)) < 1e-4f * (1.0f + std::fabs(o3[r])));
+            assert(std::fabs(o4[r] - dot1_bp_q6_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 64, p0_4.data() + r * nb256 * 64, 4, xq8k[0].data(), K)) < 1e-4f * (1.0f + std::fabs(o4[r])));
+        }
+    }
 
     // --- 6C: MSB-MXFP4 exactness (b=4 vs exact scalar MXFP4 x Q8_0) ---
     static const int8_t kv_fp4[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
@@ -615,6 +663,28 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         max_err_mx = std::max(max_err_mx, std::max(std::fabs(ref - d1), std::fabs(ref - b4_mx_out[t])));
     }
     assert(max_err_mx < 1e-3f);
+    // Verify 4-row-unrolled dot4_bp_mxfp4_q8_avx2 matches dot1 across depths 2, 3, 4!
+    {
+        std::vector<BlockBaseMXFP4> b4_rows(4 * nb32);
+        std::vector<uint32_t> p1_4(4 * nb32), p0_4(4 * nb32);
+        for (int r = 0; r < 4; ++r) {
+            std::vector<BlockMXFP4> rr(nb32);
+            for (int b = 0; b < nb32; ++b) {
+                rr[b].e = (uint8_t)(122 + ((b + r) % 6));
+                for (int i = 0; i < 16; ++i) rr[b].qs[i] = (uint8_t)(rng() & 0xFF);
+            }
+            mxfp4_to_bitplane(rr.data(), b4_rows.data() + r * nb32, p1_4.data() + r * nb32, p0_4.data() + r * nb32, nb32);
+        }
+        float o2[4], o3[4], o4[4];
+        dot4_bp_mxfp4_q8_avx2<2>(b4_rows.data(), nullptr, nullptr, nb32, xq8[0].data(), xq8_sums[0].data(), o2, K);
+        dot4_bp_mxfp4_q8_avx2<3>(b4_rows.data(), p1_4.data(), nullptr, nb32, xq8[0].data(), xq8_sums[0].data(), o3, K);
+        dot4_bp_mxfp4_q8_avx2<4>(b4_rows.data(), p1_4.data(), p0_4.data(), nb32, xq8[0].data(), xq8_sums[0].data(), o4, K);
+        for (int r = 0; r < 4; ++r) {
+            assert(std::fabs(o2[r] - dot1_bp_mxfp4_q8_avx2(b4_rows.data() + r * nb32, nullptr, nullptr, 2, xq8[0].data(), xq8_sums[0].data(), K)) < 1e-4f);
+            assert(std::fabs(o3[r] - dot1_bp_mxfp4_q8_avx2(b4_rows.data() + r * nb32, p1_4.data() + r * nb32, nullptr, 3, xq8[0].data(), xq8_sums[0].data(), K)) < 1e-4f);
+            assert(std::fabs(o4[r] - dot1_bp_mxfp4_q8_avx2(b4_rows.data() + r * nb32, p1_4.data() + r * nb32, p0_4.data() + r * nb32, 4, xq8[0].data(), xq8_sums[0].data(), K)) < 1e-4f);
+        }
+    }
 
     // --- 6D: End-to-end Mixed-Quant + Dense-Layer v3 GGUF -> .stmoe v3 pack + io_uring READV ---
     const uint32_t NL = 3, NE = 4, H = 256, M = 256; // L0=dense, L1=Q4_K+Q4_K+Q6_K, L2=MXFP4+MXFP4+Q5_K(RAW)

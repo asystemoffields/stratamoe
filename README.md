@@ -1,6 +1,6 @@
 # StrataMoE
 
-**Run 16B–80B+ Sparse Mixture-of-Experts LLMs (including PLE/Engram architectures like `Qwen4-35B-A3B` & `DeepSeek-V4.1`) painlessly on 8 GB consumer laptops — up to `7.66 tok/s` (26B), `7.45 tok/s` (35B!), `4.40 tok/s` (80B!), and `3.75 tok/s` (55.5B `Qwen4` w/ 10.7 GiB PLE!) with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
+**Run 16B–80B+ Sparse Mixture-of-Experts LLMs (including PLE/Engram architectures like `Qwen4-35B-A3B` & `DeepSeek-V4.1`) painlessly on 8 GB consumer laptops — up to `8.51 tok/s` (35B!), `7.66 tok/s` (26B), `4.40 tok/s` (80B!), and `3.75 tok/s` (55.5B `Qwen4` w/ 10.7 GiB PLE!) with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
 
 StrataMoE v4 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
 
@@ -11,7 +11,7 @@ Every bundle below was packed, booted, and live-benchmarked on an **8 GB RAM lap
 | Model | Params (Active) | License | Bundle Size (`.spine.gguf` + `.v2.stmoe`) | Live 8 GB Laptop Speed (`pp128` / `tg64`) | One-Command Pull |
 |---|---:|---|---:|---|---|
 | **Qwen4-35B-A3B** *(v4 NVMe PLE!)* | **`55.5B / 3.0B`** | `Apache-2.0` | **`32.90 GB`** (`3.03` + `27.60 GiB`, `10.73 GiB` PLE offloaded!) | **`15.31` / `3.75 t/s`** (`2.84` exact, **`0.35 ms/tok`** PLE!) | `stratamoe pull Asystemoffields/Qwen4-35B-A3B-StrataMoE` |
-| **Qwen3.6-35B-A3B** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`, 100% 3-plane) | **`16.73` / `7.45 t/s`** (**`5.48` exact!** `81.5%` hit!) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
+| **Qwen3.6-35B-A3B** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`, 100% 3-plane) | **`18.94` / `8.51 t/s`** (**`5.97` exact!** `82.6%` hit!) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
 | **Qwen3-Coder-Next 80B-A3B** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`, 100% 3-plane) | **`8.96` / `4.40 t/s`** (`2.96` exact) | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
 | **Gemma 4 26B-A4B-it** | `25.2B / 3.8B` | `Apache-2.0` | **`14.46 GB`** (`1.48` + `11.98 GiB`, `CLIQ0001`) | **`17.73` / `7.66 t/s`** (`6.05` exact) | `stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE` |
 | **GLM-4.7-Flash 30B-A3B** | `29.9B / 3.0B` | `MIT` | **`18.31 GB`** (`1.44` + `15.62 GiB`, 100% 3-plane) | **`11.84` / `3.30 t/s`** (`2.74` exact) | `stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE` |
@@ -27,7 +27,8 @@ Every bundle below was packed, booted, and live-benchmarked on an **8 GB RAM lap
   - **`Q6_K` (`MSB-Q6_K`, `2.56/4.56/6.56 bpw`):** **`10.15 dB`** (`b=2`) → **`22.70 dB`** (`b=3`, 4-bit) → **`∞ dB` lossless (`b=4`, 6-bit)** — unlocks full 3-plane streaming on mixed `Q4_K_M` `down_exps` tensors!
   - **`MXFP4` (`MSB-MXFP4`, `2.25/3.25/4.25 bpw`):** 2-bit → 3-bit E2M0 → **`∞ dB` lossless E2M1** (`err = 0.00e+00`) — OpenAI `gpt-oss-20b` / `gpt-oss-120b`.
   - **All Other 30+ GGML Quant Types (`RAW` Lossless Fallback):** `Q5_K`, `IQ4_XS`, `IQ4_NL`, `Q3_K`, `Q2_K`, `Q8_0`, `Q5_0`, `F16`, `BF16`, and Unsloth Dynamic Quants stream losslessly via `io_uring` `O_DIRECT` + `BitplaneCache` + Elastic OS Memory Governor (even mixed per-layer alongside 3-plane tensors!).
-- **All 40+ MoE Architectures in `llama.cpp`:** Automatically hooks `ffn_moe_topk` and `ffn_moe_weights*` across fused (`gate_up + down`) and separate (`gate + up + down`) MoE models — Gemma 4, Qwen3-MoE, Qwen3-Next, GPT-OSS, OLMoE, DeepSeek V2/V3/R1, Mixtral, Llama 4, GLM-4 MoE, Granite, MiniMax, and more.
+- **All 40+ MoE Architectures in `llama.cpp` + Universal Shared-Expert DMA Overlap:** Automatically hooks `ffn_moe_argsort` (non-empty compute node) and `ffn_moe_weights*` across fused (`gate_up + down`) and separate (`gate + up + down`) MoE models — Gemma 4, Qwen3-MoE, Qwen3.5/3.6, Qwen3-Next, Qwen4, GPT-OSS, OLMoE, DeepSeek V2/V3/R1, Mixtral, Llama 4, GLM-4 MoE, Granite, MiniMax, and more — and schedules Shared Expert GEMVs concurrently with in-flight `io_uring` expert DMA across `qwen35moe`, `qwen3next`, `qwen4exp`, `deepseek2`, and `glm4-moe`.
+- **Hardware-Tuned Sequential AVX2 Bitplane Microkernels:** Template-specialized 1-row sequential `<DEPTH>` AVX2 kernels across all 4 progressive formats (`Q4_0`, `Q4_K`, `Q6_K`, `MXFP4`) with 3-instruction `vpbroadcastq + vpsrlvq + vpand` 2-bit unpack, 1-cycle `vpmaddwd` scale fusion, branchless hoisted SIMD `Q4_K`/`Q6_K` scale & bsum decoding, `src1` `Q8_K`/`Q8_0` quantization reuse across `ROLE_UP → ROLE_GATE`, and fast-path barrier skipping — cutting pure MoE compute by **`-41.6%` on `Qwen3.6-35B-A3B`** (`31.7 → 18.5 ms/tok`, **`7.45 → 8.51 t/s`**) and **`-54.1%` on `OLMoE-1B-7B`** (`30.5 → 14.0 ms/tok`, **`14.14 → 17.53 t/s`**) with zero re-packing of existing `.v2.stmoe` bundles.
 - **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor:** Splits RAM into **Pool A (`Base`)** and **Pool B (`P1/P0` suffixes)** with a strict prefix invariant (`P0 ⇒ P1 ⇒ Base`). Holding `Base` planes (`1.77 MiB` vs `3.19 MiB`) increases RAM capacity by **+30% (`~935` experts = `24.3%` of a 26B model in ~1.6 GiB!)**, driving **`74–80%` Base hit rates** and slashing NVMe reads to **`107 MiB/tok` (`18.3 ms/tok` exposed I/O)**. Under OS pressure, the Elastic Governor sheds `P0 → P1 → Base` via `madvise(MADV_DONTNEED)` before touching desktop apps.
 - **`BitAudit` Certified Lossless Rollback (`--preset bitaudit`):** Computes adaptive `b=2/3/4` bitplanes first, inspects the output logit margin $z_{(1)} - z_{(2)}$, and transparently rolls back only uncertain low-margin tokens (`2.2–4.9%` on real code) to lossless `b=4` — delivering **100% token-for-token exactness** on coding tasks at `6.5–7.2 t/s`.
 - **Co-Activation Clique Disk Ordering (`CLIQ0001`):** Optional routing-trace clique builder (`scripts/build_cliques.py`) reorders experts on disk so co-activated experts sit adjacent, cutting contiguous disk runs/layer by **`-42.2%` (`7.60 → 4.39`)** and tightening LBA span **`2.31×`**.
@@ -76,7 +77,7 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 
 | Real GGUF Format / Layout | v3 Encoding (0% Dup) | Pack Time | `exact` | `bitaudit` | `adaptive` | Exactness / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Q4_K_M`** *(mixed `Q4_K` + `Q6_K`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | `8.7 t/s` | **`9.4 t/s`** | **`13.4 t/s`** | `57.6 t/s` long-prompt Path B prefill; `85 MiB/tok` NVMe (`adaptive`) |
+| **`Q4_K_M`** *(mixed `Q4_K` + `Q6_K`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | `8.89 t/s` | **`9.4 t/s`** | **`17.53 t/s`** | `53.3 t/s` `pp128` (`14.0 ms/tok` MoE compute); `64.7 MiB/tok` NVMe (`adaptive`) |
 | **`MXFP4`** *(`gpt-oss` format)* | `MXFP4(3p)x48` | `7.8 s` | `11.4 t/s` | **`13.1 t/s`** | **`16.0 t/s`** | **100% char-identical to stock** (`exact` & `bitaudit`); `-46%` to `-53%` NVMe (`54–63 MiB/tok`) |
 | **`IQ4_XS` + `Q5_K`** *(universal `RAW`)* | `IQ4_XS(raw)x46, Q5_K(raw)x2` | `6.6 s` | — | **`12.4 t/s`** | — | Auto 100% Pool A (`PoolB=0`), `GovShrinks=0`, lossless native `ggml` SIMD |
 | **2-Shard Split GGUF** *(`-00001-of-00002`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | — | **`11.0 t/s`** | — | Auto-merges all shards into one `.v2.stmoe` sidecar (`97 MiB/tok`) |
@@ -142,7 +143,7 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
 
 ### Safety Flags & Memory Protection
 
-- `--cache auto` (default) caps `BitplaneCache` at **32% of physical RAM** (`~2.3 GiB` on 8 GB hosts) minus `--reserve` (`900 MiB` default OS headroom floor) and automatically deducts MTP drafter footprint (`STRATAMOE_MTP_RESERVE_MB`) when `--mtp` is enabled.
+- `--cache auto` (default) caps `BitplaneCache` at **52% of physical RAM** minus `--reserve` (`900 MiB` default OS headroom floor + `140 MiB` live safety cushion) and automatically deducts MTP drafter footprint (`STRATAMOE_MTP_RESERVE_MB`) when `--mtp` is enabled.
 - The Suffix-First Elastic Memory Governor monitors `/proc/meminfo` `MemAvailable` every 8 tokens and immediately frees `P0 → P1 → Base` slabs via `madvise(MADV_DONTNEED)` if you open heavy browser tabs or compilers.
 - `stratamoe` automatically blocks `--no-repack` / `-nr` (which disables `ggml` extra buffer types including `CPU_STRATAMOE`) so an 8 GB host can never accidentally try to load a 14+ GB model into RAM.
 

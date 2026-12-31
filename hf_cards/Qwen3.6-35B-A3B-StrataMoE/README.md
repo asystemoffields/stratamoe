@@ -24,7 +24,7 @@ language:
 
 # Qwen3.6-35B-A3B · StrataMoE Zero-Duplication 3-Plane Bundle
 
-Run **Alibaba's `Qwen3.6-35B-A3B` (`34.66B` total / `3B` active, 40 MoE layers × 256 experts `top-8`, 262K context)** at **5.48–7.45 tok/s decode (`16.73 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **`2.91 GiB` RAM still free for the OS**, **0 MiB page-cache bloat**, **0.00% weight duplication**, and **100% bit-exact lossless `Q4_K` / `Q6_K` reconstruction**.
+Run **Alibaba's `Qwen3.6-35B-A3B` (`34.66B` total / `3B` active, 40 MoE layers × 256 experts `top-8`, 262K context)** at **5.97–8.51 tok/s decode (`18.94 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **`2.64 GiB` RAM still free for the OS**, **0 MiB page-cache bloat**, **0.00% weight duplication**, and **100% bit-exact lossless `Q4_K` / `Q6_K` reconstruction**.
 
 This repository ships the **zero-duplication StrataMoE v3 pair** (`.spine.gguf` + `.v2.stmoe`): **`21.17 GB` total** — byte-for-byte matching the upstream `Q4_K_M` GGUF with **zero local repacking wait**.
 
@@ -35,9 +35,9 @@ This repository ships the **zero-duplication StrataMoE v3 pair** (`.spine.gguf` 
 
 ## Why Qwen3.6-35B-A3B is the fastest 35B MoE on 8 GB RAM
 
-- **Ultra-lean Resident Spine (`1.55 GiB`):** All `613` non-expert tensors stay in clean `CPU_REPACK` RAM, leaving **`~2.2 GiB`** for the hot-expert `BitplaneCache` (`16.2%` of all `10,240` experts pinned in RAM!) while still keeping **`2.91 GiB` free for the OS**.
-- **Extreme cache hit rate (`81.5%` Base hit from `16.2%` cached!):** Tiny per-expert Base slabs (`0.945 MiB`) let StrataMoE pin `1,664` hot experts in RAM, slashing cold NVMe traffic down to just **`71.2 MiB/tok`** (`34.5 ms` I/O wait per token!).
-- **100% Native 3-Plane Lossless Coverage (`120 / 120` tensors):** `100 × MSB-Q4_K` (`2.5 / 3.5 / 4.5 bpw`) + `20 × MSB-Q6_K` (`2.56 / 4.56 / 6.56 bpw`) — zero skipped experts, zero storage overhead.
+- **Ultra-lean Resident Spine (`1.55 GiB`):** All `613` non-expert tensors stay in clean `CPU_REPACK` RAM, leaving **`~2.1 GiB`** for the hot-expert `BitplaneCache` (`17.2%` of all `10,240` experts pinned in RAM!) while still keeping **`2.64 GiB` free for the OS** (`GovShrinks=0`).
+- **Extreme cache hit rate (`82.6%` Base hit from `17.2%` cached!):** Tiny per-expert Base slabs (`0.945 MiB`) let StrataMoE pin `1,761` hot experts in RAM, slashing cold NVMe traffic down to just **`71.4 MiB/tok`** (`31.0 ms` I/O wait per token, overlapped behind parallel Shared-Expert GEMV!).
+- **100% Native 3-Plane Lossless Coverage (`120 / 120` tensors):** `100 × MSB-Q4_K` (`2.5 / 3.5 / 4.5 bpw`) + `20 × MSB-Q6_K` (`2.56 / 4.56 / 6.56 bpw`) — zero skipped experts, zero storage overhead, powered by sequential SIMD AVX2 bitplane microkernels (`18.5 ms/tok` pure MoE compute across all 40 layers!).
 
 ---
 
@@ -49,14 +49,14 @@ Measured live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12
 
 | Mode | `pp128` Prefill | `tg64` Decode | Avg Bits | Base Hit (from Cache %) | NVMe Read / tok | GovShrinks | Free OS RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`adaptive`** *(recommended, 0 skipped experts)* | **`16.73 ± 0.80 t/s`** | **`7.45 ± 0.09 t/s`** | `3.14b` | **`81.5%`** *(16.2% cached)* | **`71.2 MiB`** (`-55%`) | **`0`** | `2,909 MiB` |
-| **`bitaudit`** *(hybrid-safe adaptive fallback)* | **`16.69 ± 0.79 t/s`** | **`7.39 ± 0.07 t/s`** | `3.11b` | **`81.2%`** *(15.9% cached)* | **`72.6 MiB`** | **`0`** | `2,915 MiB` |
-| **`exact`** *(100% bit-exact lossless `4.00b`)* | **`16.25 ± 1.20 t/s`** | **`5.48 ± 0.12 t/s`** | `4.00b` | **`76.0%`** *(12.1% cached)* | `159.0 MiB` | **`0`** | `2,911 MiB` |
+| **`adaptive`** *(recommended, 0 skipped experts)* | **`18.94 ± 0.80 t/s`** | **`8.51 ± 0.09 t/s`** | `2.98b` | **`82.6%`** *(17.2% cached)* | **`71.4 MiB`** (`-57%`) | **`0`** | `2,706 MiB` |
+| **`bitaudit`** *(hybrid-safe adaptive fallback)* | **`18.94 ± 0.66 t/s`** | **`8.37 ± 0.15 t/s`** | `2.96b` | **`82.0%`** *(16.7% cached)* | **`74.0 MiB`** | **`0`** | `2,724 MiB` |
+| **`exact`** *(100% bit-exact lossless `4.00b`)* | **`18.61 ± 1.05 t/s`** | **`5.97 ± 0.10 t/s`** | `4.00b` | **`74.6%`** *(11.3% cached)* | `167.6 MiB` | **`0`** | `2,764 MiB` |
 
-**Per-token latency breakdown (`adaptive` `tg64`, `135.8 ms/tok` = `7.45 t/s`):**
-- Resident Spine (`1.55 GiB` hybrid recurrent/attention + shared expert + `lm_head`): `69.6 ms`
-- Routed MoE AVX2 Bitplane Compute (all 8/8 experts/layer × 40 layers): `31.7 ms`
-- Exposed NVMe `io_uring READV` Wait (`71.2 MiB/tok`): **`34.5 ms`**
+**Per-token latency breakdown (`adaptive` `tg64`, `118.9 ms/tok` = `8.51 t/s`):**
+- Resident Spine (`1.55 GiB` hybrid recurrent/attention + shared expert + `lm_head`): `69.3 ms`
+- Routed MoE AVX2 Bitplane Compute (all 8/8 experts/layer × 40 layers): **`18.5 ms`**
+- Exposed NVMe `io_uring READV` Wait (`71.4 MiB/tok`, overlapped w/ Shared Expert): **`31.0 ms`**
 
 ---
 
@@ -94,7 +94,7 @@ stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE --dir ./models
 stratamoe serve ./models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf \
   --preset adaptive --ctx 8192 --reserve 900
 
-# Interactive terminal chat (100% lossless exact mode at 5.5 t/s!)
+# Interactive terminal chat (100% lossless exact mode at 6.0 t/s!)
 stratamoe run ./models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf \
   --preset exact --ctx 8192 --reserve 900
 ```

@@ -615,7 +615,9 @@ def cmd_bench(args):
     bench_stock  = BIN_STOCK / "llama-bench"
     threads = args.threads or physical_cores()
 
-    modes = [("exact", "exact"), ("bitaudit", "bitaudit"), ("adaptive", "adaptive")]
+    all_modes = {"exact": "exact", "bitaudit": "bitaudit", "adaptive": "adaptive", "hobbit": "hobbit", "turbo": "turbo"}
+    req = [m.strip() for m in args.presets.split(",") if m.strip()]
+    modes = [(m, all_modes[m]) for m in req if m in all_modes] or [("exact", "exact"), ("bitaudit", "bitaudit"), ("adaptive", "adaptive")]
     for label, preset in modes:
         print(f"\n=== StrataMoE v2 Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB) ===")
         env = build_strata_env(pack_path, preset, args.cache, args.reserve, 0.13, 0.28, True)
@@ -650,7 +652,7 @@ def add_common_runtime_args(p):
     p.add_argument("--ple-cache-mb", type=int, default=64, help="Bounded 4 KiB page cache in MiB for v4 offloaded PLE/Engram tables (default: 64)")
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
     p.add_argument("--ctx", type=int, default=8192, help="Context window tokens (default: 8192)")
-    p.add_argument("--threads", type=int, default=None, help="CPU threads (default: physical core count)")
+    p.add_argument("-t", "--threads", type=int, default=None, help="CPU threads (default: physical core count)")
     p.add_argument("--mtp", default=None, help="Path to MTP drafter .gguf (enables draft-mtp + MissStop)")
     p.add_argument("--draft-max", type=int, default=4, help="Max MTP draft tokens per step (default: 4)")
     p.add_argument("--audit-tau", type=float, default=1.20, help="BitAudit logit-margin threshold (default: 1.20)")
@@ -702,7 +704,8 @@ def main():
     p_bench.add_argument("--pack", default=None)
     p_bench.add_argument("--cache", default="auto")
     p_bench.add_argument("--reserve", type=int, default=900)
-    p_bench.add_argument("--threads", type=int, default=None)
+    p_bench.add_argument("-t", "--threads", type=int, default=None)
+    p_bench.add_argument("--presets", default="exact,bitaudit,adaptive", help="Comma-separated presets to benchmark (default: exact,bitaudit,adaptive)")
     p_bench.add_argument("-p", "--pp", type=int, default=128, help="Prompt prefill tokens (default: 128)")
     p_bench.add_argument("-n", "--tg", type=int, default=64, help="Decode tokens (default: 64)")
     p_bench.add_argument("-r", "--reps", type=int, default=2, help="Repetitions (default: 2)")
