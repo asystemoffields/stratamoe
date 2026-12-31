@@ -580,6 +580,24 @@ def launch_llama(binary_name: str, args, extra_args: list):
             "--spec-draft-n-max", str(args.draft_max),
             "--spec-draft-p-min", "0.0",
         ]
+    elif args.spec == "ngram":
+        cmd += [
+            "--spec-type", "ngram-simple",
+            "--spec-ngram-simple-size-n", "4",
+            "--spec-ngram-simple-size-m", "6",
+        ]
+    elif args.spec == "ngram-strict":
+        cmd += [
+            "--spec-type", "ngram-simple",
+            "--spec-ngram-simple-size-n", "5",
+            "--spec-ngram-simple-size-m", "6",
+        ]
+    elif args.spec == "mtp":
+        cmd += [
+            "--spec-type", "draft-mtp",
+            "--spec-draft-n-max", str(args.draft_max),
+            "--spec-draft-p-min", "0.0",
+        ]
     if binary_name == "llama-server":
         cmd += ["--host", args.host, "--port", str(args.port)]
         if not any(a in ("-np", "--parallel") for a in extra_args):
@@ -653,7 +671,9 @@ def add_common_runtime_args(p):
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
     p.add_argument("--ctx", type=int, default=8192, help="Context window tokens (default: 8192)")
     p.add_argument("-t", "--threads", type=int, default=None, help="CPU threads (default: physical core count)")
-    p.add_argument("--mtp", default=None, help="Path to MTP drafter .gguf (enables draft-mtp + MissStop)")
+    p.add_argument("--mtp", default=None, help="Path to external MTP drafter .gguf (enables draft-mtp + MissStop)")
+    p.add_argument("--spec", choices=["none", "ngram", "ngram-strict", "mtp"], default="none",
+                   help="Zero-RAM speculation: ngram (n=4,m=6, +28%% on code edits), ngram-strict (n=5,m=6), or built-in mtp")
     p.add_argument("--draft-max", type=int, default=4, help="Max MTP draft tokens per step (default: 4)")
     p.add_argument("--audit-tau", type=float, default=1.20, help="BitAudit logit-margin threshold (default: 1.20)")
     p.add_argument("--no-missstop", action="store_true", help="Disable MissStop confidence gating during MTP")

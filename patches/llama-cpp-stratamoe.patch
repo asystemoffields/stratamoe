@@ -1,8 +1,61 @@
+diff --git a/common/common.h b/common/common.h
+index 274c3a8..29dd31b 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -427,16 +427,38 @@ struct common_params_speculative {
+     }
+ 
+     uint32_t need_n_rs_seq() const {
+-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+-        });
+-
+-        return needs_rs_seq ? draft.n_max : 0u;
++        uint32_t n_rs = 0;
++        for (auto t : types) {
++            switch (t) {
++                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, draft.n_max));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
++                    n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(16u, ngram_simple.size_m));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
++                    n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(16u, ngram_map_k.size_m));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
++                    n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(16u, ngram_map_k4v.size_m));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
++                    n_rs = std::max<uint32_t>(n_rs, std::min<uint32_t>(16u, (uint32_t) std::max(0, ngram_mod.n_max)));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++                    n_rs = std::max<uint32_t>(n_rs, 8u);
++                    break;
++                default:
++                    break;
++            }
++        }
++        return n_rs;
+     }
+ };
+ 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 1a39ec1..ac93e8b 100644
+index 1a39ec1..d5af843 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -20,6 +20,42 @@
+@@ -20,6 +20,44 @@
  #include <map>
  #include <random>
  #include <cinttypes>
@@ -13,12 +66,14 @@ index 1a39ec1..ac93e8b 100644
 +// StrataMoE MissStop runtime hooks (resolved lazily via dlsym so builds without StrataMoE link cleanly)
 +namespace {
 +struct StrataSpecHooks {
++    bool  (*is_enabled)(void) = nullptr;
 +    bool  (*missstop_enabled)(void) = nullptr;
 +    float (*get_miss_rate)(void) = nullptr;
 +    void  (*set_survival)(const float *, int) = nullptr;
 +    void  (*record_spec)(int, int) = nullptr;
 +    StrataSpecHooks() {
 +#ifdef __linux__
++        is_enabled       = (bool (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_is_enabled");
 +        missstop_enabled = (bool (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_missstop_enabled");
 +        get_miss_rate    = (float (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_get_miss_rate");
 +        set_survival     = (void (*)(const float *, int)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_set_survival");
@@ -45,7 +100,7 @@ index 1a39ec1..ac93e8b 100644
  
  #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
  #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
-@@ -419,6 +455,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -419,6 +457,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -63,7 +118,7 @@ index 1a39ec1..ac93e8b 100644
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
  
-@@ -488,6 +535,21 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -488,6 +537,21 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                      continue;
                  }
  
@@ -85,7 +140,7 @@ index 1a39ec1..ac93e8b 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -532,6 +594,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -532,6 +596,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -100,7 +155,7 @@ index 1a39ec1..ac93e8b 100644
      }
  
      void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-@@ -866,6 +936,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -866,6 +938,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -118,7 +173,7 @@ index 1a39ec1..ac93e8b 100644
          // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
          // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
          // token after verify, or first generated token after prefill), matching the
-@@ -938,6 +1019,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -938,6 +1021,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                      continue;
                  }
  
@@ -139,7 +194,7 @@ index 1a39ec1..ac93e8b 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -978,6 +1073,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -978,6 +1075,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -154,7 +209,7 @@ index 1a39ec1..ac93e8b 100644
      }
  
      void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-@@ -2373,6 +2476,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2373,6 +2478,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -172,7 +227,7 @@ index 1a39ec1..ac93e8b 100644
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
  
-@@ -2466,6 +2580,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2466,6 +2582,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      continue;
                  }
  
@@ -194,7 +249,7 @@ index 1a39ec1..ac93e8b 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -2528,6 +2657,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2528,6 +2659,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -209,6 +264,19 @@ index 1a39ec1..ac93e8b 100644
      }
  
      void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+@@ -3382,9 +3521,9 @@ common_speculative_init_result::common_speculative_init_result(
+     // the draft context holds as many tokens per sequence as the target context
+     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+ 
+-    // note: for small models maybe we can set this to the maximum possible draft from all speculative types
+-    //       the extra memory for small models is likely negligible?
+-    cparams.n_rs_seq  = 0;
++    // Enable bounded recurrent rollback (rs_replay) on hybrid/recurrent draft models
++    // so draft_simple / ngram verification can roll back both target and draft without checkpoints.
++    cparams.n_rs_seq  = has_draft ? params.speculative.need_n_rs_seq() : 0u;
+     cparams.ctx_other = ctx_tgt;
+ 
+     std::string model_path;
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
 index 24f11e8..ce27005 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
@@ -294,7 +362,7 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..3e32b9f
+index 0000000..2e5517a
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
 @@ -0,0 +1,2819 @@
@@ -844,7 +912,7 @@ index 0000000..3e32b9f
 +// ============================================================================
 +class StrataRuntime {
 +public:
-+    static constexpr uint32_t MAX_DECODE_UNIQUE  = 56;
++    static constexpr uint32_t MAX_DECODE_UNIQUE  = 60;
 +    static constexpr uint32_t TRANSIENT_SLABS    = 64;
 +    static constexpr uint32_t PREFILL_CHUNK_EXPS = 4;
 +
@@ -1118,7 +1186,7 @@ index 0000000..3e32b9f
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
-+        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
++        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 12);
 +        if (layer == first_moe_layer_ && is_decode_like) {
 +            auto now = std::chrono::steady_clock::now();
 +            if (decode_batches_ > 0) {
@@ -2411,7 +2479,7 @@ index 0000000..3e32b9f
 +
 +        // 1. Parallel quantize src1 -> Q8_K/Q8_0 (or reuse cached src1 from ROLE_UP on ROLE_GATE!)
 +        const int64_t src1_total_rows = src1->ne[1] * src1->ne[2];
-+        const bool src1_hit = (role_ != ROLE_DOWN && n_tokens <= 8 && src1->type != vec_dot_type &&
++        const bool src1_hit = (role_ != ROLE_DOWN && n_tokens <= 12 && src1->type != vec_dot_type &&
 +                               rt.has_cached_src1(layer_, src1->data, vec_dot_type, src1->ne[0], src1_total_rows));
 +        if (src1_hit) {
 +            src1_wdata = rt.cached_src1_wdata();
@@ -2502,13 +2570,13 @@ index 0000000..3e32b9f
 +
 +        // Store freshly quantized src1 for instant reuse on ROLE_GATE (0 extra barriers!)
 +        if (ith == 0 && !src1_hit && (role_ == ROLE_UP || role_ == ROLE_GATE) &&
-+            n_tokens <= 8 && src1->type != vec_dot_type) {
++            n_tokens <= 12 && src1->type != vec_dot_type) {
 +            size_t n_sums = (vec_dot_type == GGML_TYPE_Q8_0) ? (size_t)(src1_total_rows * (src1->ne[0] >> 5)) : 0;
 +            rt.store_cached_src1(layer_, src1->data, vec_dot_type, src1->ne[0], src1_total_rows,
 +                                 src1_wdata, (size_t)src1_total_rows * row_size, q8_sums, n_sums);
 +        }
 +
-+        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
++        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 12);
 +
 +        // ====================================================================
 +        // PATH A: DECODE, MTP SPECULATIVE VERIFY (M=1..8), & MEDIUM PROMPTS
@@ -3067,7 +3135,7 @@ index 0000000..3e32b9f
 +        // Handle both [n_used, n_tokens] (2D) and [1, n_used, n_tokens] (3D from build_moe_ffn!)
 +        int n_used = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[1] : (int)tensor->ne[0];
 +        int n_tok  = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[2] : (int)tensor->ne[1];
-+        if (n_used >= 1 && n_tok >= 1 && n_tok <= 8) {
++        if (n_used >= 1 && n_tok >= 1 && n_tok <= 12) {
 +            rt.record_layer_probs(layer, (const float *) tensor->data, n_used, n_tok);
 +        }
 +        return;
@@ -3079,7 +3147,7 @@ index 0000000..3e32b9f
 +    if      (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) player = tensor->name + 17;
 +    else if (strncmp(tensor->name, "ffn_moe_argsort-",  16) == 0) player = tensor->name + 16;
 +    else if (strncmp(tensor->name, "ffn_moe_topk-",     13) == 0) player = tensor->name + 13;
-+    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
++    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 12 && tensor->data) {
 +        int layer = atoi(player);
 +        const struct ggml_tensor * logits = tensor->src[0];
 +        if (logits && logits->op == GGML_OP_VIEW)    logits = logits->src[0];
@@ -3837,3 +3905,40 @@ index 8471746..bd4a72a 100644
          // float experts (the BF16 MTP layer of NVFP4 files) and experts in host memory write F32, also with BF16 activations
          cur = build_add_act(moe_out, ffn_shexp);
          cb(cur, "ffn_out", il);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 02467d7..a4a0481 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4227,7 +4227,9 @@ private:
+                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+ 
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+-                const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++                const bool use_ckpt_dft =
++                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+ 
+                 const int n_draft_max = slot.get_n_draft_max();
+ 
+@@ -4291,7 +4293,9 @@ private:
+             slot.stats.n_draft_tokens += draft.size();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+-            const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++            const bool use_ckpt_dft =
++                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+ 
+             if (ctx_dft) {
+                 if (use_ckpt_dft) {
+@@ -5429,7 +5433,9 @@ private:
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                 const bool use_ckpt_tgt =
+                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)) ||
++                    (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
++                    (ctx_dft && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_dft));
+ 
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {

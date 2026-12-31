@@ -33,7 +33,7 @@ Every bundle below was packed, booted, and live-benchmarked on an **8 GB RAM lap
 - **`BitAudit` Certified Lossless Rollback (`--preset bitaudit`):** Computes adaptive `b=2/3/4` bitplanes first, inspects the output logit margin $z_{(1)} - z_{(2)}$, and transparently rolls back only uncertain low-margin tokens (`2.2–4.9%` on real code) to lossless `b=4` — delivering **100% token-for-token exactness** on coding tasks at `6.5–7.2 t/s`.
 - **Co-Activation Clique Disk Ordering (`CLIQ0001`):** Optional routing-trace clique builder (`scripts/build_cliques.py`) reorders experts on disk so co-activated experts sit adjacent, cutting contiguous disk runs/layer by **`-42.2%` (`7.60 → 4.39`)** and tightening LBA span **`2.31×`**.
 - **Async `io_uring` `READV` + Zero OS Page-Cache Bloat:** Streams cold bitplane ranges via scatter-gather `IORING_OP_READV` + `O_DIRECT` directly into 4 KiB-aligned user-space slabs, overlapped behind Gemma 4's dense Shared MLP, with `POSIX_FADV_DONTNEED` loader hygiene so Linux page cache stays `<1 GiB` and swap delta stays `0 MiB`.
-- **Speculative Decoding (`MissStop` + Zero-RAM `ngram-simple`):** Supports official Gemma 4 MTP drafters (`--mtp`) gated by live miss-rate **`MissStop`** (`+20.5%` to `+67%` over naive MTP) AND zero-RAM `--spec-type ngram-simple` for **`7.1–7.3 t/s`** code editing/refactoring with `0 MiB` draft memory.
+- **Speculative Decoding (DeltaNet O(1) `rs_replay` + Zero-RAM `--spec ngram` + `MissStop`):** Extends `llama.cpp` bounded recurrent snapshot rollback (`rs_replay`, eliminating 62.8 MiB checkpoint 2× replay!) to `ngram-*` and `draft-simple` across hybrid DeltaNet models (`Qwen3.6-35B`, `Qwen3-Coder-Next`, `Qwen4-35B`) and raises batch-verify decode limits (`n_tokens <= 12`, `MAX_DECODE_UNIQUE=60`). Pass `--spec ngram` (`n=4, m=6`, `0 MiB` extra RAM) for **`+28.3%` (`6.0 → 7.7 t/s` `adaptive`)** and **`+16.7%` (`4.2 → 4.9 t/s` `exact`)** on `Qwen3.6-35B-A3B` code editing, `--spec ngram-strict` (`n=5, m=6`) for mixed workloads, `--spec mtp` for built-in MTP heads, or `--mtp <file>` + live miss-rate **`MissStop`** for external Gemma 4 MTP drafters (`+20.5%` to `+67%` over naive MTP).
 - **Full `llama.cpp` Ecosystem:** Drop-in support for `llama-cli`, `llama-server` (OpenAI `/v1/chat/completions` + built-in Web Chat UI), `llama-bench`, and `llama-perplexity`.
 
 ---
@@ -109,9 +109,9 @@ stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit
 # 5. Or maximize interactive speed (7.66 t/s bench / 6.7-7.3 t/s real, 0 skipped experts)
 stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive
 
-# 6. Zero-RAM speculative acceleration for code editing & refactoring (+11-14%, 0 MiB extra RAM)
-stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit \
-  --spec-type ngram-simple --spec-ngram-simple-size-n 5 --spec-ngram-simple-size-m 6
+# 6. Zero-RAM speculative acceleration for code editing & refactoring (+28% on Qwen3.6, +11-14% on Gemma 4, 0 MiB extra RAM)
+stratamoe run /data/models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf --preset adaptive --spec ngram
+# (Or `--spec ngram-strict` for n=5,m=6 mixed chat/code, or `--spec mtp` for models with built-in MTP heads!)
 
 # 7. Launch an OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
 stratamoe serve /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive --port 8080
