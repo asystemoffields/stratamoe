@@ -93,11 +93,19 @@ struct GgufTensor {
     uint64_t shard_data_offset = 0;
 };
 
+struct GgufRawKv {
+    std::string key;
+    std::vector<uint8_t> raw;
+};
+
 struct GgufModel {
     uint64_t file_size = 0;
     uint64_t data_offset = 0;
+    uint32_t gguf_version = 3;
+    uint64_t alignment = 32;
     std::map<std::string, uint64_t> meta_u64;
     std::map<std::string, std::string> meta_str;
+    std::vector<GgufRawKv> raw_kvs;
     std::vector<GgufTensor> tensors;
 };
 
@@ -138,6 +146,11 @@ static uint64_t ggml_exact_nbytes(uint32_t ttype, uint64_t nel) {
         case 21: return (nel / 256) * 110;            // IQ3_S
         case 22: return (nel / 256) * 82;             // IQ2_S
         case 23: return (nel / 256) * 136;            // IQ4_XS
+        case 24: return nel * 1;                      // I8
+        case 25: return nel * 2;                      // I16
+        case 26: return nel * 4;                      // I32
+        case 27: return nel * 8;                      // I64
+        case 28: return nel * 8;                      // F64
         case 29: return (nel / 256) * 56;             // IQ1_M
         case 30: return nel * 2;                      // BF16
         case 34: return (nel / 256) * 54;             // TQ1_0
@@ -180,6 +193,7 @@ static bool parse_gguf_shard(int fd, uint32_t shard_idx, GgufModel& out, bool me
         fprintf(stderr, "Unsupported GGUF version %u\n", version);
         return false;
     }
+    if (shard_idx == 0) out.gguf_version = version;
 
     uint64_t shard_alignment = 32;
     auto skip_val = [&](auto& self, uint32_t vt, const std::string& key, bool store) -> void {
@@ -214,11 +228,16 @@ static bool parse_gguf_shard(int fd, uint32_t shard_idx, GgufModel& out, bool me
     };
 
     for (uint64_t i = 0; i < n_kv; ++i) {
+        size_t kv_start = pos;
         std::string k = read_str();
         uint32_t vt = read_u32();
         bool keep = merge_meta && (k.rfind("tokenizer.", 0) != 0);
         skip_val(skip_val, vt, k, keep);
+        if (shard_idx == 0) {
+            out.raw_kvs.push_back({k, std::vector<uint8_t>(buf.begin() + kv_start, buf.begin() + pos)});
+        }
     }
+    if (shard_idx == 0) out.alignment = shard_alignment;
 
     size_t start_idx = out.tensors.size();
     out.tensors.reserve(start_idx + (size_t)n_tensors);
@@ -394,11 +413,148 @@ static bool is_routed_expert_tensor(const std::string& name, uint32_t& out_layer
 }
 
 // ============================================================================
+// Zero-Duplication .spine.gguf Writer (Strips Routed Expert Weights to 0 Bytes!)
+// ============================================================================
+static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel& gm,
+                             const std::string& out_spine_path) {
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<const GgufTensor*> spine_tensors;
+    std::vector<const GgufTensor*> expert_tensors;
+    spine_tensors.reserve(gm.tensors.size());
+    uint64_t spine_bytes = 0, expert_bytes = 0;
+
+    for (const auto& t : gm.tensors) {
+        uint32_t L = 0;
+        std::string kind;
+        if (is_routed_expert_tensor(t.name, L, kind)) {
+            expert_tensors.push_back(&t);
+            expert_bytes += t.nbytes;
+        } else {
+            spine_tensors.push_back(&t);
+            spine_bytes += t.nbytes;
+        }
+    }
+    if (expert_tensors.empty()) {
+        fprintf(stderr, "[stmoe_pack] Error: no routed MoE expert tensors found for .spine.gguf\n");
+        return false;
+    }
+
+    // Filter out split.* metadata (merged into a single standalone .spine.gguf) and old spine flag
+    std::vector<const GgufRawKv*> kept_kvs;
+    kept_kvs.reserve(gm.raw_kvs.size() + 1);
+    for (const auto& kv : gm.raw_kvs) {
+        if (kv.key == "split.no" || kv.key == "split.count" ||
+            kv.key == "split.tensors.count" || kv.key == "stratamoe.spine_only") {
+            continue;
+        }
+        kept_kvs.push_back(&kv);
+    }
+
+    std::vector<const GgufTensor*> ordered;
+    ordered.reserve(spine_tensors.size() + expert_tensors.size());
+    ordered.insert(ordered.end(), spine_tensors.begin(), spine_tensors.end());
+    ordered.insert(ordered.end(), expert_tensors.begin(), expert_tensors.end());
+
+    uint64_t alignment = gm.alignment ? gm.alignment : 32;
+    std::vector<uint8_t> hdr_buf;
+    hdr_buf.reserve(4ULL * 1024 * 1024);
+    auto put_raw = [&](const void* p, size_t n) {
+        const uint8_t* b = (const uint8_t*)p;
+        hdr_buf.insert(hdr_buf.end(), b, b + n);
+    };
+    auto put_u8  = [&](uint8_t v)  { hdr_buf.push_back(v); };
+    auto put_u32 = [&](uint32_t v) { put_raw(&v, 4); };
+    auto put_u64 = [&](uint64_t v) { put_raw(&v, 8); };
+    auto put_str = [&](const std::string& s) { put_u64(s.size()); put_raw(s.data(), s.size()); };
+
+    put_raw("GGUF", 4);
+    put_u32(gm.gguf_version);
+    put_u64(ordered.size());
+    put_u64(kept_kvs.size() + 1);
+
+    for (const auto* kv : kept_kvs) put_raw(kv->raw.data(), kv->raw.size());
+    // Tag: stratamoe.spine_only = true (GGUF_TYPE_BOOL = 7)
+    put_str("stratamoe.spine_only");
+    put_u32(7);
+    put_u8(1);
+
+    uint64_t cur_rel = 0;
+    for (const auto* t : ordered) {
+        put_str(t->name);
+        put_u32((uint32_t)t->dims.size());
+        for (uint64_t d : t->dims) put_u64(d);
+        put_u32(t->ttype);
+        put_u64(cur_rel);
+        cur_rel += align_up(t->nbytes, alignment);
+    }
+
+    size_t padded_hdr = (size_t)align_up(hdr_buf.size(), alignment);
+    hdr_buf.resize(padded_hdr, 0);
+
+    int ofd = ::open(out_spine_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (ofd < 0) { perror("open out_spine_path"); return false; }
+
+    if (!write_all(ofd, hdr_buf.data(), hdr_buf.size())) { ::close(ofd); return false; }
+
+    // Stream ONLY Resident Spine tensors (0 bytes written for trailing routed expert tensors!)
+    std::vector<uint8_t> io_buf(16ULL * 1024 * 1024);
+    uint64_t bytes_since_sync = 0;
+    for (const auto* t : spine_tensors) {
+        int sfd = shard_fds[t->shard_idx];
+        uint64_t src_off = t->shard_data_offset + t->rel_offset;
+        uint64_t rem = t->nbytes;
+        while (rem > 0) {
+            size_t chunk = (size_t)std::min<uint64_t>(rem, io_buf.size());
+            if (!pread_all(sfd, io_buf.data(), chunk, src_off)) { ::close(ofd); return false; }
+            if (!write_all(ofd, io_buf.data(), chunk)) { ::close(ofd); return false; }
+            src_off += chunk;
+            rem -= chunk;
+            bytes_since_sync += chunk;
+        }
+        uint64_t pad = align_up(t->nbytes, alignment) - t->nbytes;
+        if (pad > 0 && !write_zeros(ofd, (size_t)pad)) { ::close(ofd); return false; }
+
+        if (bytes_since_sync >= 128ULL * 1024 * 1024) {
+            fdatasync(ofd);
+            posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+            for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            bytes_since_sync = 0;
+        }
+    }
+
+    fsync(ofd);
+    posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+    struct stat ost;
+    uint64_t out_size = (fstat(ofd, &ost) == 0) ? (uint64_t)ost.st_size : (hdr_buf.size() + spine_bytes);
+    ::close(ofd);
+
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("[stmoe_pack] Wrote zero-dup Spine GGUF: %s\n", out_spine_path.c_str());
+    printf("  Spine tensors : %zu (%.2f GiB on disk, in %.1fs)\n",
+           spine_tensors.size(), out_size / (1024.0 * 1024.0 * 1024.0), dt);
+    printf("  Stripped exps : %zu (%.2f GiB omitted -> stored only in .v2.stmoe)\n",
+           expert_tensors.size(), expert_bytes / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+static int cmd_spine_gguf(const std::string& in_path, const std::string& out_spine_path) {
+    std::vector<int> shard_fds;
+    auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
+    GgufModel gm;
+    if (!open_gguf_all_shards(in_path, shard_fds, gm)) { close_shards(); return 1; }
+    bool ok = write_spine_gguf(shard_fds, gm, out_spine_path);
+    for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close_shards();
+    return ok ? 0 : 1;
+}
+
+// ============================================================================
 // Mode 1: High-Speed Single-Pass Universal GGUF -> .stmoe (v1 / v2 / v3) Repacker
 // ============================================================================
 static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path,
                          bool build_q2, bool sidecar, bool v2_bitplane, bool force_v3,
-                         const std::string& cliques_path, int n_threads) {
+                         const std::string& cliques_path, const std::string& spine_out_path,
+                         int n_threads) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<int> shard_fds;
     auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
@@ -849,7 +1005,9 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                 }
             }
             for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            if ((L + 1) % 5 == 0 || (L + 1) == hdr.n_layers) {
+            fdatasync(ofd);
+            posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+            if ((L + 1) % 4 == 0 || (L + 1) == hdr.n_layers) {
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("  [%2u/%2u layers] %.1f%% elapsed=%.1fs\n",
                        L + 1, hdr.n_layers, 100.0 * (L + 1) / hdr.n_layers, dt);
@@ -953,6 +1111,10 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
             }
 
             for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if ((L + 1) % 4 == 0 || (L + 1) == hdr.n_layers) {
+                fdatasync(ofd);
+                posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+            }
             if ((L + 1) % 5 == 0 || (L + 1) == hdr.n_layers) {
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("  [%2u/%2u layers] %.1f%% elapsed=%.1fs\n",
@@ -965,6 +1127,13 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     fsync(ofd);
     posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
     ::close(ofd);
+
+    if (!spine_out_path.empty()) {
+        if (!write_spine_gguf(shard_fds, gm, spine_out_path)) {
+            close_shards();
+            return 1;
+        }
+    }
     close_shards();
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1148,9 +1317,10 @@ static int cmd_gen_gemma4_26b(const std::string& out_path, bool build_q2, uint32
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage:\n"
-                        "  %s pack <input.gguf> <output.stmoe> [--v2|--v3] [--no-q2] [--sidecar] [--cliques FILE] [--threads N]\n"
+                        "  %s pack <input.gguf> <output.stmoe> [--v2|--v3] [--no-q2] [--sidecar] [--cliques FILE] [--spine FILE] [--threads N]\n"
+                        "  %s spine <input.gguf> <output.spine.gguf>\n"
                         "  %s gen-gemma4-26b <output.stmoe> [--no-q2] [--layers N]\n",
-                argv[0], argv[0]);
+                argv[0], argv[0], argv[0]);
         return 1;
     }
     std::string mode = argv[1];
@@ -1159,6 +1329,7 @@ int main(int argc, char** argv) {
     bool v2_bitplane = false;
     bool force_v3 = false;
     std::string cliques_path;
+    std::string spine_out_path;
     uint32_t layers = 30;
     int threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 2; i < argc; ++i) {
@@ -1167,10 +1338,12 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--v2") == 0) v2_bitplane = true;
         else if (strcmp(argv[i], "--v3") == 0) { v2_bitplane = true; force_v3 = true; }
         else if (strcmp(argv[i], "--cliques") == 0 && i + 1 < argc) cliques_path = argv[++i];
+        else if (strcmp(argv[i], "--spine") == 0 && i + 1 < argc) spine_out_path = argv[++i];
         else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layers = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
-    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, v2_bitplane, force_v3, cliques_path, threads);
+    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, v2_bitplane, force_v3, cliques_path, spine_out_path, threads);
+    if (mode == "spine" && argc >= 4) return cmd_spine_gguf(argv[2], argv[3]);
     if (mode == "gen-gemma4-26b" && argc >= 3) return cmd_gen_gemma4_26b(argv[2], build_q2, layers);
     fprintf(stderr, "Invalid arguments\n");
     return 1;

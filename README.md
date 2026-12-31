@@ -79,35 +79,40 @@ cd stratamoe
 # 2. Check your laptop's RAM, SIMD flags, NVMe drive, and recommended settings
 stratamoe doctor
 
-# 3. Pull any curated MoE GGUF (gemma4-26b, qwen3-30b, gpt-oss-20b, olmoe-7b, qwen3-next-80b) — or pass ANY local MoE GGUF!
-stratamoe pull gemma4-26b --dir /data/models
-# Also supported: stratamoe pull olmoe-7b | gpt-oss-20b | qwen3-30b | qwen3-next-80b
+# 3. Pull a pre-packed zero-duplication StrataMoE repo from Hugging Face (1x size, 0s pack wait!)
+stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir /data/models
+# Or pull any upstream GGUF (alias, `org/repo:file.gguf`, or URL):
+#   stratamoe pull gemma4-26b | qwen3-coder-next | glm-4.7-flash | olmoe-7b | deepseek-coder-v2-lite
 
-# 4. Run interactive chat! (First run auto-packs a 0%-dup 3-plane .v2.stmoe sidecar once — works on split GGUFs too!)
-stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit
+# 4. Run interactive chat! (Zero pack wait for `.spine.gguf`, or auto-packs once for raw `.gguf`!)
+stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit
 
 # 5. Or maximize interactive speed (7.66 t/s bench / 6.7-7.3 t/s real, 0 skipped experts)
-stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset adaptive
+stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive
 
 # 6. Zero-RAM speculative acceleration for code editing & refactoring (+11-14%, 0 MiB extra RAM)
-stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit \
+stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit \
   --spec-type ngram-simple --spec-ngram-simple-size-n 5 --spec-ngram-simple-size-m 6
 
 # 7. Launch an OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit --port 8080
+stratamoe serve /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive --port 8080
 
-# 8. Optional: Build Co-Activation Cliques (CLIQ0001) to cut disk runs -42%
+# 8. Convert ANY MoE GGUF into a 0%-duplication `.spine.gguf` + `.v2.stmoe` bundle (reclaim half your SSD!)
+stratamoe pack /data/models/my-moe.gguf --spine
+# (Or extract `.spine.gguf` from an already-packed model in ~2-4s: `stratamoe pack my-moe.gguf --spine-only`)
+
+# 9. Optional: Build Co-Activation Cliques (CLIQ0001) to cut disk runs -42%
 STRATAMOE_TRACE_OUT=/tmp/trace.bin stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf -p "Your prompts..." -n 256
 python3 scripts/build_cliques.py /tmp/trace.bin -o /tmp/gemma4.cliques
-stratamoe pack /data/models/gemma-4-26B_q4_0-it.gguf --cliques /tmp/gemma4.cliques
+stratamoe pack /data/models/gemma-4-26B_q4_0-it.gguf --cliques /tmp/gemma4.cliques --spine
 
-# 9. Optional: Official Gemma 4 MTP speculative drafter + MissStop (shines on 12-16 GB+ hosts)
+# 10. Optional: Official Gemma 4 MTP speculative drafter + MissStop (shines on 12-16 GB+ hosts)
 stratamoe pull gemma4-26b-mtp --dir /data/models
-stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset adaptive \
+stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive \
   --mtp /data/models/mtp-gemma-4-26B-A4B-it-Q8_0.gguf --draft-max 4
 
-# 10. Run benchmarks on your hardware (exact / bitaudit / adaptive)
-stratamoe bench /data/models/gemma-4-26B_q4_0-it.gguf
+# 11. Run benchmarks on your hardware (exact / bitaudit / adaptive)
+stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
 ```
 
 ### Choosing a Preset
@@ -138,9 +143,11 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.gguf
 | [include/expert_cache.hpp](include/expert_cache.hpp) | Legacy v1 global zero-copy slab-swap `StrataCache` |
 | [include/io_uring_engine.hpp](include/io_uring_engine.hpp) | Raw Linux `io_uring` (`IORING_OP_READ` + scatter-gather `IORING_OP_READV`) + `O_DIRECT` LBA-sorted async DMA |
 | [include/quant_kernels.hpp](include/quant_kernels.hpp) | Legacy v1 AVX2/FMA `Q4_0` & basis-matched `Q2_S` (2.5 bpw) kernels |
-| [tools/stmoe_pack.cpp](tools/stmoe_pack.cpp) | Streaming low-RAM universal GGUF (single & split shards) → `.v2.stmoe` / `.stmoe` packer |
+| [tools/stmoe_pack.cpp](tools/stmoe_pack.cpp) | Streaming low-RAM universal GGUF (single & split shards) → `.v2.stmoe` + zero-dup `.spine.gguf` packer |
 | [scripts/build_cliques.py](scripts/build_cliques.py) | Greedy co-activation clique LBA optimizer (`STRATAMOE_TRACE_OUT` → `CLIQ0001`) |
-| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 6-suite automated correctness, multi-quant lossless bitplane, & split-GGUF test runner (`make test`) |
+| [scripts/hf_publish.py](scripts/hf_publish.py) | Validator & chunked Hugging Face Hub uploader for zero-duplication `.spine.gguf` + `.v2.stmoe` releases |
+| [hf_cards/](hf_cards/) | Ready-to-publish Hugging Face Model Cards (`README.md`) with verified 8 GB laptop benchmarks |
+| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 6-suite automated correctness, multi-quant lossless bitplane, split-GGUF & `.spine.gguf` test runner (`make test`) |
 | [DESIGN.md](DESIGN.md) | Full hardware physics audit, v1 & v2 architecture spec, ablations, and cross-hardware scaling matrix |
 
 ---

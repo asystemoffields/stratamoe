@@ -2677,7 +2677,7 @@ index eaa7e7f..0cf90a9 100644
  }
  
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..e4663b2 100644
+index 43d001b..6b3b61f 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -14,6 +14,9 @@
@@ -2690,7 +2690,7 @@ index 43d001b..e4663b2 100644
  
  static const size_t kiB = 1024;
  static const size_t MiB = 1024*kiB;
-@@ -1886,6 +1889,12 @@ bool llama_model_loader::load_all_data(
+@@ -1886,6 +1889,17 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -2699,11 +2699,16 @@ index 43d001b..e4663b2 100644
 +            size_done += n_size;
 +            continue;
 +        }
++        if (weight->offs + n_size > files.at(weight->idx)->size()) {
++            throw std::runtime_error(format(
++                "StrataMoE .spine.gguf tensor '%s' requires CPU_STRATAMOE (do not pass --no-repack / -nr)",
++                cur->name));
++        }
 +
          const bool from_mapping = use_mmap || lazy.has(cur);
  
          if (from_mapping) {
-@@ -2018,6 +2027,12 @@ bool llama_model_loader::load_all_data(
+@@ -2018,6 +2032,12 @@ bool llama_model_loader::load_all_data(
                      }
                  }
              }
@@ -2716,7 +2721,7 @@ index 43d001b..e4663b2 100644
          }
  
          size_done += n_size;
-@@ -2059,6 +2074,13 @@ bool llama_model_loader::load_all_data(
+@@ -2059,6 +2079,13 @@ bool llama_model_loader::load_all_data(
                  }
              }
          }
@@ -2730,6 +2735,53 @@ index 43d001b..e4663b2 100644
          if (progress_callback) {
              // Even though the model is done loading, we still honor
              // cancellation since we need to free allocations.
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 4fce1ea..173c3b0 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -10,6 +10,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <set>
+@@ -43,7 +44,33 @@ struct llama_model_loader {
+ 
+             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
+             if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
+-                throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
++                // StrataMoE zero-duplication .spine.gguf: routed MoE expert tensors live exclusively in
++                // the companion .v2.stmoe container and are stripped from the tail of .spine.gguf.
++                bool stratamoe_spine_ok = false;
++                if (const char * sp = std::getenv("STRATAMOE_PACK"); sp && *sp) {
++                    const char * nm = ggml_get_name(tensor);
++                    if (nm && std::strncmp(nm, "blk.", 4) == 0) {
++                        const char * dot2 = std::strchr(nm + 4, '.');
++                        if (dot2) {
++                            const char * suf = dot2 + 1;
++                            if (std::strcmp(suf, "ffn_gate_up_exps.weight") == 0 ||
++                                std::strcmp(suf, "ffn_gate_exps.weight")    == 0 ||
++                                std::strcmp(suf, "ffn_up_exps.weight")      == 0 ||
++                                std::strcmp(suf, "ffn_down_exps.weight")    == 0) {
++                                stratamoe_spine_ok = true;
++                            }
++                        }
++                    }
++                }
++                if (!stratamoe_spine_ok) {
++                    if (gguf_find_key(gguf_ctx, "stratamoe.spine_only") >= 0) {
++                        throw std::runtime_error(format(
++                            "tensor '%s' is stored in the companion StrataMoE .v2.stmoe file; "
++                            "run via `stratamoe` or set STRATAMOE_PACK=<model>.v2.stmoe",
++                            ggml_get_name(tensor)));
++                    }
++                    throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
++                }
+             }
+         }
+     };
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 2ad84fe..28d19f6 100644
 --- a/src/llama-model.cpp

@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -622,6 +623,8 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     const size_t SZ_MX  = (size_t)(H * M / 32)  * sizeof(BlockMXFP4);
     const size_t SZ_Q5K = (size_t)(H * M / 256) * 176;
 
+    std::vector<uint8_t> dense0(H * 4);
+    for (auto& b : dense0) b = (uint8_t)(rng() & 0xFF);
     std::vector<uint8_t> l1_g(NE * SZ_Q4K), l1_u(NE * SZ_Q4K), l1_d(NE * SZ_Q6K);
     std::vector<uint8_t> l2_g(NE * SZ_MX),  l2_u(NE * SZ_MX),  l2_d(NE * SZ_Q5K);
     for (auto* v : {&l1_g, &l1_u, &l1_d, &l2_g, &l2_u, &l2_d})
@@ -639,7 +642,7 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         auto w_kv_str = [&](const std::string& k, const std::string& v) { w_str(k); w_u32(8); w_str(v); };
 
         fwrite("GGUF", 1, 4, f);
-        w_u32(3); w_u64(6); w_u64(5);
+        w_u32(3); w_u64(7); w_u64(5);
         w_kv_str("general.architecture", "qwen3moe");
         w_kv_u32("qwen3moe.block_count", NL);
         w_kv_u32("qwen3moe.embedding_length", H);
@@ -654,6 +657,9 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         w_tinfo("blk.1.ffn_gate_exps.weight", 12, l1_g.size());
         w_tinfo("blk.1.ffn_up_exps.weight",   12, l1_u.size());
         w_tinfo("blk.1.ffn_down_exps.weight", 14, l1_d.size());
+        // Put dense Spine tensor in the middle to verify .spine.gguf reorders Spine before Experts!
+        w_str("blk.0.ffn_gate.weight"); w_u32(1); w_u64(H); w_u32(0); w_u64(off);
+        off = align_up(off + dense0.size(), 32);
         w_tinfo("blk.2.ffn_gate_exps.weight", 39, l2_g.size());
         w_tinfo("blk.2.ffn_up_exps.weight",   39, l2_u.size());
         w_tinfo("blk.2.ffn_down_exps.weight", 13, l2_d.size());
@@ -667,6 +673,7 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
             if (p > 0) { std::vector<uint8_t> zz(p, 0); fwrite(zz.data(), 1, p, f); }
         };
         w_al(l1_g); w_al(l1_u); w_al(l1_d);
+        w_al(dense0);
         w_al(l2_g); w_al(l2_u); w_al(l2_d);
         fclose(f);
     }
@@ -789,7 +796,28 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     assert(memcmp((uint8_t*)bsh + lds4[1].roles[2].base_off, l2_d.data() + 2 * SZ_Q5K, SZ_Q5K) == 0);
     free(bsh);
 
-    printf("  MSB-Q4_K err=%.2e | MSB-Q6_K err=%.2e | MSB-MXFP4 err=%.2e | v3 Mixed+Dense+Split+RAW -> PASS!\n",
+    // --- 6F: Zero-Duplication .spine.gguf Extraction (preserves Dense Layer 0, strips experts!) ---
+    std::string spine_path = tmp_dir + "/unit_v3_mixed.spine.gguf";
+    assert(system((pack_bin + " spine " + gguf_v3 + " " + spine_path).c_str()) == 0);
+    {
+        struct stat st_full, st_spine;
+        assert(::stat(gguf_v3.c_str(), &st_full) == 0);
+        assert(::stat(spine_path.c_str(), &st_spine) == 0);
+        // Spine must strip >80% of the expert bytes while keeping header + dense blk.0.ffn_gate.weight intact!
+        assert(st_spine.st_size < st_full.st_size / 3);
+        FILE* sf = fopen(spine_path.c_str(), "rb");
+        assert(sf != nullptr);
+        std::vector<uint8_t> sbuf((size_t)st_spine.st_size);
+        assert(fread(sbuf.data(), 1, sbuf.size(), sf) == sbuf.size());
+        fclose(sf);
+        assert(memcmp(sbuf.data(), "GGUF", 4) == 0);
+        const char* tag = "stratamoe.spine_only";
+        assert(std::search(sbuf.begin(), sbuf.end(), tag, tag + strlen(tag)) != sbuf.end());
+        // Dense Layer 0 weights must still be present verbatim in .spine.gguf!
+        assert(std::search(sbuf.begin(), sbuf.end(), dense0.begin(), dense0.end()) != sbuf.end());
+    }
+
+    printf("  MSB-Q4_K err=%.2e | MSB-Q6_K err=%.2e | MSB-MXFP4 err=%.2e | v3 Mixed+Dense+Split+RAW+Spine -> PASS!\n",
            max_err_q4k, max_err_q6k, max_err_mx);
 }
 

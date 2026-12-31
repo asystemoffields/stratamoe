@@ -12,6 +12,7 @@ Zero-dependency CLI wrapper around StrataMoE v2-powered llama.cpp (CPU_STRATAMOE
 
 import argparse
 import concurrent.futures
+import json
 import os
 import platform
 import shutil
@@ -72,6 +73,11 @@ MODEL_ALIASES = {
         "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
         "desc": "Alibaba Qwen3.6-35B-A3B (UD-Q4_K_M, ~22.1 GB, 2.38 GiB Spine, v3, Apache-2.0)",
     },
+    "deepseek-coder-v2-lite": {
+        "url": "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+        "filename": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+        "desc": "DeepSeek-Coder-V2-Lite 16B A2.4B Instruct (Q4_K_M, 10.4 GB, 0.78 GiB Spine, v3)",
+    },
 }
 
 
@@ -99,18 +105,39 @@ def physical_cores() -> int:
     return max(1, (os.cpu_count() or 4) // 2)
 
 
+def spine_stem_path(gguf_path: Path) -> Path:
+    """Return path with '.spine.gguf' or '.gguf' stripped so companions map cleanly."""
+    name = gguf_path.name
+    if name.endswith(".spine.gguf"):
+        return gguf_path.with_name(name[:-len(".spine.gguf")])
+    if name.endswith(".gguf"):
+        return gguf_path.with_name(name[:-len(".gguf")])
+    return gguf_path.with_suffix("")
+
+
 def default_pack_path(gguf_path: Path) -> Path:
-    v2 = gguf_path.with_suffix(".v2.stmoe")
-    if v2.exists() and v2.stat().st_size > 4096:
-        return v2
-    v1 = gguf_path.with_suffix(".stmoe")
-    if v1.exists() and v1.stat().st_size > 4096:
-        return v1
-    return v2
+    base = spine_stem_path(gguf_path)
+    for ext in (".v2.stmoe", ".stmoe"):
+        cand = base.with_name(base.name + ext)
+        if cand.exists() and cand.stat().st_size > 4096:
+            return cand
+    v2_raw = gguf_path.with_suffix(".v2.stmoe")
+    if v2_raw.exists() and v2_raw.stat().st_size > 4096:
+        return v2_raw
+    return base.with_name(base.name + ".v2.stmoe")
 
 
-def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: bool = True, cliques: str = None) -> Path:
-    if pack_path.exists() and pack_path.stat().st_size > 4096:
+def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: bool = True,
+                  cliques: str = None, spine_out: Path = None) -> Path:
+    if gguf_path.name.endswith(".spine.gguf"):
+        if pack_path.exists() and pack_path.stat().st_size > 4096:
+            return pack_path
+        sys.exit(
+            f"[stratamoe] Missing companion expert pack for .spine.gguf: {pack_path}\n"
+            f"  A .spine.gguf contains only the Resident Spine (experts live in .v2.stmoe).\n"
+            f"  Download both files together (e.g. `stratamoe pull <org>/<repo>`) or pass `--pack <file.v2.stmoe>`."
+        )
+    if pack_path.exists() and pack_path.stat().st_size > 4096 and spine_out is None:
         return pack_path
     if not STMOE_PACK.exists():
         sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
@@ -137,6 +164,8 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
         cmd.append("--no-q2")
     if cliques:
         cmd += ["--cliques", str(cliques)]
+    if spine_out is not None:
+        cmd += ["--spine", str(spine_out)]
     rc = subprocess.call(cmd)
     if rc != 0:
         if tmp_path.exists():
@@ -226,45 +255,50 @@ def cmd_pack(args):
     gguf_path = Path(args.model).resolve()
     if not gguf_path.exists():
         sys.exit(f"[stratamoe] Model not found: {gguf_path}")
+
+    stem = spine_stem_path(gguf_path)
+    spine_out = Path(args.spine_out).resolve() if args.spine_out else stem.with_name(stem.name + ".spine.gguf")
+
+    if args.spine_only:
+        if not STMOE_PACK.exists():
+            sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
+        if spine_out.exists() and not args.force:
+            print(f"[stratamoe] Already exists: {spine_out} (use --force to overwrite)")
+            return
+        rc = subprocess.call([str(STMOE_PACK), "spine", str(gguf_path), str(spine_out)])
+        if rc != 0:
+            sys.exit(f"[stratamoe] stmoe_pack spine failed with exit code {rc}")
+        return
+
     use_v2 = not args.v1
-    default_out = gguf_path.with_suffix(".v2.stmoe" if use_v2 else ".stmoe")
+    default_out = stem.with_name(stem.name + (".v2.stmoe" if use_v2 else ".stmoe"))
     pack_path = Path(args.out).resolve() if args.out else default_out
     if pack_path.exists() and not args.force:
         print(f"[stratamoe] Already exists: {pack_path} (use --force to overwrite)")
+        if args.spine and (not spine_out.exists() or args.force):
+            rc = subprocess.call([str(STMOE_PACK), "spine", str(gguf_path), str(spine_out)])
+            if rc != 0:
+                sys.exit(f"[stratamoe] stmoe_pack spine failed with exit code {rc}")
         return
     if pack_path.exists():
         pack_path.unlink()
-    ensure_packed(gguf_path, pack_path, no_q2=args.no_q2, v2=use_v2, cliques=args.cliques)
+    ensure_packed(
+        gguf_path,
+        pack_path,
+        no_q2=args.no_q2,
+        v2=use_v2,
+        cliques=args.cliques,
+        spine_out=(spine_out if args.spine else None),
+    )
 
 
-def cmd_pull(args):
-    if args.alias in MODEL_ALIASES:
-        spec = MODEL_ALIASES[args.alias]
-    elif args.alias.startswith("http://") or args.alias.startswith("https://"):
-        url = args.alias
-        fname = url.split("?")[0].rstrip("/").split("/")[-1]
-        spec = {"url": url, "filename": fname, "desc": f"Direct URL ({fname})"}
-    elif ":" in args.alias and "/" in args.alias.split(":", 1)[0]:
-        repo, path_in_repo = args.alias.split(":", 1)
-        fname = path_in_repo.rstrip("/").split("/")[-1]
-        spec = {
-            "url": f"https://huggingface.co/{repo}/resolve/main/{path_in_repo}",
-            "filename": fname,
-            "desc": f"Hugging Face {repo} :: {path_in_repo}",
-        }
-    else:
-        print("Available curated MoE aliases (or pass `org/repo:file.gguf` or a direct URL):")
-        for k, v in MODEL_ALIASES.items():
-            print(f"  {k:<18s} — {v['desc']}")
-        sys.exit(1)
+def download_url_zero_bloat(url: str, out_path: Path, desc: str):
+    """Download a large file with chunk-level resume and zero Linux page-cache bloat."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = out_path.with_name(out_path.name + ".part")
+    state_path = out_path.with_name(out_path.name + ".chunks")
 
-    out_dir = Path(args.dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / spec["filename"]
-    part_path = out_path.with_suffix(".gguf.part")
-    state_path = out_path.with_suffix(".gguf.chunks")
-
-    req = urllib.request.Request(spec["url"], method="HEAD", headers={"User-Agent": "StrataMoE/2"})
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "StrataMoE/2"})
     with urllib.request.urlopen(req, timeout=20) as r:
         total = int(r.headers["Content-Length"])
 
@@ -285,7 +319,7 @@ def cmd_pull(args):
 
     todo = [r for r in all_ranges if r[0] not in done_set]
     done = sum(e - s + 1 for idx, s, e in all_ranges if idx in done_set)
-    print(f"[stratamoe] Pulling {spec['desc']}")
+    print(f"[stratamoe] Pulling {desc}")
     print(f"  Destination: {out_path} ({total/1e9:.2f} GB{f', resuming from {done/1e9:.2f} GB' if done else ''})")
 
     fd = os.open(part_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -305,7 +339,7 @@ def cmd_pull(args):
         for attempt in range(8):
             try:
                 rq = urllib.request.Request(
-                    spec["url"],
+                    url,
                     headers={"Range": f"bytes={s}-{e}", "User-Agent": "StrataMoE/2"},
                 )
                 with urllib.request.urlopen(rq, timeout=90) as resp:
@@ -351,6 +385,112 @@ def cmd_pull(args):
     if state_path.exists():
         state_path.unlink()
     print(f"[stratamoe] Download complete: {out_path}")
+
+
+def cmd_pull(args):
+    out_dir = Path(args.dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = args.alias
+
+    if target in MODEL_ALIASES:
+        spec = MODEL_ALIASES[target]
+        download_url_zero_bloat(spec["url"], out_dir / spec["filename"], spec["desc"])
+        return
+
+    if target.startswith("http://") or target.startswith("https://"):
+        fname = target.split("?")[0].rstrip("/").split("/")[-1]
+        download_url_zero_bloat(target, out_dir / fname, f"Direct URL ({fname})")
+        return
+
+    if ":" in target and "/" in target.split(":", 1)[0]:
+        repo, path_in_repo = target.split(":", 1)
+        fname = path_in_repo.rstrip("/").split("/")[-1]
+        url = f"https://huggingface.co/{repo}/resolve/main/{path_in_repo}"
+        download_url_zero_bloat(url, out_dir / fname, f"Hugging Face {repo} :: {path_in_repo}")
+        return
+
+    # Hugging Face repository auto-pull: `org/repo` (detects zero-dup .spine.gguf + .v2.stmoe bundles!)
+    if "/" in target and not target.startswith("/") and not target.startswith("."):
+        repo = target.strip("/")
+        api_url = f"https://huggingface.co/api/models/{repo}?blobs=false"
+        try:
+            req = urllib.request.Request(api_url, headers={"User-Agent": "StrataMoE/2"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                info = json.loads(r.read())
+        except Exception as e:
+            sys.exit(f"[stratamoe] Failed to query Hugging Face repo '{repo}': {e}")
+
+        files = [s["rfilename"] for s in info.get("siblings", [])]
+        filt = (args.filter or "").lower()
+        if filt:
+            files = [f for f in files if filt in f.lower()]
+
+        spines = sorted(f for f in files if f.endswith(".spine.gguf"))
+        packs  = sorted(f for f in files if f.endswith(".v2.stmoe") or f.endswith(".stmoe"))
+        ggufs  = sorted(f for f in files if f.endswith(".gguf") and not f.endswith(".spine.gguf"))
+
+        if spines and packs:
+            # Match spine + pack pair(s)
+            pairs = []
+            for sp in spines:
+                stem = sp[:-len(".spine.gguf")]
+                cand_v2 = stem + ".v2.stmoe"
+                cand_v1 = stem + ".stmoe"
+                if cand_v2 in packs:
+                    pairs.append((sp, cand_v2))
+                elif cand_v1 in packs:
+                    pairs.append((sp, cand_v1))
+            if not pairs:
+                pairs = [(spines[0], packs[0])]
+            if len(pairs) > 1:
+                print(f"[stratamoe] Multiple StrataMoE bundles found in {repo}; pass `--filter <substr>` to pick one:")
+                for sp, pk in pairs:
+                    print(f"  - {sp}  +  {pk}")
+                sys.exit(1)
+            sp_rel, pk_rel = pairs[0]
+            print(f"[stratamoe] Detected zero-duplication StrataMoE bundle in {repo}:")
+            print(f"  Spine  : {sp_rel}")
+            print(f"  Experts: {pk_rel}")
+            sp_out = out_dir / Path(sp_rel).name
+            pk_out = out_dir / Path(pk_rel).name
+            download_url_zero_bloat(
+                f"https://huggingface.co/{repo}/resolve/main/{sp_rel}",
+                sp_out,
+                f"{repo} :: {sp_rel} (Resident Spine)",
+            )
+            download_url_zero_bloat(
+                f"https://huggingface.co/{repo}/resolve/main/{pk_rel}",
+                pk_out,
+                f"{repo} :: {pk_rel} (Lossless 3-Plane Experts)",
+            )
+            print(f"\n[stratamoe] Ready! Zero packing required — run immediately:")
+            print(f"  stratamoe serve {sp_out}")
+            print(f"  stratamoe run   {sp_out}")
+            return
+
+        if len(ggufs) == 1:
+            g = ggufs[0]
+            download_url_zero_bloat(
+                f"https://huggingface.co/{repo}/resolve/main/{g}",
+                out_dir / Path(g).name,
+                f"{repo} :: {g}",
+            )
+            return
+
+        if ggufs:
+            print(f"[stratamoe] Multiple GGUFs found in {repo}; specify `org/repo:filename.gguf` or `--filter <quant>`:")
+            for g in ggufs[:20]:
+                print(f"  {repo}:{g}")
+            if len(ggufs) > 20:
+                print(f"  ... (+{len(ggufs) - 20} more)")
+            sys.exit(1)
+
+        sys.exit(f"[stratamoe] No .spine.gguf/.v2.stmoe or .gguf files found in Hugging Face repo '{repo}'.")
+
+    print("Available curated MoE aliases (or pass `org/repo`, `org/repo:file.gguf`, or a direct URL):")
+    for k, v in MODEL_ALIASES.items():
+        print(f"  {k:<22s} — {v['desc']}")
+    sys.exit(1)
 
 
 def launch_llama(binary_name: str, args, extra_args: list):
@@ -479,17 +619,21 @@ def main():
 
     sub.add_parser("doctor", help="Inspect hardware & print recommended StrataMoE settings")
 
-    p_pull = sub.add_parser("pull", help="Download a curated 8 GB-friendly sparse MoE GGUF")
-    p_pull.add_argument("alias", help=f"Model alias: {', '.join(MODEL_ALIASES.keys())}")
+    p_pull = sub.add_parser("pull", help="Download a StrataMoE HF repo (org/repo), org/repo:file.gguf, URL, or alias")
+    p_pull.add_argument("alias", help="HF repo (`org/repo`), `org/repo:file.gguf`, URL, or curated alias")
     p_pull.add_argument("--dir", default="/data/models", help="Destination directory (default: /data/models)")
+    p_pull.add_argument("--filter", default=None, help="Optional filename substring filter when pulling from a multi-quant HF repo")
 
-    p_pack = sub.add_parser("pack", help="Repack a MoE GGUF into a 4 KiB-aligned .v2.stmoe bitplane sidecar")
+    p_pack = sub.add_parser("pack", help="Repack a MoE GGUF into a 4 KiB-aligned .v2.stmoe bitplane pack (+ optional .spine.gguf)")
     p_pack.add_argument("model", help="Input .gguf path")
     p_pack.add_argument("-o", "--out", default=None, help="Output .stmoe path")
     p_pack.add_argument("--v1", action="store_true", help="Pack legacy v1 format (Q4_0 + Q2_S shadow)")
     p_pack.add_argument("--cliques", default=None, help="Optional CLIQ0001 co-activation clique map")
+    p_pack.add_argument("--spine", action="store_true", help="Also emit zero-duplication .spine.gguf (for 1x-size disk / HF publishing)")
+    p_pack.add_argument("--spine-only", action="store_true", help="Only extract zero-duplication .spine.gguf (keeps existing .v2.stmoe)")
+    p_pack.add_argument("--spine-out", default=None, help="Custom output path for .spine.gguf")
     p_pack.add_argument("--no-q2", action="store_true", help="Omit Tier-L Q2_S shadow arena (legacy v1 only)")
-    p_pack.add_argument("--force", action="store_true", help="Overwrite existing .stmoe")
+    p_pack.add_argument("--force", action="store_true", help="Overwrite existing .stmoe / .spine.gguf")
 
     p_run = sub.add_parser("run", help="Run interactive chat or single prompt with StrataMoE")
     add_common_runtime_args(p_run)
