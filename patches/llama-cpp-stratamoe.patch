@@ -294,10 +294,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..0ebdfc2
+index 0000000..1bd5a84
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2319 @@
+@@ -0,0 +1,2322 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -946,15 +946,18 @@ index 0000000..0ebdfc2
 +                }
 +
 +                // Decide target bitplane depth {2, 3, 4} (or 2 = full lossless RAW when !has_bp!)
++                // Thresholds are calibrated at top_k=8 and scaled inversely by n_used so top-4 MoEs
++                // (GLM-4.7-Flash, gpt-oss-20b, Mistral-Small-4) get the same progressive bitplane savings!
 +                uint8_t target_d = has_bp ? 4 : 2;
 +                if (has_bp && !force_exact4_ && is_decode_like && cfg_.mode != StrataModeCfg::EXACT) {
++                    const float k_scale = 8.0f / (float)std::max(1, n_used);
 +                    if (cfg_.mode == StrataModeCfg::HOBBIT) {
 +                        bool hot = bp_cache_.is_hot_candidate((uint32_t)layer, (uint32_t)u.e);
-+                        target_d = (u.min_rank < 2 || u.surv_energy >= cfg_.hobbit_tau || hot) ? 4 : 2;
++                        target_d = (u.min_rank < 2 || u.surv_energy >= cfg_.hobbit_tau * k_scale || hot) ? 4 : 2;
 +                    } else {
-+                        if ((u.min_rank == 0 && u.touched_tok0) || u.surv_energy >= cfg_.bp4_thresh) {
++                        if ((u.min_rank == 0 && u.touched_tok0) || u.surv_energy >= cfg_.bp4_thresh * k_scale) {
 +                            target_d = 4;
-+                        } else if ((u.min_rank == 1 && u.touched_tok0) || u.surv_energy >= cfg_.bp3_thresh) {
++                        } else if ((u.min_rank == 1 && u.touched_tok0) || u.surv_energy >= cfg_.bp3_thresh * k_scale) {
 +                            target_d = 3;
 +                        } else {
 +                            target_d = 2;
