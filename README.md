@@ -1,18 +1,27 @@
 # StrataMoE
 
-**Run 25B–80B+ Sparse Mixture-of-Experts LLMs painlessly on 8 GB consumer laptops — up to `7.66 tok/s` (26B) and `4.40 tok/s` (80B!) with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
+**Run 16B–80B+ Sparse Mixture-of-Experts LLMs (including PLE/Engram architectures like `Qwen4-35B-A3B` & `DeepSeek-V4.1`) painlessly on 8 GB consumer laptops — up to `7.66 tok/s` (26B), `7.45 tok/s` (35B!), `4.40 tok/s` (80B!), and `3.75 tok/s` (55.5B `Qwen4` w/ 10.7 GiB PLE!) with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
 
-StrataMoE v3 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
+StrataMoE v4 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
 
-### Pre-Packed Zero-Duplication Bundles on Hugging Face (1× Size, 0s Pack Wait)
+### Pre-Packed Zero-Duplication Bundles on Hugging Face ([`StrataMoE` Collection](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca))
 
-| Model | Params (Active) | License | Bundle Size (`.spine.gguf` + `.v2.stmoe`) | Live 8 GB Laptop Speed (`GovShrinks=0`) | One-Command Pull |
+Every bundle below was packed, booted, and live-benchmarked on an **8 GB RAM laptop with zero dGPU** (`GovShrinks=0`, `0 MiB` swap growth, 1× disk size, 0s pack wait):
+
+| Model | Params (Active) | License | Bundle Size (`.spine.gguf` + `.v2.stmoe`) | Live 8 GB Laptop Speed (`pp128` / `tg64`) | One-Command Pull |
 |---|---:|---|---:|---|---|
-| **Gemma 4 26B-A4B-it** | `25.2B / 3.8B` | `Apache-2.0` | **`14.46 GB`** (`1.48` + `11.98 GiB`, `CLIQ0001`) | **`7.66 t/s`** `tg64`, **`17.73 t/s`** `pp128` | `stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE` |
-| **Qwen3-Coder-Next 80B-A3B** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`, 0% dup!) | **`4.40 t/s`** `tg64` (`2.96` exact), **`8.96 t/s`** `pp128` | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
-| **GLM-4.7-Flash 30B-A3B** | `29.9B / 3.0B` | `MIT` | **`18.31 GB`** (`1.44` + `15.62 GiB`, 0% dup!) | **`3.30 t/s`** `tg64`, **`11.84 t/s`** `pp128` | `stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE` |
+| **Qwen4-35B-A3B** *(v4 NVMe PLE!)* | **`55.5B / 3.0B`** | `Apache-2.0` | **`32.90 GB`** (`3.03` + `27.60 GiB`, `10.73 GiB` PLE offloaded!) | **`15.31` / `3.75 t/s`** (`2.84` exact, **`0.35 ms/tok`** PLE!) | `stratamoe pull Asystemoffields/Qwen4-35B-A3B-StrataMoE` |
+| **Qwen3.6-35B-A3B** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`, 100% 3-plane) | **`16.73` / `7.45 t/s`** (**`5.48` exact!** `81.5%` hit!) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
+| **Qwen3-Coder-Next 80B-A3B** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`, 100% 3-plane) | **`8.96` / `4.40 t/s`** (`2.96` exact) | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
+| **Gemma 4 26B-A4B-it** | `25.2B / 3.8B` | `Apache-2.0` | **`14.46 GB`** (`1.48` + `11.98 GiB`, `CLIQ0001`) | **`17.73` / `7.66 t/s`** (`6.05` exact) | `stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE` |
+| **GLM-4.7-Flash 30B-A3B** | `29.9B / 3.0B` | `MIT` | **`18.31 GB`** (`1.44` + `15.62 GiB`, 100% 3-plane) | **`11.84` / `3.30 t/s`** (`2.74` exact) | `stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE` |
+| **DeepSeek-Coder-V2-Lite-Instruct** | `15.7B / 2.4B` | `DeepSeek` | **`10.36 GB`** (`0.78` + `8.87 GiB`, MLA) | **`17.37` / `5.97 t/s`** (`4.76` exact, `bitaudit` 95.7%) | `stratamoe pull Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE` |
+| **DeepSeek-V2-Lite-Chat** | `15.7B / 2.4B` | `DeepSeek` | **`10.36 GB`** (`0.78` + `8.87 GiB`, MLA) | **`18.50` / `5.28 t/s`** (`4.10` exact) | `stratamoe pull Asystemoffields/DeepSeek-V2-Lite-Chat-StrataMoE` |
 
-- **Universal Multi-GGUF 3-Plane Lossless Bitplane Container (`.stmoe` v2/v3, 0% Disk Duplication):** Slices routed MoE experts into `4 KiB`-aligned progressive bitplanes directly from standard GGUFs (including **mixed per-layer/per-role quants**, **dense leading/alternating layers**, and **multi-shard split GGUFs `*-00001-of-0000N.gguf`**):
+- **NEW in StrataMoE v4 — NVMe PLE / Engram Table Offloading (`GGML_OP_GET_ROWS`, Zone 3):** Automatically detects giant `per_layer_token_embd.weight` lookup tables (default `>= 256 MiB`, `--ple-min-mb`), streams them verbatim into 4 KiB-aligned Zone 3 of `.v2.stmoe`, strips them from `.spine.gguf`, and executes `GGML_OP_GET_ROWS` through a **bounded `64 MiB` 4-way set-associative `O_DIRECT` + `io_uring` 4 KiB page cache** (`--ple-cache-mb`, straddle-safe across 4 KiB page boundaries, supports all GGML quant types including `IQ4_NL`, `F8_E4M3`, `Q4_0`, `BF16`, `Q8_0`):
+  - **`Qwen4-35B-A3B` (`55.52B`):** Slashes Resident Spine **`13.75 GiB → 3.03 GiB`** (`10.73 GiB` `IQ4_NL` PLE offloaded to NVMe, **`103.5 ms` across 8,322 lookups** = `0.35 ms/tok` on real decode, `0 MiB` OS bloat, `0 MiB` swap growth — runs live on 8 GB RAM!).
+  - **`DeepSeek-V4.1-Flash` (`1T`-class):** Slashes Resident Spine **`203.09 GiB → 8.22 GiB`** (`194.87 GiB` Engram table offloaded to NVMe, unlocking 1T-class DeepSeek-V4.1 on 16 GB+ hosts with fast NVMe!).
+- **Universal Multi-GGUF 3-Plane Lossless Bitplane Container (`.stmoe` v2/v3/v4, 0% Disk Duplication):** Slices routed MoE experts into `4 KiB`-aligned progressive bitplanes directly from standard GGUFs (including **mixed per-layer/per-role quants**, **dense leading/alternating layers**, and **multi-shard split GGUFs `*-00001-of-0000N.gguf`**, including 0-tensor metadata shards):
   - **`Q4_0` (`MSB-Q4_0`, `2.5/3.5/4.5 bpw`):** `9.47 dB` (`b=2`) → `16.78 dB` (`b=3`) → **`∞ dB` lossless (`b=4`)** — Gemma 4 26B QAT (`-35.6%` smaller than v1: `19.99 GB → 12.87 GB`, packed in `29.4 s`).
   - **`Q4_K` (`MSB-Q4_K`, `2.5/3.5/4.5 bpw`):** **`10.48 dB`** (`b=2`) → **`17.49 dB`** (`b=3`) → **`∞ dB` lossless (`b=4`)** — Qwen3-30B-A3B, Qwen3-Next-80B, OLMoE, Mixtral, DeepSeek, GLM-4 (`Q4_K_S` / `Q4_K_M`).
   - **`Q6_K` (`MSB-Q6_K`, `2.56/4.56/6.56 bpw`):** **`10.15 dB`** (`b=2`) → **`22.70 dB`** (`b=3`, 4-bit) → **`∞ dB` lossless (`b=4`, 6-bit)** — unlocks full 3-plane streaming on mixed `Q4_K_M` `down_exps` tensors!
@@ -79,7 +88,7 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 **Requirements:** Linux x86_64 with AVX2/FMA + `io_uring` (kernel ≥ 5.10), `g++` ≥ 11, `git`, `python3`. No `sudo` or GPU/Vulkan SDK required.
 
 ```bash
-# 1. Clone & install (fetches pinned llama.cpp, applies 116 KB patch, runs all 5 unit tests, installs ~/.local/bin/stratamoe)
+# 1. Clone & install (fetches pinned llama.cpp, applies patch, runs all 7 unit tests, installs ~/.local/bin/stratamoe)
 git clone https://github.com/asystemoffields/stratamoe.git
 cd stratamoe
 ./install.sh
@@ -87,10 +96,11 @@ cd stratamoe
 # 2. Check your laptop's RAM, SIMD flags, NVMe drive, and recommended settings
 stratamoe doctor
 
-# 3. Pull a pre-packed zero-duplication StrataMoE repo from Hugging Face (1x size, 0s pack wait!)
-stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir /data/models
-# Or pull any upstream GGUF (alias, `org/repo:file.gguf`, or URL):
-#   stratamoe pull gemma4-26b | qwen3-coder-next | glm-4.7-flash | olmoe-7b | deepseek-coder-v2-lite
+# 3. Pull any pre-packed zero-duplication StrataMoE bundle from Hugging Face (1x size, 0s pack wait!)
+stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE --dir /data/models
+# Or Qwen4-35B-A3B (v4 PLE), Qwen3-Coder-Next-80B, Gemma 4 26B, GLM-4.7-Flash, DeepSeek-Coder-V2-Lite, DeepSeek-V2-Lite-Chat
+# Or pull any upstream GGUF (alias, `org/repo:file.gguf` incl. multi-shard auto-pull, or URL):
+#   stratamoe pull qwen4-35b | qwen3.6-35b | qwen3-coder-next | gemma4-26b | glm-4.7-flash | deepseek-coder-v2-lite | gpt-oss-20b | olmoe-7b
 
 # 4. Run interactive chat! (Zero pack wait for `.spine.gguf`, or auto-packs once for raw `.gguf`!)
 stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit
@@ -143,9 +153,9 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
 | Path | Purpose |
 | :--- | :--- |
 | [stratamoe](stratamoe) | Zero-dependency Python 3 CLI (`doctor`, `pull`, `pack`, `run`, `serve`, `bench`) |
-| [install.sh](install.sh) | One-command no-sudo installer (pins `llama.cpp` `d2b107c`, applies patch, verifies all 5 unit tests) |
-| [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`8` files `+313/-7` + `stratamoe.h` + `stratamoe.cpp`, 0-fuzz apply) |
-| [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1/v2/v3 universal per-layer descriptor (`MSB-Q4_0`/`Q4_K`/`Q6_K`/`MXFP4` + `RAW` + `CLIQ0001`) |
+| [install.sh](install.sh) | One-command no-sudo installer (pins `llama.cpp` `d2b107c`, applies patch, verifies all 7 unit tests) |
+| [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`stratamoe.h` + `stratamoe.cpp` v4 + `llama-model-loader` + `BitAudit`, 0-fuzz apply) |
+| [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1/v2/v3/v4 universal container (`MSB-Q4_0`/`Q4_K`/`Q6_K`/`MXFP4` + `RAW` + `CLIQ0001` + Zone 3 PLE/Engram) |
 | [include/bitplane_kernels.hpp](include/bitplane_kernels.hpp) | Exact lossless 3-plane slicers + sign-free AVX2/FMA `b=2/3/4` GEMV & `B=4` GEMM for `Q4_0`, `Q4_K`, `Q6_K`, `MXFP4` |
 | [include/bitplane_cache.hpp](include/bitplane_cache.hpp) | Dual-Pool Suffix-First Gated-CRF `BitplaneCache` + Suffix-First Elastic OS Memory Governor |
 | [include/expert_cache.hpp](include/expert_cache.hpp) | Legacy v1 global zero-copy slab-swap `StrataCache` |
@@ -155,7 +165,7 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
 | [scripts/build_cliques.py](scripts/build_cliques.py) | Greedy co-activation clique LBA optimizer (`STRATAMOE_TRACE_OUT` → `CLIQ0001`) |
 | [scripts/hf_publish.py](scripts/hf_publish.py) | Validator & chunked Hugging Face Hub uploader for zero-duplication `.spine.gguf` + `.v2.stmoe` releases |
 | [hf_cards/](hf_cards/) | Ready-to-publish Hugging Face Model Cards (`README.md`) with verified 8 GB laptop benchmarks |
-| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 6-suite automated correctness, multi-quant lossless bitplane, split-GGUF & `.spine.gguf` test runner (`make test`) |
+| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 7-suite automated correctness, multi-quant lossless bitplane, split-GGUF, `.spine.gguf` & v4 PLE/Engram test runner (`make test`) |
 | [DESIGN.md](DESIGN.md) | Full hardware physics audit, v1 & v2 architecture spec, ablations, and cross-hardware scaling matrix |
 
 ---
