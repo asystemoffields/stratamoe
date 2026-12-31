@@ -4,7 +4,13 @@
 
 StrataMoE v2 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
 
-- **Progressive 3-Plane Lossless `MSB-Q4_0` Container (`.v2.stmoe`, 0% Disk Duplication):** Slices every `Q4_0` expert weight into three `4 KiB`-aligned bitplanes: **`Base` (`2.5 bpw`, `1.77 MiB`) + `P1` (`+1 bpw`, `+0.71 MiB`) + `P0` (`+1 bpw`, `+0.71 MiB` = `3.19 MiB`)**. Compared to v1's shadow-copy layout, `.v2.stmoe` shrinks SSD footprint by **`-35.6%` (`19.99 GB → 12.87 GB`, packed in `29.4 s`)**, beats 16-level Gaussian Lloyd-Max at every bit depth (`9.47 dB` vs `8.26 dB` at `b=2`; `16.78 dB` vs `14.92 dB` at `b=3`), and is **100% bit-exact lossless at `b=4`** (zero double-quantization error!).
+- **Universal Multi-GGUF 3-Plane Lossless Bitplane Container (`.stmoe` v2/v3, 0% Disk Duplication):** Slices routed MoE experts into `4 KiB`-aligned progressive bitplanes directly from standard GGUFs (including **mixed per-layer/per-role quants**, **dense leading/alternating layers**, and **multi-shard split GGUFs `*-00001-of-0000N.gguf`**):
+  - **`Q4_0` (`MSB-Q4_0`, `2.5/3.5/4.5 bpw`):** `9.47 dB` (`b=2`) → `16.78 dB` (`b=3`) → **`∞ dB` lossless (`b=4`)** — Gemma 4 26B QAT (`-35.6%` smaller than v1: `19.99 GB → 12.87 GB`, packed in `29.4 s`).
+  - **`Q4_K` (`MSB-Q4_K`, `2.5/3.5/4.5 bpw`):** **`10.48 dB`** (`b=2`) → **`17.49 dB`** (`b=3`) → **`∞ dB` lossless (`b=4`)** — Qwen3-30B-A3B, Qwen3-Next-80B, OLMoE, Mixtral, DeepSeek, GLM-4 (`Q4_K_S` / `Q4_K_M`).
+  - **`Q6_K` (`MSB-Q6_K`, `2.56/4.56/6.56 bpw`):** **`10.15 dB`** (`b=2`) → **`22.70 dB`** (`b=3`, 4-bit) → **`∞ dB` lossless (`b=4`, 6-bit)** — unlocks full 3-plane streaming on mixed `Q4_K_M` `down_exps` tensors!
+  - **`MXFP4` (`MSB-MXFP4`, `2.25/3.25/4.25 bpw`):** 2-bit → 3-bit E2M0 → **`∞ dB` lossless E2M1** (`err = 0.00e+00`) — OpenAI `gpt-oss-20b` / `gpt-oss-120b`.
+  - **All Other 30+ GGML Quant Types (`RAW` Lossless Fallback):** `Q5_K`, `IQ4_XS`, `IQ4_NL`, `Q3_K`, `Q2_K`, `Q8_0`, `Q5_0`, `F16`, `BF16`, and Unsloth Dynamic Quants stream losslessly via `io_uring` `O_DIRECT` + `BitplaneCache` + Elastic OS Memory Governor (even mixed per-layer alongside 3-plane tensors!).
+- **All 40+ MoE Architectures in `llama.cpp`:** Automatically hooks `ffn_moe_topk` and `ffn_moe_weights*` across fused (`gate_up + down`) and separate (`gate + up + down`) MoE models — Gemma 4, Qwen3-MoE, Qwen3-Next, GPT-OSS, OLMoE, DeepSeek V2/V3/R1, Mixtral, Llama 4, GLM-4 MoE, Granite, MiniMax, and more.
 - **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor:** Splits RAM into **Pool A (`Base`)** and **Pool B (`P1/P0` suffixes)** with a strict prefix invariant (`P0 ⇒ P1 ⇒ Base`). Holding `Base` planes (`1.77 MiB` vs `3.19 MiB`) increases RAM capacity by **+30% (`~935` experts = `24.3%` of a 26B model in ~1.6 GiB!)**, driving **`74–80%` Base hit rates** and slashing NVMe reads to **`107 MiB/tok` (`18.3 ms/tok` exposed I/O)**. Under OS pressure, the Elastic Governor sheds `P0 → P1 → Base` via `madvise(MADV_DONTNEED)` before touching desktop apps.
 - **`BitAudit` Certified Lossless Rollback (`--preset bitaudit`):** Computes adaptive `b=2/3/4` bitplanes first, inspects the output logit margin $z_{(1)} - z_{(2)}$, and transparently rolls back only uncertain low-margin tokens (`2.2–4.9%` on real code) to lossless `b=4` — delivering **100% token-for-token exactness** on coding tasks at `6.5–7.2 t/s`.
 - **Co-Activation Clique Disk Ordering (`CLIQ0001`):** Optional routing-trace clique builder (`scripts/build_cliques.py`) reorders experts on disk so co-activated experts sit adjacent, cutting contiguous disk runs/layer by **`-42.2%` (`7.60 → 4.39`)** and tightening LBA span **`2.31×`**.
@@ -49,6 +55,15 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 - Routed MoE AVX2 Bitplane Compute (all 8/8 experts/layer, `AvgBits=3.21b`): `42.5 ms`
 - Exposed NVMe `io_uring READV` Wait (after Shared-MLP overlap + `79.9%` Base hit): **`18.3 ms`**
 
+### 3. Verified Multi-GGUF Real-Weights Matrix (Forced Streaming `--cache 900`, `OLMoE-1B-7B`, Separate `gate/up/down`)
+
+| Real GGUF Format / Layout | v3 Encoding (0% Dup) | Pack Time | `exact` | `bitaudit` | `adaptive` | Exactness / Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Q4_K_M`** *(mixed `Q4_K` + `Q6_K`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | `8.7 t/s` | **`9.4 t/s`** | **`13.4 t/s`** | `57.6 t/s` long-prompt Path B prefill; `85 MiB/tok` NVMe (`adaptive`) |
+| **`MXFP4`** *(`gpt-oss` format)* | `MXFP4(3p)x48` | `7.8 s` | `11.4 t/s` | **`13.1 t/s`** | **`16.0 t/s`** | **100% char-identical to stock** (`exact` & `bitaudit`); `-46%` to `-53%` NVMe (`54–63 MiB/tok`) |
+| **`IQ4_XS` + `Q5_K`** *(universal `RAW`)* | `IQ4_XS(raw)x46, Q5_K(raw)x2` | `6.6 s` | — | **`12.4 t/s`** | — | Auto 100% Pool A (`PoolB=0`), `GovShrinks=0`, lossless native `ggml` SIMD |
+| **2-Shard Split GGUF** *(`-00001-of-00002`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | — | **`11.0 t/s`** | — | Auto-merges all shards into one `.v2.stmoe` sidecar (`97 MiB/tok`) |
+
 ---
 
 ## Quick Start (One-Command No-Sudo Install)
@@ -64,10 +79,11 @@ cd stratamoe
 # 2. Check your laptop's RAM, SIMD flags, NVMe drive, and recommended settings
 stratamoe doctor
 
-# 3. Pull official Gemma 4 26B A4B (14.44 GB, Apache-2.0) into a fast NVMe folder
+# 3. Pull any curated MoE GGUF (gemma4-26b, qwen3-30b, gpt-oss-20b, olmoe-7b, qwen3-next-80b) — or pass ANY local MoE GGUF!
 stratamoe pull gemma4-26b --dir /data/models
+# Also supported: stratamoe pull olmoe-7b | gpt-oss-20b | qwen3-30b | qwen3-next-80b
 
-# 4. Run interactive chat! (First run auto-packs a 12.87 GB .v2.stmoe 3-plane sidecar once in ~30s)
+# 4. Run interactive chat! (First run auto-packs a 0%-dup 3-plane .v2.stmoe sidecar once — works on split GGUFs too!)
 stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit
 
 # 5. Or maximize interactive speed (7.66 t/s bench / 6.7-7.3 t/s real, 0 skipped experts)
@@ -115,16 +131,16 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.gguf
 | :--- | :--- |
 | [stratamoe](stratamoe) | Zero-dependency Python 3 CLI (`doctor`, `pull`, `pack`, `run`, `serve`, `bench`) |
 | [install.sh](install.sh) | One-command no-sudo installer (pins `llama.cpp` `d2b107c`, applies patch, verifies all 5 unit tests) |
-| [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`8` files `+313/-7` + `stratamoe.h` + `stratamoe.cpp`, `116 KB`, 0-fuzz apply) |
-| [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1 & v2 (`MSB-Q4_0` 3-plane + `CLIQ0001`) 4 KiB-aligned container spec |
-| [include/bitplane_kernels.hpp](include/bitplane_kernels.hpp) | Exact `MSB-Q4_0` 3-plane slicer + sign-free 4-row AVX2/FMA `b=2/3/4` GEMV & `B=4` GEMM kernels |
+| [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`8` files `+313/-7` + `stratamoe.h` + `stratamoe.cpp`, 0-fuzz apply) |
+| [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1/v2/v3 universal per-layer descriptor (`MSB-Q4_0`/`Q4_K`/`Q6_K`/`MXFP4` + `RAW` + `CLIQ0001`) |
+| [include/bitplane_kernels.hpp](include/bitplane_kernels.hpp) | Exact lossless 3-plane slicers + sign-free AVX2/FMA `b=2/3/4` GEMV & `B=4` GEMM for `Q4_0`, `Q4_K`, `Q6_K`, `MXFP4` |
 | [include/bitplane_cache.hpp](include/bitplane_cache.hpp) | Dual-Pool Suffix-First Gated-CRF `BitplaneCache` + Suffix-First Elastic OS Memory Governor |
 | [include/expert_cache.hpp](include/expert_cache.hpp) | Legacy v1 global zero-copy slab-swap `StrataCache` |
 | [include/io_uring_engine.hpp](include/io_uring_engine.hpp) | Raw Linux `io_uring` (`IORING_OP_READ` + scatter-gather `IORING_OP_READV`) + `O_DIRECT` LBA-sorted async DMA |
 | [include/quant_kernels.hpp](include/quant_kernels.hpp) | Legacy v1 AVX2/FMA `Q4_0` & basis-matched `Q2_S` (2.5 bpw) kernels |
-| [tools/stmoe_pack.cpp](tools/stmoe_pack.cpp) | Streaming low-RAM multi-threaded GGUF v3 → `.v2.stmoe` / `.stmoe` packer (`--v2`, `--cliques`) |
+| [tools/stmoe_pack.cpp](tools/stmoe_pack.cpp) | Streaming low-RAM universal GGUF (single & split shards) → `.v2.stmoe` / `.stmoe` packer |
 | [scripts/build_cliques.py](scripts/build_cliques.py) | Greedy co-activation clique LBA optimizer (`STRATAMOE_TRACE_OUT` → `CLIQ0001`) |
-| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 5-suite automated correctness & lossless bitplane test runner (`make test`) |
+| [tests/test_correctness.cpp](tests/test_correctness.cpp) | 6-suite automated correctness, multi-quant lossless bitplane, & split-GGUF test runner (`make test`) |
 | [DESIGN.md](DESIGN.md) | Full hardware physics audit, v1 & v2 architecture spec, ablations, and cross-hardware scaling matrix |
 
 ---

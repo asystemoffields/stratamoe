@@ -63,23 +63,27 @@ public:
         n_layers_       = n_layers;
         n_experts_      = n_experts;
         base_bytes_     = (base_bytes  + 4095ULL) & ~4095ULL;
-        plane_bytes_    = (plane_bytes + 4095ULL) & ~4095ULL;
+        plane_bytes_    = plane_bytes ? ((plane_bytes + 4095ULL) & ~4095ULL) : 0;
         os_reserve_mib_ = os_reserve_mib;
         exact_coupled_  = exact_coupled;
 
+        uint32_t total_keys  = n_layers * n_experts;
         uint64_t total_bytes = (uint64_t)total_cache_mib * 1048576ULL;
-        uint64_t base_budget = (uint64_t)((double)total_bytes * (double)std::clamp(base_ratio, 0.45f, 0.85f));
-        uint64_t suff_budget = (total_bytes > base_budget) ? (total_bytes - base_budget) : 0;
-
-        max_base_slots_   = (uint32_t)(base_budget / base_bytes_);
-        max_suffix_slots_ = (uint32_t)(suff_budget / plane_bytes_);
-        if (max_base_slots_ < 16)   max_base_slots_ = 16;
-        if (max_suffix_slots_ < 16) max_suffix_slots_ = 16;
+        if (plane_bytes_ == 0) {
+            // Pure RAW v3 mode (e.g. IQ4_XS / Q3_K / Q5_K): allocate 100% of cache budget to Pool A!
+            max_base_slots_   = std::min<uint32_t>(total_keys, std::max<uint32_t>(16, (uint32_t)(total_bytes / base_bytes_)));
+            max_suffix_slots_ = 0;
+        } else {
+            uint64_t base_budget = (uint64_t)((double)total_bytes * (double)std::clamp(base_ratio, 0.45f, 0.85f));
+            max_base_slots_      = std::min<uint32_t>(total_keys, std::max<uint32_t>(16, (uint32_t)(base_budget / base_bytes_)));
+            uint64_t used_base_b = (uint64_t)max_base_slots_ * base_bytes_;
+            uint64_t suff_budget = (total_bytes > used_base_b) ? (total_bytes - used_base_b) : 0;
+            max_suffix_slots_    = std::min<uint32_t>(total_keys * 2, std::max<uint32_t>(16, (uint32_t)(suff_budget / plane_bytes_)));
+        }
 
         active_base_limit_   = max_base_slots_;
         active_suffix_limit_ = max_suffix_slots_;
 
-        uint32_t total_keys = n_layers * n_experts;
         meta_.assign(total_keys, ExpertState{});
 
         // Pool A: persistent Base cache + transient DMA Base slabs
@@ -95,18 +99,20 @@ public:
             else free_cache_a_.push_back((int32_t)i);
         }
 
-        // Pool B: persistent Suffix (P1/P0) cache + transient DMA Suffix slabs (2 per transient expert)
-        uint32_t trans_b = transient_experts * 2;
-        uint32_t tot_b = max_suffix_slots_ + trans_b;
-        arena_b_bytes_ = (size_t)tot_b * plane_bytes_;
-        arena_b_ = mmap(nullptr, arena_b_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (arena_b_ == MAP_FAILED) { arena_b_ = nullptr; destroy(); return false; }
+        // Pool B: persistent Suffix (P1/P0) cache + transient DMA Suffix slabs (skipped if pure RAW!)
+        if (plane_bytes_ > 0) {
+            uint32_t trans_b = transient_experts * 2;
+            uint32_t tot_b = max_suffix_slots_ + trans_b;
+            arena_b_bytes_ = (size_t)tot_b * plane_bytes_;
+            arena_b_ = mmap(nullptr, arena_b_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (arena_b_ == MAP_FAILED) { arena_b_ = nullptr; destroy(); return false; }
 
-        pool_b_ptrs_.resize(tot_b);
-        for (uint32_t i = 0; i < tot_b; ++i) {
-            pool_b_ptrs_[i] = (uint8_t*)arena_b_ + (size_t)i * plane_bytes_;
-            if (i < trans_b) free_trans_b_.push_back((int32_t)i);
-            else free_cache_b_.push_back((int32_t)i);
+            pool_b_ptrs_.resize(tot_b);
+            for (uint32_t i = 0; i < tot_b; ++i) {
+                pool_b_ptrs_[i] = (uint8_t*)arena_b_ + (size_t)i * plane_bytes_;
+                if (i < trans_b) free_trans_b_.push_back((int32_t)i);
+                else free_cache_b_.push_back((int32_t)i);
+            }
         }
         return true;
     }
@@ -185,14 +191,16 @@ public:
         if (m.pin_count > 0) m.pin_count--;
     }
 
-    // Read-only peek for PATH B prefill cache-skip (returns full b=4 pointers if resident)
+    // Read-only peek for PATH B prefill cache-skip (returns full b=4 pointers, or Base-only for RAW layers!)
     bool peek_full_b4(uint32_t layer, uint32_t expert,
-                      const void** out_base, const void** out_p1, const void** out_p0) const {
+                      const void** out_base, const void** out_p1, const void** out_p0,
+                      bool need_suffix = true) const {
         const auto& m = meta_[make_key(layer, expert)];
-        if (m.base_slab == INVALID_SLOT || m.p1_slab == INVALID_SLOT || m.p0_slab == INVALID_SLOT) return false;
+        if (m.base_slab == INVALID_SLOT) return false;
+        if (need_suffix && (m.p1_slab == INVALID_SLOT || m.p0_slab == INVALID_SLOT)) return false;
         *out_base = pool_a_ptrs_[m.base_slab];
-        *out_p1   = pool_b_ptrs_[m.p1_slab];
-        *out_p0   = pool_b_ptrs_[m.p0_slab];
+        *out_p1   = (m.p1_slab != INVALID_SLOT) ? pool_b_ptrs_[m.p1_slab] : nullptr;
+        *out_p0   = (m.p0_slab != INVALID_SLOT) ? pool_b_ptrs_[m.p0_slab] : nullptr;
         return true;
     }
 
@@ -271,8 +279,12 @@ public:
     // Zero-I/O prefill-to-cache warming directly from sequential prefill ping-pong buffer!
     void admit_from_prefill_buffers(uint32_t layer, uint32_t expert,
                                     const void* base_src, const void* p1_src, const void* p0_src,
-                                    bool want_suffix) {
+                                    bool want_suffix,
+                                    size_t copy_base = 0, size_t copy_p1 = 0, size_t copy_p0 = 0) {
         if (active_base_limit_ == 0 || !base_src) return;
+        size_t cb  = (copy_base > 0 && copy_base <= base_bytes_)  ? copy_base : base_bytes_;
+        size_t cp1 = (copy_p1   > 0 && copy_p1   <= plane_bytes_) ? copy_p1   : plane_bytes_;
+        size_t cp0 = (copy_p0   > 0 && copy_p0   <= plane_bytes_) ? copy_p0   : plane_bytes_;
         uint32_t key = make_key(layer, expert);
         auto& m = meta_[key];
 
@@ -280,7 +292,7 @@ public:
         if (m.base_slab == INVALID_SLOT) {
             if (cached_base_keys_.size() < active_base_limit_ && !free_cache_a_.empty()) {
                 int32_t s = free_cache_a_.back(); free_cache_a_.pop_back();
-                memcpy(pool_a_ptrs_[s], base_src, base_bytes_);
+                memcpy(pool_a_ptrs_[s], base_src, cb);
                 m.base_slab = s;
                 cached_base_keys_.push_back(key);
                 admissions_++;
@@ -291,7 +303,7 @@ public:
                     release_suffix_for_key(vkey);
                     int32_t s = meta_[vkey].base_slab;
                     meta_[vkey].base_slab = INVALID_SLOT;
-                    memcpy(pool_a_ptrs_[s], base_src, base_bytes_);
+                    memcpy(pool_a_ptrs_[s], base_src, cb);
                     m.base_slab = s;
                     cached_base_keys_[vpos] = key;
                     admissions_++;
@@ -300,17 +312,17 @@ public:
             }
         }
 
-        if (want_suffix && m.base_slab != INVALID_SLOT && p1_src && m.p1_slab == INVALID_SLOT &&
-            suffix_cached_count() < active_suffix_limit_ && !free_cache_b_.empty()) {
+        if (want_suffix && plane_bytes_ > 0 && m.base_slab != INVALID_SLOT && p1_src && cp1 > 0 &&
+            m.p1_slab == INVALID_SLOT && suffix_cached_count() < active_suffix_limit_ && !free_cache_b_.empty()) {
             int32_t s1 = free_cache_b_.back(); free_cache_b_.pop_back();
-            memcpy(pool_b_ptrs_[s1], p1_src, plane_bytes_);
+            memcpy(pool_b_ptrs_[s1], p1_src, cp1);
             m.p1_slab = s1;
             cached_p1_keys_.push_back(key);
         }
-        if (want_suffix && m.p1_slab != INVALID_SLOT && p0_src && m.p0_slab == INVALID_SLOT &&
-            suffix_cached_count() < active_suffix_limit_ && !free_cache_b_.empty()) {
+        if (want_suffix && plane_bytes_ > 0 && m.p1_slab != INVALID_SLOT && p0_src && cp0 > 0 &&
+            m.p0_slab == INVALID_SLOT && suffix_cached_count() < active_suffix_limit_ && !free_cache_b_.empty()) {
             int32_t s0 = free_cache_b_.back(); free_cache_b_.pop_back();
-            memcpy(pool_b_ptrs_[s0], p0_src, plane_bytes_);
+            memcpy(pool_b_ptrs_[s0], p0_src, cp0);
             m.p0_slab = s0;
             cached_p0_keys_.push_back(key);
         }

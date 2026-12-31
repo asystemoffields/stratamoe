@@ -294,10 +294,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..332bd93
+index 0000000..7a95c23
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,1837 @@
+@@ -0,0 +1,2222 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -386,6 +386,28 @@ index 0000000..332bd93
 +    if (strcmp(suf, "ffn_up_exps.weight")      == 0) { out_layer = layer; out_role = ROLE_UP;      return true; }
 +    if (strcmp(suf, "ffn_down_exps.weight")    == 0) { out_layer = layer; out_role = ROLE_DOWN;    return true; }
 +    return false;
++}
++
++static inline size_t role_base_bytes_of(const RoleLayout & rl) {
++    switch ((PlaneEncoding)rl.encoding) {
++        case PlaneEncoding::BP_Q4_0:   return (size_t)rl.n_blocks * sizeof(BlockBase2);
++        case PlaneEncoding::BP_Q4_K:   return (size_t)rl.n_blocks * sizeof(BlockBaseQ4K);
++        case PlaneEncoding::BP_Q6_K:   return (size_t)rl.n_blocks * sizeof(BlockBaseQ6K);
++        case PlaneEncoding::BP_MXFP4:  return (size_t)rl.n_blocks * sizeof(BlockBaseMXFP4);
++        case PlaneEncoding::RAW:       return (size_t)rl.n_blocks;
++        default:                       return 0;
++    }
++}
++
++static inline size_t role_plane_bytes_of(const RoleLayout & rl) {
++    switch ((PlaneEncoding)rl.encoding) {
++        case PlaneEncoding::BP_Q4_0:   return (size_t)rl.n_blocks * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q4_K:   return (size_t)rl.n_blocks * 8 * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q6_K:   return (size_t)rl.n_blocks * 64;
++        case PlaneEncoding::BP_MXFP4:  return (size_t)rl.n_blocks * sizeof(uint32_t);
++        case PlaneEncoding::RAW:       return 0;
++        default:                       return 0;
++    }
 +}
 +
 +// ============================================================================
@@ -554,8 +576,33 @@ index 0000000..332bd93
 +
 +    bool enabled() const { return enabled_; }
 +    bool is_v2()   const { return is_v2_; }
++    bool is_v3()   const { return is_v3_; }
 +    const StmoeHeader & header() const { return hdr_; }
 +    const StrataModeCfg & cfg()  const { return cfg_; }
++    int  first_moe_layer() const { return first_moe_layer_; }
++    int  last_moe_layer()  const { return last_moe_layer_; }
++    uint32_t prefill_chunk_exps() const { return prefill_chunk_exps_; }
++
++    const LayerExpertDesc * layer_desc(int layer) const {
++        if (layer < 0 || layer >= (int)layer_descs_.size()) return nullptr;
++        return &layer_descs_[layer];
++    }
++
++    const RoleLayout * role_layout(int layer, StrataRole role) const {
++        const LayerExpertDesc * ld = layer_desc(layer);
++        if (!ld || !ld->has_moe) return nullptr;
++        if (role == ROLE_DOWN) return &ld->roles[2];
++        if (is_v3_) {
++            if (role == ROLE_GATE_UP) return ld->is_fused_gu ? &ld->roles[0] : nullptr;
++            if (role == ROLE_GATE)    return !ld->is_fused_gu ? &ld->roles[0] : nullptr;
++            if (role == ROLE_UP)      return !ld->is_fused_gu ? &ld->roles[1] : nullptr;
++        } else {
++            // Legacy v2 supports either fused or separate gate/up seamlessly
++            if (role == ROLE_GATE_UP || role == ROLE_GATE) return &ld->roles[0];
++            if (role == ROLE_UP) return &ld->roles[1];
++        }
++        return nullptr;
++    }
 +
 +    // --- MissStop & BitAudit public control hooks ---
 +    bool missstop_enabled() const { return enabled_ && cfg_.missstop_enabled; }
@@ -573,7 +620,7 @@ index 0000000..332bd93
 +        stat_spec_calls_++;
 +    }
 +
-+    bool  bitaudit_enabled() const { return enabled_ && is_v2_ && (cfg_.mode == StrataModeCfg::BITAUDIT); }
++    bool  bitaudit_enabled() const { return enabled_ && is_v2_ && any_bitplanes_ && (cfg_.mode == StrataModeCfg::BITAUDIT); }
 +    float bitaudit_tau()     const { return cfg_.audit_tau; }
 +    void  begin_batch(bool force_exact4) {
 +        force_exact4_    = force_exact4;
@@ -604,13 +651,13 @@ index 0000000..332bd93
 +        if (is_v2_) {
 +            float br = cfg_.base_ratio;
 +            if (br < 0.0f) {
-+                br = (cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.72f;
++                br = (max_plane_bytes_ == 0) ? 1.0f : ((cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.72f);
 +            }
 +            if (!bp_cache_.init(hdr_.n_layers, hdr_.n_experts,
-+                                (size_t) v2_base_bytes(hdr_), (size_t) v2_plane_bytes(hdr_),
++                                (size_t) max_base_bytes_, (size_t) max_plane_bytes_,
 +                                (uint32_t) cache_mb, br, TRANSIENT_SLABS, (uint64_t) cfg_.os_reserve_mb,
-+                                /*exact_coupled=*/(cfg_.mode == StrataModeCfg::EXACT))) {
-+                fprintf(stderr, "[StrataMoE] FATAL: failed to initialize v2 BitplaneCache (%d MiB)\n", cache_mb);
++                                /*exact_coupled=*/(cfg_.mode == StrataModeCfg::EXACT && max_plane_bytes_ > 0))) {
++                fprintf(stderr, "[StrataMoE] FATAL: failed to initialize BitplaneCache (%d MiB)\n", cache_mb);
 +                abort();
 +            }
 +        } else {
@@ -622,26 +669,29 @@ index 0000000..332bd93
 +            }
 +        }
 +
-+        prefill_chunk_bytes_ = (size_t) PREFILL_CHUNK_EXPS * (size_t) hdr_.tier_h_record_bytes;
++        prefill_chunk_exps_ = (uint32_t)std::clamp<uint64_t>(
++            (16ULL * 1024 * 1024) / std::max<uint64_t>(1, max_record_bytes_), 1ULL, (uint64_t)PREFILL_CHUNK_EXPS);
++        prefill_chunk_bytes_ = (size_t) prefill_chunk_exps_ * (size_t) max_record_bytes_;
 +        if (posix_memalign(&prefill_ping_[0], STMOE_ALIGN, prefill_chunk_bytes_) != 0 ||
 +            posix_memalign(&prefill_ping_[1], STMOE_ALIGN, prefill_chunk_bytes_) != 0) {
 +            fprintf(stderr, "[StrataMoE] FATAL: failed to allocate prefill ping-pong buffers\n");
 +            abort();
 +        }
 +
-+        // Reusable 1-layer down_proj stash (~136 MiB for Gemma 4) -> 0 bytes NVMe I/O on ROLE_DOWN!
++        // Reusable 1-layer down_proj stash (capped <= 320 MiB) -> 0 bytes NVMe I/O on ROLE_DOWN!
 +        if (is_v2_) {
-+            size_t dn_blks = (size_t) v2_n_blocks_down(hdr_);
-+            v2_dn_base_sz_  = dn_blks * sizeof(BlockBase2);
-+            v2_dn_plane_sz_ = dn_blks * sizeof(uint32_t);
++            v2_dn_base_sz_  = max_dn_base_bytes_;
++            v2_dn_plane_sz_ = max_dn_plane_bytes_;
 +            v2_dn_rec_sz_   = v2_dn_base_sz_ + 2 * v2_dn_plane_sz_;
 +            prefill_down_bytes_ = (size_t) hdr_.n_experts * v2_dn_rec_sz_;
 +        } else {
 +            prefill_down_bytes_ = (size_t) hdr_.n_experts * (size_t) hdr_.tier_h_down_bytes;
 +        }
-+        prefill_down_buf_ = (uint8_t *) mmap(nullptr, prefill_down_bytes_, PROT_READ | PROT_WRITE,
-+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+        if (prefill_down_buf_ == MAP_FAILED) prefill_down_buf_ = nullptr;
++        if (prefill_down_bytes_ > 0 && prefill_down_bytes_ <= 320ULL * 1048576ULL) {
++            prefill_down_buf_ = (uint8_t *) mmap(nullptr, prefill_down_bytes_, PROT_READ | PROT_WRITE,
++                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++            if (prefill_down_buf_ == MAP_FAILED) prefill_down_buf_ = nullptr;
++        }
 +        prefill_down_valid_.assign(hdr_.n_experts, 0);
 +
 +        layer_probs_.assign(hdr_.n_layers, {});
@@ -653,15 +703,16 @@ index 0000000..332bd93
 +            cfg_.mode == StrataModeCfg::ADAPTIVE ? "adaptive" :
 +            cfg_.mode == StrataModeCfg::HOBBIT   ? "hobbit"   : "turbo";
 +        if (is_v2_) {
++            uint64_t total_moe_exps = (uint64_t)std::max<uint32_t>(1, n_moe_layers_) * hdr_.n_experts;
 +            fprintf(stderr,
-+                    "[StrataMoE v2] Ready: mode=%s | PoolA=%u Base (%.0f MiB / %.1f%%) + PoolB=%u Suffix (%.0f MiB) | "
++                    "[StrataMoE %s] Ready: mode=%s | PoolA=%u Base (%.0f MiB / %.1f%%) + PoolB=%u Suffix (%.0f MiB) | "
 +                    "OS reserve=%d MiB (MemAvail=%lu MiB) | MissStop=%s%s\n",
-+                    mode_str,
++                    is_v3_ ? "v3" : "v2", mode_str,
 +                    bp_cache_.active_base_limit(),
-+                    bp_cache_.active_base_limit() * v2_base_bytes(hdr_) / 1048576.0,
-+                    100.0 * bp_cache_.active_base_limit() / (hdr_.n_layers * hdr_.n_experts),
++                    bp_cache_.active_base_limit() * max_base_bytes_ / 1048576.0,
++                    100.0 * bp_cache_.active_base_limit() / total_moe_exps,
 +                    bp_cache_.active_suffix_limit(),
-+                    bp_cache_.active_suffix_limit() * v2_plane_bytes(hdr_) / 1048576.0,
++                    bp_cache_.active_suffix_limit() * max_plane_bytes_ / 1048576.0,
 +                    cfg_.os_reserve_mb, (unsigned long) m.mem_avail_mib,
 +                    cfg_.missstop_enabled ? "on" : "off",
 +                    (hdr_.flags & FLAG_CLIQUE_ORDERED) ? " | CLIQ0001" : "");
@@ -690,7 +741,7 @@ index 0000000..332bd93
 +        void *  buf        = nullptr;
 +        bool    from_cache = false;
 +        bool    is_tier_l  = false;
-+        // v2 bitplane fields
++        // v2/v3 bitplane fields
 +        int32_t bp_base_slab = -1;
 +        int32_t bp_p1_slab   = -1;
 +        int32_t bp_p0_slab   = -1;
@@ -705,12 +756,13 @@ index 0000000..332bd93
 +        float   prob         = 0.0f;
 +    };
 +
-+    // Multi-token prefetch (M=1..8): overlaps io_uring DMA with Gemma 4's dense Shared MLP!
++    // Multi-token prefetch (M=1..8): overlaps io_uring DMA with Shared MLP & router ops across ALL MoE architectures!
 +    void prefetch_layer_decode(int layer, const int32_t * ids_base, size_t ids_nb1,
 +                               const float * logits_base, size_t logits_nb1,
 +                               int n_used, int n_expert, int n_tokens) {
 +        ensure_cache_initialized();
 +        if (layer < 0 || layer >= (int) hdr_.n_layers) return;
++        if (is_v2_ && !layer_descs_[layer].has_moe) return;
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
@@ -722,19 +774,39 @@ index 0000000..332bd93
 +
 +            if (logits_base && n_expert > 0) {
 +                const float * lg = (const float *)((const char *)logits_base + (size_t)t * logits_nb1);
-+                float max_l = lg[0];
-+                for (int e = 1; e < n_expert; ++e) if (lg[e] > max_l) max_l = lg[e];
-+                float sum_all = 0.0f;
-+                for (int e = 0; e < n_expert; ++e) sum_all += expf(lg[e] - max_l);
-+                float top_sum = 0.0f;
-+                for (int k = 0; k < n_used; ++k) {
-+                    int e = row_ids[k];
-+                    float p = (e >= 0 && e < n_expert) ? (expf(lg[e] - max_l) / sum_all) : 0.0f;
-+                    flat_probs[t * n_used + k] = p;
-+                    top_sum += p;
++                // Auto-detect whether tensor holds already-normalized probabilities/sigmoids [0,1] vs raw logits!
++                bool looks_like_probs = true;
++                float sum_raw = 0.0f;
++                for (int e = 0; e < n_expert; ++e) {
++                    if (lg[e] < -1e-4f || lg[e] > 1.001f) { looks_like_probs = false; break; }
++                    sum_raw += lg[e];
 +                }
-+                if (top_sum > 0.0f) {
-+                    for (int k = 0; k < n_used; ++k) flat_probs[t * n_used + k] /= top_sum;
++                if (looks_like_probs && sum_raw > 1e-4f) {
++                    float top_sum = 0.0f;
++                    for (int k = 0; k < n_used; ++k) {
++                        int e = row_ids[k];
++                        float p = (e >= 0 && e < n_expert) ? std::max(0.0f, lg[e]) : 0.0f;
++                        flat_probs[t * n_used + k] = p;
++                        top_sum += p;
++                    }
++                    if (top_sum > 0.0f) {
++                        for (int k = 0; k < n_used; ++k) flat_probs[t * n_used + k] /= top_sum;
++                    }
++                } else {
++                    float max_l = lg[0];
++                    for (int e = 1; e < n_expert; ++e) if (lg[e] > max_l) max_l = lg[e];
++                    float sum_all = 0.0f;
++                    for (int e = 0; e < n_expert; ++e) sum_all += expf(lg[e] - max_l);
++                    float top_sum = 0.0f;
++                    for (int k = 0; k < n_used; ++k) {
++                        int e = row_ids[k];
++                        float p = (e >= 0 && e < n_expert) ? (expf(lg[e] - max_l) / sum_all) : 0.0f;
++                        flat_probs[t * n_used + k] = p;
++                        top_sum += p;
++                    }
++                    if (top_sum > 0.0f) {
++                        for (int k = 0; k < n_used; ++k) flat_probs[t * n_used + k] /= top_sum;
++                    }
 +                }
 +            }
 +        }
@@ -748,7 +820,7 @@ index 0000000..332bd93
 +        if (active_layer_ >= 0) finish_active_layer();
 +
 +        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
-+        if (layer == 0 && is_decode_like) {
++        if (layer == first_moe_layer_ && is_decode_like) {
 +            auto now = std::chrono::steady_clock::now();
 +            if (decode_batches_ > 0) {
 +                double dt = std::chrono::duration<double, std::milli>(now - last_step_tp_).count();
@@ -821,10 +893,13 @@ index 0000000..332bd93
 +
 +        if (is_v2_) {
 +            // ================================================================
-+            // v2 PROGRESSIVE 3-PLANE MSB-Q4_0 + DUAL-POOL SUFFIX-FIRST CACHE
++            // v2/v3 UNIVERSAL PROGRESSIVE 3-PLANE + DUAL-POOL SUFFIX-FIRST CACHE
 +            // ================================================================
-+            const uint32_t base_b  = (uint32_t)v2_base_bytes(hdr_);
-+            const uint32_t plane_b = (uint32_t)v2_plane_bytes(hdr_);
++            const LayerExpertDesc & ld = layer_descs_[layer];
++            const uint32_t base_b = ld.base_bytes;
++            const uint32_t p1_b   = ld.p1_bytes;
++            const uint32_t p0_b   = ld.p0_bytes;
++            const bool     has_bp = (ld.has_bitplanes != 0 && p1_b > 0);
 +            float top1_p = uniq_v2_.empty() ? 0.25f : uniq_v2_[0].surv_energy;
 +            int active_kept = 0;
 +
@@ -854,14 +929,13 @@ index 0000000..332bd93
 +                    continue;
 +                }
 +
-+                // Decide target bitplane depth {2, 3, 4} via survival-weighted energy!
-+                uint8_t target_d = 4;
-+                if (!force_exact4_ && is_decode_like && cfg_.mode != StrataModeCfg::EXACT) {
++                // Decide target bitplane depth {2, 3, 4} (or 2 = full lossless RAW when !has_bp!)
++                uint8_t target_d = has_bp ? 4 : 2;
++                if (has_bp && !force_exact4_ && is_decode_like && cfg_.mode != StrataModeCfg::EXACT) {
 +                    if (cfg_.mode == StrataModeCfg::HOBBIT) {
 +                        bool hot = bp_cache_.is_hot_candidate((uint32_t)layer, (uint32_t)u.e);
 +                        target_d = (u.min_rank < 2 || u.surv_energy >= cfg_.hobbit_tau || hot) ? 4 : 2;
 +                    } else {
-+                        // BITAUDIT / ADAPTIVE / TURBO: 3-level survival-weighted bitplane allocation (Avg ~2.5-2.7b)!
 +                        if ((u.min_rank == 0 && u.touched_tok0) || u.surv_energy >= cfg_.bp4_thresh) {
 +                            target_d = 4;
 +                        } else if ((u.min_rank == 1 && u.touched_tok0) || u.surv_energy >= cfg_.bp3_thresh) {
@@ -872,13 +946,12 @@ index 0000000..332bd93
 +                    }
 +                }
 +
-+                // Never downgrade an expert whose planes are already resident in RAM!
-+                uint8_t run_d = std::max<uint8_t>(lr.cached_depth, target_d);
++                uint8_t run_d = has_bp ? std::max<uint8_t>(lr.cached_depth, target_d) : 2;
 +                if (run_d < 2) run_d = 2;
 +                ae.run_depth = run_d;
 +                if (is_decode_like) {
-+                    if (run_d < 4) batch_used_sub4_ = true;
-+                    stat_depth_sum_ += run_d;
++                    if (has_bp && run_d < 4) batch_used_sub4_ = true;
++                    stat_depth_sum_ += has_bp ? run_d : 4;
 +                    stat_depth_cnt_++;
 +                }
 +
@@ -893,27 +966,27 @@ index 0000000..332bd93
 +
 +                    if (lr.cached_depth == 0) {
 +                        ae.bp_base_slab = bp_cache_.acquire_transient_base(&ae.base_ptr);
-+                        if (ae.bp_base_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool A transient exhausted!\n"); abort(); }
-+                        req.file_offset = v2_base_offset(hdr_, (uint32_t)layer, dslot);
++                        if (ae.bp_base_slab < 0) { fprintf(stderr, "[StrataMoE] Pool A transient exhausted!\n"); abort(); }
++                        req.file_offset = layer_base_offset(ld, dslot);
 +                        req.iov_bufs[iov_n] = ae.base_ptr; req.iov_lens[iov_n] = base_b; iov_n++;
 +                        if (is_decode_like) { stat_v2_base_reads_++; stat_bytes_read_ += base_b; }
 +                        else stat_prefill_bytes_ += base_b;
 +                    }
-+                    if (lr.cached_depth < 3 && run_d >= 3) {
++                    if (has_bp && lr.cached_depth < 3 && run_d >= 3 && p1_b > 0) {
 +                        ae.bp_p1_slab = bp_cache_.acquire_transient_suffix(&ae.p1_ptr);
-+                        if (ae.bp_p1_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool B transient exhausted!\n"); abort(); }
-+                        if (iov_n == 0) req.file_offset = v2_p1_offset(hdr_, (uint32_t)layer, dslot);
-+                        req.iov_bufs[iov_n] = ae.p1_ptr; req.iov_lens[iov_n] = plane_b; iov_n++;
-+                        if (is_decode_like) { stat_v2_p1_reads_++; stat_bytes_read_ += plane_b; }
-+                        else stat_prefill_bytes_ += plane_b;
++                        if (ae.bp_p1_slab < 0) { fprintf(stderr, "[StrataMoE] Pool B transient exhausted!\n"); abort(); }
++                        if (iov_n == 0) req.file_offset = layer_p1_offset(ld, dslot);
++                        req.iov_bufs[iov_n] = ae.p1_ptr; req.iov_lens[iov_n] = p1_b; iov_n++;
++                        if (is_decode_like) { stat_v2_p1_reads_++; stat_bytes_read_ += p1_b; }
++                        else stat_prefill_bytes_ += p1_b;
 +                    }
-+                    if (lr.cached_depth < 4 && run_d >= 4) {
++                    if (has_bp && lr.cached_depth < 4 && run_d >= 4 && p0_b > 0) {
 +                        ae.bp_p0_slab = bp_cache_.acquire_transient_suffix(&ae.p0_ptr);
-+                        if (ae.bp_p0_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool B transient exhausted!\n"); abort(); }
-+                        if (iov_n == 0) req.file_offset = v2_p0_offset(hdr_, (uint32_t)layer, dslot);
-+                        req.iov_bufs[iov_n] = ae.p0_ptr; req.iov_lens[iov_n] = plane_b; iov_n++;
-+                        if (is_decode_like) { stat_v2_p0_reads_++; stat_bytes_read_ += plane_b; }
-+                        else stat_prefill_bytes_ += plane_b;
++                        if (ae.bp_p0_slab < 0) { fprintf(stderr, "[StrataMoE] Pool B transient exhausted!\n"); abort(); }
++                        if (iov_n == 0) req.file_offset = layer_p0_offset(ld, dslot);
++                        req.iov_bufs[iov_n] = ae.p0_ptr; req.iov_lens[iov_n] = p0_b; iov_n++;
++                        if (is_decode_like) { stat_v2_p0_reads_++; stat_bytes_read_ += p0_b; }
++                        else stat_prefill_bytes_ += p0_b;
 +                    }
 +
 +                    req.iov_cnt = iov_n;
@@ -1047,8 +1120,9 @@ index 0000000..332bd93
 +        return inv_lba_map_[(size_t)layer * hdr_.n_experts + dslot];
 +    }
 +
-+    // Prefill down-stash API (v1 + v2 -> 0 bytes NVMe I/O on ROLE_DOWN during large prefill!)
++    // Prefill down-stash API (v1 + v2 + v3 -> 0 bytes NVMe I/O on ROLE_DOWN during large prefill!)
 +    void begin_prefill_down_stash(int layer) {
++        if (prefill_down_layer_ == layer) return; // Keep valid entries across separate ROLE_GATE + ROLE_UP!
 +        prefill_down_layer_ = layer;
 +        std::fill(prefill_down_valid_.begin(), prefill_down_valid_.end(), 0);
 +    }
@@ -1057,12 +1131,16 @@ index 0000000..332bd93
 +        memcpy(prefill_down_buf_ + (size_t)e * hdr_.tier_h_down_bytes, down_src, (size_t)hdr_.tier_h_down_bytes);
 +        prefill_down_valid_[e] = 1;
 +    }
-+    void stash_prefill_down_v2(uint32_t e, const void * base_dn, const void * p1_dn, const void * p0_dn) {
-+        if (!prefill_down_buf_ || e >= hdr_.n_experts) return;
++    void stash_prefill_down_v2(int layer, uint32_t e, const void * base_dn, const void * p1_dn, const void * p0_dn) {
++        if (!prefill_down_buf_ || e >= hdr_.n_experts || prefill_down_valid_[e]) return;
++        const RoleLayout * rl = role_layout(layer, ROLE_DOWN);
++        if (!rl) return;
++        size_t db = role_base_bytes_of(*rl);
++        size_t dp = role_plane_bytes_of(*rl);
 +        uint8_t * dst = prefill_down_buf_ + (size_t)e * v2_dn_rec_sz_;
-+        memcpy(dst,                                   base_dn, v2_dn_base_sz_);
-+        memcpy(dst + v2_dn_base_sz_,                  p1_dn,   v2_dn_plane_sz_);
-+        memcpy(dst + v2_dn_base_sz_ + v2_dn_plane_sz_, p0_dn,  v2_dn_plane_sz_);
++        if (base_dn && db > 0) memcpy(dst, base_dn, db);
++        if (p1_dn && dp > 0)   memcpy(dst + v2_dn_base_sz_, p1_dn, dp);
++        if (p0_dn && dp > 0)   memcpy(dst + v2_dn_base_sz_ + v2_dn_plane_sz_, p0_dn, dp);
 +        prefill_down_valid_[e] = 1;
 +    }
 +    const uint8_t * get_prefill_down_v1(int layer, uint32_t e) const {
@@ -1076,8 +1154,8 @@ index 0000000..332bd93
 +        if (prefill_down_buf_ && prefill_down_layer_ == layer && e < hdr_.n_experts && prefill_down_valid_[e]) {
 +            const uint8_t * p = prefill_down_buf_ + (size_t)e * v2_dn_rec_sz_;
 +            *out_base = p;
-+            *out_p1   = p + v2_dn_base_sz_;
-+            *out_p0   = p + v2_dn_base_sz_ + v2_dn_plane_sz_;
++            *out_p1   = (v2_dn_plane_sz_ > 0) ? (p + v2_dn_base_sz_) : nullptr;
++            *out_p0   = (v2_dn_plane_sz_ > 0) ? (p + v2_dn_base_sz_ + v2_dn_plane_sz_) : nullptr;
 +            return true;
 +        }
 +        return false;
@@ -1089,8 +1167,10 @@ index 0000000..332bd93
 +
 +    void * prefill_buf(int idx) const { return prefill_ping_[idx & 1]; }
 +    void kick_prefill_chunk(uint32_t layer, uint32_t dslot_start, uint32_t count, int ping_idx) {
-+        uint64_t off = expert_disk_offset(hdr_, layer, dslot_start, false);
-+        uint32_t len = (uint32_t)(count * hdr_.tier_h_record_bytes);
++        uint64_t off = is_v2_ ? layer_base_offset(layer_descs_[layer], dslot_start)
++                              : expert_disk_offset(hdr_, layer, dslot_start, false);
++        uint32_t rec = is_v2_ ? layer_descs_[layer].record_bytes : (uint32_t)hdr_.tier_h_record_bytes;
++        uint32_t len = count * rec;
 +        io_.enqueue_read({off, len, prefill_ping_[ping_idx & 1], (uint64_t)(ping_idx & 1), 1, {}, {}});
 +        io_.submit(0);
 +        stat_prefill_bytes_ += len;
@@ -1219,7 +1299,79 @@ index 0000000..332bd93
 +            }
 +        }
 +
-+        is_v2_ = is_v2_bitplane(hdr_);
++        is_v3_ = is_v3_universal(hdr_);
++        is_v2_ = uses_bp_engine(hdr_);
++
++        first_moe_layer_ = 0;
++        last_moe_layer_  = (int)hdr_.n_layers - 1;
++        n_moe_layers_    = hdr_.n_layers;
++        max_record_bytes_ = hdr_.tier_h_record_bytes;
++
++        if (is_v3_) {
++            uint64_t ld_al = align_up(std::max<uint64_t>(1, hdr_.layer_desc_bytes), STMOE_ALIGN);
++            void * ldbuf = nullptr;
++            if (posix_memalign(&ldbuf, STMOE_ALIGN, (size_t) ld_al) != 0) return;
++            if (!io_.read_sync(hdr_.layer_desc_offset, ldbuf, (size_t) ld_al)) { free(ldbuf); return; }
++            layer_descs_.resize(hdr_.n_layers);
++            memcpy(layer_descs_.data(), ldbuf, (size_t)hdr_.n_layers * sizeof(LayerExpertDesc));
++            free(ldbuf);
++
++            first_moe_layer_ = -1;
++            last_moe_layer_  = -1;
++            n_moe_layers_    = 0;
++            any_bitplanes_   = false;
++            max_base_bytes_ = max_plane_bytes_ = max_record_bytes_ = 0;
++            max_dn_base_bytes_ = max_dn_plane_bytes_ = 0;
++            for (uint32_t L = 0; L < hdr_.n_layers; ++L) {
++                const auto & ld = layer_descs_[L];
++                if (!ld.has_moe) continue;
++                if (first_moe_layer_ < 0) first_moe_layer_ = (int)L;
++                last_moe_layer_ = (int)L;
++                n_moe_layers_++;
++                if (ld.has_bitplanes) any_bitplanes_ = true;
++                max_base_bytes_   = std::max<uint64_t>(max_base_bytes_,   ld.base_bytes);
++                max_plane_bytes_  = std::max<uint64_t>(max_plane_bytes_,  std::max(ld.p1_bytes, ld.p0_bytes));
++                max_record_bytes_ = std::max<uint64_t>(max_record_bytes_, ld.record_bytes);
++                max_dn_base_bytes_  = std::max<size_t>(max_dn_base_bytes_,  role_base_bytes_of(ld.roles[2]));
++                max_dn_plane_bytes_ = std::max<size_t>(max_dn_plane_bytes_, role_plane_bytes_of(ld.roles[2]));
++            }
++            if (first_moe_layer_ < 0) first_moe_layer_ = 0;
++            if (last_moe_layer_  < 0) last_moe_layer_  = (int)hdr_.n_layers - 1;
++        } else if (is_v2_) {
++            // Synthesize uniform LayerExpertDesc table for legacy v2 homogeneous MSB-Q4_0 packs
++            layer_descs_.resize(hdr_.n_layers);
++            uint64_t gu_blks = v2_n_blocks_gu(hdr_);
++            uint64_t dn_blks = v2_n_blocks_down(hdr_);
++            uint64_t base_b  = v2_base_bytes(hdr_);
++            uint64_t plane_b = v2_plane_bytes(hdr_);
++            any_bitplanes_   = true;
++            max_base_bytes_  = base_b;
++            max_plane_bytes_ = plane_b;
++            max_record_bytes_= hdr_.tier_h_record_bytes;
++            max_dn_base_bytes_  = (size_t)dn_blks * sizeof(BlockBase2);
++            max_dn_plane_bytes_ = (size_t)dn_blks * sizeof(uint32_t);
++            for (uint32_t L = 0; L < hdr_.n_layers; ++L) {
++                LayerExpertDesc & ld = layer_descs_[L];
++                memset(&ld, 0, sizeof(ld));
++                ld.has_moe       = 1;
++                ld.is_fused_gu   = (hdr_.arch == (uint32_t)ArchType::GEMMA4_MOE) ? 1 : 0;
++                ld.has_bitplanes = 1;
++                ld.record_bytes  = (uint32_t)hdr_.tier_h_record_bytes;
++                ld.base_bytes    = (uint32_t)base_b;
++                ld.p1_bytes      = (uint32_t)plane_b;
++                ld.p0_bytes      = (uint32_t)plane_b;
++                ld.file_offset   = v2_base_offset(hdr_, L, 0);
++                ld.roles[0] = { hdr_.tier_h_quant, (uint8_t)PlaneEncoding::BP_Q4_0, {0,0,0}, (uint32_t)gu_blks, 0, 0, 0 };
++                ld.roles[1] = { hdr_.tier_h_quant, (uint8_t)PlaneEncoding::BP_Q4_0, {0,0,0}, (uint32_t)(gu_blks / 2),
++                                (uint32_t)((gu_blks / 2) * sizeof(BlockBase2)),
++                                (uint32_t)((gu_blks / 2) * sizeof(uint32_t)),
++                                (uint32_t)((gu_blks / 2) * sizeof(uint32_t)) };
++                ld.roles[2] = { hdr_.tier_h_quant, (uint8_t)PlaneEncoding::BP_Q4_0, {0,0,0}, (uint32_t)dn_blks,
++                                (uint32_t)(gu_blks * sizeof(BlockBase2)),
++                                (uint32_t)(gu_blks * sizeof(uint32_t)),
++                                (uint32_t)(gu_blks * sizeof(uint32_t)) };
++            }
++        }
 +
 +        if (const char * m = getenv("STRATAMOE_MODE")) {
 +            if      (strcmp(m, "bitaudit") == 0) cfg_.mode = StrataModeCfg::BITAUDIT;
@@ -1249,7 +1401,12 @@ index 0000000..332bd93
 +        cq_tmp_.reserve(64);
 +        enabled_ = true;
 +
-+        if (is_v2_) {
++        if (is_v3_) {
++            fprintf(stderr,
++                    "[StrataMoE v3] Attached universal %s pack '%s' (%u/%u MoE layers x %u experts, %.2f GiB, 0%% dup)\n",
++                    any_bitplanes_ ? "3-plane" : "RAW",
++                    pack_path, n_moe_layers_, hdr_.n_layers, hdr_.n_experts, hdr_.tier_h_total_bytes / 1073741824.0);
++        } else if (is_v2_) {
 +            fprintf(stderr,
 +                    "[StrataMoE v2] Attached 3-plane pack '%s' (%u layers x %u experts, %.2f GiB, 0%% dup)\n",
 +                    pack_path, hdr_.n_layers, hdr_.n_experts, hdr_.tier_h_total_bytes / 1073741824.0);
@@ -1271,10 +1428,17 @@ index 0000000..332bd93
 +
 +    bool enabled_ = false;
 +    bool is_v2_   = false;
++    bool is_v3_   = false;
++    bool any_bitplanes_ = false;
 +    bool cache_ready_ = false;
 +    std::mutex init_mu_;
 +    StrataModeCfg cfg_;
 +    StmoeHeader hdr_{};
++    std::vector<LayerExpertDesc> layer_descs_;
++    int      first_moe_layer_ = 0, last_moe_layer_ = 0;
++    uint32_t n_moe_layers_ = 0, prefill_chunk_exps_ = PREFILL_CHUNK_EXPS;
++    uint64_t max_base_bytes_ = 0, max_plane_bytes_ = 0, max_record_bytes_ = 0;
++    size_t   max_dn_base_bytes_ = 0, max_dn_plane_bytes_ = 0;
 +    DirectIoEngine io_;
 +    StrataCache cache_;
 +    BitplaneCache bp_cache_;
@@ -1336,9 +1500,10 @@ index 0000000..332bd93
 +        struct ggml_tensor * dst,
 +        const struct ggml_tensor * src0,
 +        const struct ggml_tensor * src1,
-+        const BlockBase2 * base_slice,
-+        const uint32_t   * p1_slice,
-+        const uint32_t   * p0_slice,
++        PlaneEncoding encoding,
++        const void * base_slice,
++        const void * p1_slice,
++        const void * p0_slice,
 +        uint8_t depth,
 +        const MmidRowMap * rows,
 +        int64_t cne1,
@@ -1346,14 +1511,18 @@ index 0000000..332bd93
 +        const float * src1_q8_sums,
 +        size_t row_size,
 +        bool src1_cont,
-+        enum ggml_type vec_dot_type) {
++        enum ggml_type vec_dot_type,
++        ggml_vec_dot_t vec_dot,
++        ggml_from_float_t from_float_dst) {
 +    const int ith = params->ith;
 +    const int nth = params->nth;
 +    const int64_t ne00 = src0->ne[0];
 +    const int64_t ne01 = src0->ne[1];
++    const size_t  nb01 = src0->nb[1];
 +    const int64_t ne11 = src1->ne[1];
 +    const size_t  nb11 = src1->nb[1];
 +    const size_t  nb12 = src1->nb[2];
++    const size_t  nb0  = dst->nb[0];
 +    const size_t  nb1  = dst->nb[1];
 +    const size_t  nb2  = dst->nb[2];
 +
@@ -1363,66 +1532,246 @@ index 0000000..332bd93
 +    if (r0 >= r1) return;
 +
 +    const bool use_wdata = (src1_cont || src1->type != vec_dot_type);
-+    const size_t blk_stride = (size_t)(ne00 >> 5);
-+    int64_t ir1 = 0;
 +
-+    // 1. Batched B=4 fast path for MTP speculative verify & prefill!
-+    if (cne1 >= 4) {
-+        for (; ir1 + 3 < cne1; ir1 += 4) {
-+            const block_q8_0 * xs[4];
-+            const float * xsums[4];
-+            float * dcols[4];
-+            for (int b = 0; b < 4; ++b) {
-+                const MmidRowMap rm = rows[ir1 + b];
-+                const int64_t i11 = rm.i1 % ne11;
-+                const int64_t i12 = rm.i2;
-+                const int64_t flat_row = i11 + i12 * ne11;
-+                xs[b] = (const block_q8_0 *)((const char *) src1_wdata +
-+                        (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
-+                xsums[b] = src1_q8_sums + flat_row * blk_stride;
-+                dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
-+            }
-+            float o[4];
-+            for (int64_t r = r0; r < r1; ++r) {
-+                dot_bp_q8_batch4_avx2(base_slice + r * blk_stride,
-+                                      p1_slice ? (p1_slice + r * blk_stride) : nullptr,
-+                                      p0_slice ? (p0_slice + r * blk_stride) : nullptr,
-+                                      (int)depth, xs, xsums, o, (int)ne00);
-+                dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++    // ------------------------------------------------------------------------
++    // 1. Universal RAW fallback (supports ALL 30+ GGML quant types losslessly!)
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::RAW || dst->type != GGML_TYPE_F32) {
++        const char * wbase = (const char *) base_slice;
++        float tmp[16];
++        for (int64_t ir1 = 0; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const char * scol = (const char *) src1_wdata + (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12));
++            char * dcol = (char *) dst->data + rm.i1 * nb1 + i12 * nb2;
++            for (int64_t rr = r0; rr < r1; rr += 16) {
++                int64_t cnt = std::min<int64_t>(16, r1 - rr);
++                for (int64_t j = 0; j < cnt; ++j) {
++                    vec_dot((int) ne00, &tmp[j], 0, wbase + (rr + j) * nb01, 0, scol, 0, 1);
++                }
++                from_float_dst(tmp, dcol + rr * nb0, cnt);
 +            }
 +        }
++        return;
 +    }
 +
-+    // 2. 4-row-unrolled AVX2 GEMV for B=1..3 (decode & batched tail)
-+    for (; ir1 < cne1; ++ir1) {
-+        const MmidRowMap rm = rows[ir1];
-+        const int64_t i11 = rm.i1 % ne11;
-+        const int64_t i12 = rm.i2;
-+        const int64_t flat_row = i11 + i12 * ne11;
-+        const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
-+            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
-+        const float * xsums = src1_q8_sums + flat_row * blk_stride;
-+        float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++    // ------------------------------------------------------------------------
++    // 2. MSB-Q4_0 (32w/blk, Q8_0 activations) — 4-row unrolled + B=4 batched!
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::BP_Q4_0) {
++        const BlockBase2 * b_sl  = (const BlockBase2 *) base_slice;
++        const uint32_t   * p1_sl = (const uint32_t *)   p1_slice;
++        const uint32_t   * p0_sl = (const uint32_t *)   p0_slice;
++        const size_t blk_stride  = (size_t)(ne00 >> 5);
++        int64_t ir1 = 0;
 +
-+        int64_t r = r0;
-+        if (depth == 4 && p1_slice && p0_slice) {
-+            for (; r + 3 < r1; r += 4)
-+                dot4_bp4_q8_avx2(base_slice + r * blk_stride, p1_slice + r * blk_stride,
-+                                 p0_slice + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
-+        } else if (depth >= 3 && p1_slice) {
-+            for (; r + 3 < r1; r += 4)
-+                dot4_bp3_q8_avx2(base_slice + r * blk_stride, p1_slice + r * blk_stride,
-+                                 blk_stride, xq, xsums, dcol + r, (int)ne00);
-+        } else {
-+            for (; r + 3 < r1; r += 4)
-+                dot4_bp2_q8_avx2(base_slice + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++        if (cne1 >= 4) {
++            for (; ir1 + 3 < cne1; ir1 += 4) {
++                const block_q8_0 * xs[4];
++                const float * xsums[4];
++                float * dcols[4];
++                for (int b = 0; b < 4; ++b) {
++                    const MmidRowMap rm = rows[ir1 + b];
++                    const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++                    const int64_t flat_row = i11 + i12 * ne11;
++                    xs[b] = (const block_q8_0 *)((const char *) src1_wdata +
++                            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                    xsums[b] = src1_q8_sums + flat_row * blk_stride;
++                    dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++                }
++                float o[4];
++                for (int64_t r = r0; r < r1; ++r) {
++                    dot_bp_q8_batch4_avx2(b_sl + r * blk_stride,
++                                          p1_sl ? (p1_sl + r * blk_stride) : nullptr,
++                                          p0_sl ? (p0_sl + r * blk_stride) : nullptr,
++                                          (int)depth, xs, xsums, o, (int)ne00);
++                    dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++                }
++            }
 +        }
-+        for (; r < r1; ++r) {
-+            dcol[r] = dot1_bp_q8_avx2(base_slice + r * blk_stride,
-+                                      p1_slice ? (p1_slice + r * blk_stride) : nullptr,
-+                                      p0_slice ? (p0_slice + r * blk_stride) : nullptr,
-+                                      (int)depth, xq, xsums, (int)ne00);
++        for (; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
++                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++            const float * xsums = src1_q8_sums + flat_row * blk_stride;
++            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++
++            int64_t r = r0;
++            if (depth == 4 && p1_sl && p0_sl) {
++                for (; r + 3 < r1; r += 4)
++                    dot4_bp4_q8_avx2(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                     p0_sl + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++            } else if (depth >= 3 && p1_sl) {
++                for (; r + 3 < r1; r += 4)
++                    dot4_bp3_q8_avx2(b_sl + r * blk_stride, p1_sl + r * blk_stride,
++                                     blk_stride, xq, xsums, dcol + r, (int)ne00);
++            } else {
++                for (; r + 3 < r1; r += 4)
++                    dot4_bp2_q8_avx2(b_sl + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++            }
++            for (; r < r1; ++r) {
++                dcol[r] = dot1_bp_q8_avx2(b_sl + r * blk_stride,
++                                          p1_sl ? (p1_sl + r * blk_stride) : nullptr,
++                                          p0_sl ? (p0_sl + r * blk_stride) : nullptr,
++                                          (int)depth, xq, xsums, (int)ne00);
++            }
 +        }
++        return;
++    }
++
++    // ------------------------------------------------------------------------
++    // 3. MSB-Q4_K (256w/blk, Q8_K activations) — exact lossless b=4 + B=4 GEMM!
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::BP_Q4_K) {
++        const BlockBaseQ4K * b_sl  = (const BlockBaseQ4K *) base_slice;
++        const uint32_t     * p1_sl = (const uint32_t *)     p1_slice;
++        const uint32_t     * p0_sl = (const uint32_t *)     p0_slice;
++        const size_t blk_stride = (size_t)(ne00 >> 8);
++        const size_t p_stride   = blk_stride * 8;
++        int64_t ir1 = 0;
++
++        if (cne1 >= 4) {
++            for (; ir1 + 3 < cne1; ir1 += 4) {
++                const block_q8_K * xs[4];
++                float * dcols[4];
++                for (int b = 0; b < 4; ++b) {
++                    const MmidRowMap rm = rows[ir1 + b];
++                    const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++                    const int64_t flat_row = i11 + i12 * ne11;
++                    xs[b] = (const block_q8_K *)((const char *) src1_wdata +
++                            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                    dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++                }
++                float o[4];
++                for (int64_t r = r0; r < r1; ++r) {
++                    dot_bp_q4_K_q8_K_batch4_avx2(b_sl + r * blk_stride,
++                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
++                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
++                                                 (int)depth, xs, o, (int)ne00);
++                    dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++                }
++            }
++        }
++        for (; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
++                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            for (int64_t r = r0; r < r1; ++r) {
++                dcol[r] = dot1_bp_q4_K_q8_K_avx2(b_sl + r * blk_stride,
++                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
++                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
++                                                 (int)depth, xq, (int)ne00);
++            }
++        }
++        return;
++    }
++
++    // ------------------------------------------------------------------------
++    // 4. MSB-Q6_K (256w/blk, Q8_K activations) — exact lossless 6-bit at b=4!
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::BP_Q6_K) {
++        const BlockBaseQ6K * b_sl  = (const BlockBaseQ6K *) base_slice;
++        const uint8_t      * p1_sl = (const uint8_t *)      p1_slice;
++        const uint8_t      * p0_sl = (const uint8_t *)      p0_slice;
++        const size_t blk_stride = (size_t)(ne00 >> 8);
++        const size_t p_stride   = blk_stride * 64;
++        int64_t ir1 = 0;
++
++        if (cne1 >= 4) {
++            for (; ir1 + 3 < cne1; ir1 += 4) {
++                const block_q8_K * xs[4];
++                float * dcols[4];
++                for (int b = 0; b < 4; ++b) {
++                    const MmidRowMap rm = rows[ir1 + b];
++                    const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++                    const int64_t flat_row = i11 + i12 * ne11;
++                    xs[b] = (const block_q8_K *)((const char *) src1_wdata +
++                            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                    dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++                }
++                float o[4];
++                for (int64_t r = r0; r < r1; ++r) {
++                    dot_bp_q6_K_q8_K_batch4_avx2(b_sl + r * blk_stride,
++                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
++                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
++                                                 (int)depth, xs, o, (int)ne00);
++                    dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++                }
++            }
++        }
++        for (; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
++                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            for (int64_t r = r0; r < r1; ++r) {
++                dcol[r] = dot1_bp_q6_K_q8_K_avx2(b_sl + r * blk_stride,
++                                                 p1_sl ? (p1_sl + r * p_stride) : nullptr,
++                                                 p0_sl ? (p0_sl + r * p_stride) : nullptr,
++                                                 (int)depth, xq, (int)ne00);
++            }
++        }
++        return;
++    }
++
++    // ------------------------------------------------------------------------
++    // 5. MSB-MXFP4 (32w/blk, Q8_0 activations) — exact lossless MXFP4 at b=4!
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::BP_MXFP4) {
++        const BlockBaseMXFP4 * b_sl  = (const BlockBaseMXFP4 *) base_slice;
++        const uint32_t       * p1_sl = (const uint32_t *)       p1_slice;
++        const uint32_t       * p0_sl = (const uint32_t *)       p0_slice;
++        const size_t blk_stride = (size_t)(ne00 >> 5);
++        int64_t ir1 = 0;
++
++        if (cne1 >= 4) {
++            for (; ir1 + 3 < cne1; ir1 += 4) {
++                const block_q8_0 * xs[4];
++                const float * xsums[4];
++                float * dcols[4];
++                for (int b = 0; b < 4; ++b) {
++                    const MmidRowMap rm = rows[ir1 + b];
++                    const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++                    const int64_t flat_row = i11 + i12 * ne11;
++                    xs[b] = (const block_q8_0 *)((const char *) src1_wdata +
++                            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                    xsums[b] = src1_q8_sums + flat_row * blk_stride;
++                    dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++                }
++                float o[4];
++                for (int64_t r = r0; r < r1; ++r) {
++                    dot_bp_mxfp4_q8_batch4_avx2(b_sl + r * blk_stride,
++                                                p1_sl ? (p1_sl + r * blk_stride) : nullptr,
++                                                p0_sl ? (p0_sl + r * blk_stride) : nullptr,
++                                                (int)depth, xs, xsums, o, (int)ne00);
++                    dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++                }
++            }
++        }
++        for (; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
++                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++            const float * xsums = src1_q8_sums + flat_row * blk_stride;
++            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            for (int64_t r = r0; r < r1; ++r) {
++                dcol[r] = dot1_bp_mxfp4_q8_avx2(b_sl + r * blk_stride,
++                                                p1_sl ? (p1_sl + r * blk_stride) : nullptr,
++                                                p0_sl ? (p0_sl + r * blk_stride) : nullptr,
++                                                (int)depth, xq, xsums, (int)ne00);
++            }
++        }
++        return;
 +    }
 +}
 +
@@ -1719,7 +2068,7 @@ index 0000000..332bd93
 +            uint8_t done_flags[64];
 +            memset(done_flags, 0, std::min<size_t>(n_exps, 64));
 +
-+            const size_t blk_off_v2 = rt.is_v2() ? rt.role_block_offset_v2(role_) : 0;
++            const RoleLayout * rl_cur = rt.is_v2() ? rt.role_layout(layer_, role_) : nullptr;
 +
 +            auto run_one = [&](const StrataRuntime::ActiveExpert & ae) {
 +                const int32_t e = ae.expert_id;
@@ -1734,13 +2083,17 @@ index 0000000..332bd93
 +                    }
 +                    return;
 +                }
-+                if (rt.is_v2()) {
-+                    const BlockBase2 * bptr  = (const BlockBase2 *)ae.base_ptr + blk_off_v2;
-+                    const uint32_t   * p1ptr = ae.p1_ptr ? ((const uint32_t *)ae.p1_ptr + blk_off_v2) : nullptr;
-+                    const uint32_t   * p0ptr = ae.p0_ptr ? ((const uint32_t *)ae.p0_ptr + blk_off_v2) : nullptr;
++                if (rt.is_v2() && rl_cur) {
++                    const void * bptr  = (const uint8_t *)ae.base_ptr + rl_cur->base_off;
++                    const void * p1ptr = (ae.p1_ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW)
++                                         ? ((const uint8_t *)ae.p1_ptr + rl_cur->p1_off) : nullptr;
++                    const void * p0ptr = (ae.p0_ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW)
++                                         ? ((const uint8_t *)ae.p0_ptr + rl_cur->p0_off) : nullptr;
 +                    compute_expert_v2_parallel(
-+                        params, dst, src0, src1, bptr, p1ptr, p0ptr, ae.run_depth,
-+                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
++                        bptr, p1ptr, p0ptr, ae.run_depth,
++                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    const uint8_t * slice = (const uint8_t *)ae.buf + rt.role_offset_v1(role_, ae.is_tier_l);
 +                    compute_expert_v1_parallel(
@@ -1809,19 +2162,24 @@ index 0000000..332bd93
 +        }
 +
 +        // ====================================================================
-+        // PATH B: ZERO-REREAD LAYER-STREAMING SEQUENTIAL PREFILL (v1 & v2!)
++        // PATH B: ZERO-REREAD LAYER-STREAMING SEQUENTIAL PREFILL (v1, v2, v3!)
 +        // ====================================================================
++        const LayerExpertDesc * ld_cur = rt.is_v2() ? rt.layer_desc(layer_) : nullptr;
++        const RoleLayout      * rl_cur = rt.is_v2() ? rt.role_layout(layer_, role_) : nullptr;
++        const RoleLayout      * rl_dn  = rt.is_v2() ? rt.role_layout(layer_, ROLE_DOWN) : nullptr;
++
 +        if (ctrl->use_down_stash) {
 +            for (int e = 0; e < n_as; ++e) {
 +                int64_t cne1 = matrix_row_counts[e];
 +                if (cne1 == 0) continue;
 +                const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+                if (rt.is_v2()) {
++                if (rt.is_v2() && rl_cur) {
 +                    const void *b = nullptr, *p1 = nullptr, *p0 = nullptr;
 +                    rt.get_prefill_down_v2(layer_, (uint32_t)e, &b, &p1, &p0);
 +                    compute_expert_v2_parallel(
-+                        params, dst, src0, src1, (const BlockBase2 *)b, (const uint32_t *)p1, (const uint32_t *)p0,
-+                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
++                        b, p1, p0, 4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    const uint8_t * dptr = rt.get_prefill_down_v1(layer_, (uint32_t)e);
 +                    compute_expert_v1_parallel(
@@ -1831,42 +2189,42 @@ index 0000000..332bd93
 +                }
 +            }
 +            ggml_barrier(params->threadpool);
-+            if (ith == 0 && layer_ == (int)rt.header().n_layers - 1) rt.release_prefill_down_pages();
++            if (ith == 0 && layer_ == rt.last_moe_layer()) rt.release_prefill_down_pages();
 +            return true;
 +        }
 +
-+        const size_t rec_bytes  = (size_t)rt.header().tier_h_record_bytes;
-+        const size_t v2_base_b  = rt.is_v2() ? (size_t)v2_base_bytes(rt.header()) : 0;
-+        const size_t v2_plane_b = rt.is_v2() ? (size_t)v2_plane_bytes(rt.header()) : 0;
-+        const size_t blk_off_v2 = rt.is_v2() ? rt.role_block_offset_v2(role_) : 0;
-+        const size_t dn_off_v2  = rt.is_v2() ? rt.role_block_offset_v2(ROLE_DOWN) : 0;
++        const size_t rec_bytes  = (rt.is_v2() && ld_cur) ? (size_t)ld_cur->record_bytes : (size_t)rt.header().tier_h_record_bytes;
++        const size_t v2_base_b  = (rt.is_v2() && ld_cur) ? (size_t)ld_cur->base_bytes   : 0;
++        const size_t v2_p1_b    = (rt.is_v2() && ld_cur) ? (size_t)ld_cur->p1_bytes     : 0;
++        const size_t v2_p0_b    = (rt.is_v2() && ld_cur) ? (size_t)ld_cur->p0_bytes     : 0;
++        const bool   has_bp     = (rt.is_v2() && ld_cur && ld_cur->has_bitplanes && v2_p1_b > 0);
 +        const size_t roff_v1    = rt.is_v2() ? 0 : rt.role_offset_v1(role_, false);
 +        const size_t down_v1    = rt.is_v2() ? 0 : rt.role_offset_v1(ROLE_DOWN, false);
 +
-+        // 1. Compute any active experts ALREADY resident at full b=4 in RAM cache (0 bytes NVMe I/O!)
-+        uint8_t expert_done[512];
-+        memset(expert_done, 0, std::min<int>(n_as, 512));
-+        for (int e = 0; e < n_as && e < 512; ++e) {
++        // 1. Compute any active experts ALREADY resident at full precision in RAM cache (0 bytes NVMe I/O!)
++        std::vector<uint8_t> expert_done((size_t)n_as, 0);
++        for (int e = 0; e < n_as; ++e) {
 +            int64_t cne1 = matrix_row_counts[e];
 +            if (cne1 == 0) continue;
 +            const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+            if (rt.is_v2()) {
++            if (rt.is_v2() && rl_cur) {
 +                const void *cb = nullptr, *cp1 = nullptr, *cp0 = nullptr;
-+                if (!rt.bp_cache().peek_full_b4((uint32_t)layer_, (uint32_t)e, &cb, &cp1, &cp0)) continue;
++                if (!rt.bp_cache().peek_full_b4((uint32_t)layer_, (uint32_t)e, &cb, &cp1, &cp0, has_bp)) continue;
 +                expert_done[e] = 1;
-+                if (ith == 0 && role_ != ROLE_DOWN) {
-+                    rt.stash_prefill_down_v2((uint32_t)e,
-+                                             (const BlockBase2 *)cb + dn_off_v2,
-+                                             (const uint32_t *)cp1  + dn_off_v2,
-+                                             (const uint32_t *)cp0  + dn_off_v2);
++                if (ith == 0 && role_ != ROLE_DOWN && rl_dn) {
++                    rt.stash_prefill_down_v2(layer_, (uint32_t)e,
++                                             (const uint8_t *)cb + rl_dn->base_off,
++                                             (cp1 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_dn->p1_off) : nullptr,
++                                             (cp0 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_dn->p0_off) : nullptr);
 +                    rt.bp_cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
 +                }
 +                compute_expert_v2_parallel(
-+                    params, dst, src0, src1,
-+                    (const BlockBase2 *)cb + blk_off_v2,
-+                    (const uint32_t *)cp1  + blk_off_v2,
-+                    (const uint32_t *)cp0  + blk_off_v2,
-+                    4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                    params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
++                    (const uint8_t *)cb + rl_cur->base_off,
++                    (cp1 && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_cur->p1_off) : nullptr,
++                    (cp0 && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_cur->p0_off) : nullptr,
++                    4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                    vec_dot_type, vec_dot, from_float_dst);
 +            } else {
 +                const void * cptr = rt.cache().peek_cached_tier_h((uint32_t)layer_, (uint32_t)e);
 +                if (!cptr) continue;
@@ -1883,13 +2241,13 @@ index 0000000..332bd93
 +        }
 +        ggml_barrier(params->threadpool);
 +
-+        // 2. Sequential 4-disk-slot (12.8 MiB) ping-pong streaming (CLIQ0001 aware via slot_to_expert!)
-+        const uint32_t C = StrataRuntime::PREFILL_CHUNK_EXPS;
++        // 2. Sequential ping-pong streaming (CLIQ0001 aware via slot_to_expert; supports up to 1024+ experts!)
++        const uint32_t C = rt.prefill_chunk_exps();
 +        const uint32_t n_chunks = (hdr_n_experts() + C - 1) / C;
 +
-+        uint32_t active_chunks[128];
-+        size_t n_active_chunks = 0;
-+        for (uint32_t ch = 0; ch < n_chunks && n_active_chunks < 128; ++ch) {
++        std::vector<uint32_t> active_chunks;
++        active_chunks.reserve(n_chunks);
++        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
 +            uint32_t d0 = ch * C;
 +            uint32_t cnt = std::min(C, hdr_n_experts() - d0);
 +            bool used = false;
@@ -1897,16 +2255,16 @@ index 0000000..332bd93
 +                uint32_t e = rt.slot_to_expert((uint32_t)layer_, d0 + j);
 +                if (e < (uint32_t)n_as && matrix_row_counts[e] > 0 && !expert_done[e]) { used = true; break; }
 +            }
-+            if (used) active_chunks[n_active_chunks++] = ch;
++            if (used) active_chunks.push_back(ch);
 +        }
-+        if (n_active_chunks == 0) return true;
++        if (active_chunks.empty()) return true;
 +
 +        if (ith == 0) {
 +            uint32_t d0 = active_chunks[0] * C;
 +            rt.kick_prefill_chunk((uint32_t)layer_, d0, std::min(C, hdr_n_experts() - d0), 0);
 +        }
 +
-+        for (size_t ci = 0; ci < n_active_chunks; ++ci) {
++        for (size_t ci = 0; ci < active_chunks.size(); ++ci) {
 +            int cur_ping = (int)(ci & 1);
 +            uint32_t ch  = active_chunks[ci];
 +            uint32_t d0  = ch * C;
@@ -1914,7 +2272,7 @@ index 0000000..332bd93
 +
 +            if (ith == 0) {
 +                rt.wait_prefill_chunk();
-+                if (ci + 1 < n_active_chunks) {
++                if (ci + 1 < active_chunks.size()) {
 +                    uint32_t nd0 = active_chunks[ci + 1] * C;
 +                    rt.kick_prefill_chunk((uint32_t)layer_, nd0, std::min(C, hdr_n_experts() - nd0), cur_ping ^ 1);
 +                }
@@ -1930,22 +2288,32 @@ index 0000000..332bd93
 +                const uint8_t * rec = base + j * rec_bytes;
 +                const MmidRowMap * rows = matrix_rows + (size_t)e * (n_ids * n_tokens);
 +
-+                if (rt.is_v2()) {
-+                    const BlockBase2 * bptr  = (const BlockBase2 *)rec;
-+                    const uint32_t   * p1ptr = (const uint32_t *)(rec + v2_base_b);
-+                    const uint32_t   * p0ptr = (const uint32_t *)(rec + v2_base_b + v2_plane_b);
++                if (rt.is_v2() && rl_cur) {
++                    const uint8_t * bptr  = rec;
++                    const uint8_t * p1ptr = has_bp ? (rec + v2_base_b) : nullptr;
++                    const uint8_t * p0ptr = has_bp ? (rec + v2_base_b + v2_p1_b) : nullptr;
 +                    if (ith == 0 && role_ != ROLE_DOWN) {
-+                        rt.stash_prefill_down_v2(e, bptr + dn_off_v2, p1ptr + dn_off_v2, p0ptr + dn_off_v2);
++                        if (rl_dn) {
++                            rt.stash_prefill_down_v2(layer_, e,
++                                                     bptr + rl_dn->base_off,
++                                                     (p1ptr && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? (p1ptr + rl_dn->p1_off) : nullptr,
++                                                     (p0ptr && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? (p0ptr + rl_dn->p0_off) : nullptr);
++                        }
 +                        rt.bp_cache().observe((uint32_t)layer_, e, 0.25f * std::min<float>(6.0f, (float)cne1));
 +                        if (cne1 >= 2 || !rt.bp_cache().base_is_full()) {
-+                            rt.bp_cache().admit_from_prefill_buffers((uint32_t)layer_, e, bptr, p1ptr, p0ptr,
-+                                                                     /*want_suffix=*/(cne1 >= 2 || rt.cfg().mode == StrataModeCfg::EXACT));
++                            rt.bp_cache().admit_from_prefill_buffers(
++                                (uint32_t)layer_, e, bptr, p1ptr, p0ptr,
++                                /*want_suffix=*/has_bp && (cne1 >= 2 || rt.cfg().mode == StrataModeCfg::EXACT),
++                                v2_base_b, v2_p1_b, v2_p0_b);
 +                        }
 +                    }
 +                    compute_expert_v2_parallel(
-+                        params, dst, src0, src1,
-+                        bptr + blk_off_v2, p1ptr + blk_off_v2, p0ptr + blk_off_v2,
-+                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
++                        bptr + rl_cur->base_off,
++                        (p1ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? (p1ptr + rl_cur->p1_off) : nullptr,
++                        (p0ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? (p0ptr + rl_cur->p0_off) : nullptr,
++                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    if (ith == 0 && role_ != ROLE_DOWN) {
 +                        rt.stash_prefill_down_v1(e, rec + down_v1);
@@ -2046,7 +2414,13 @@ index 0000000..332bd93
 +        if (!parse_expert_tensor_name(op->src[0]->name, layer, role)) return false;
 +        if (layer < 0 || layer >= (int) rt.header().n_layers) return false;
 +        if ((uint32_t) op->src[0]->ne[2] != rt.header().n_experts) return false;
-+        if ((uint32_t) op->src[0]->type != rt.header().tier_h_quant) return false;
++        if (rt.is_v2()) {
++            const RoleLayout * rl = rt.role_layout(layer, role);
++            if (!rl || rl->n_blocks == 0) return false;
++            if ((uint32_t) op->src[0]->type != rl->ggml_type) return false;
++        } else {
++            if ((uint32_t) op->src[0]->type != rt.header().tier_h_quant) return false;
++        }
 +        return true;
 +    }
 +
@@ -2091,26 +2465,37 @@ index 0000000..332bd93
 +    auto & rt = StrataRuntime::instance();
 +    if (!rt.enabled() || !tensor || !tensor->name[0]) return;
 +
-+    if (strncmp(tensor->name, "ffn_moe_weights_norm-", 21) == 0) {
-+        if (tensor->type == GGML_TYPE_F32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
-+            int layer = atoi(tensor->name + 21);
-+            rt.record_layer_probs(layer, (const float *) tensor->data, (int) tensor->ne[0], (int) tensor->ne[1]);
++    // Router weight telemetry across ALL MoE architectures (Gemma4, Qwen3, Qwen3-Next, OLMoE, GPT-OSS, DeepSeek, Mixtral...)
++    const char * wlayer = nullptr;
++    if      (strncmp(tensor->name, "ffn_moe_weights_norm-",    21) == 0) wlayer = tensor->name + 21;
++    else if (strncmp(tensor->name, "ffn_moe_weights_softmax-", 24) == 0) wlayer = tensor->name + 24;
++    else if (strncmp(tensor->name, "ffn_moe_weights-",         16) == 0) wlayer = tensor->name + 16;
++    if (wlayer && tensor->type == GGML_TYPE_F32 && tensor->data) {
++        int layer = atoi(wlayer);
++        // Handle both [n_used, n_tokens] (2D) and [1, n_used, n_tokens] (3D from build_moe_ffn!)
++        int n_used = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[1] : (int)tensor->ne[0];
++        int n_tok  = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[2] : (int)tensor->ne[1];
++        if (n_used >= 1 && n_tok >= 1 && n_tok <= 8) {
++            rt.record_layer_probs(layer, (const float *) tensor->data, n_used, n_tok);
 +        }
 +        return;
 +    }
 +
-+    if (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) {
-+        if (tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
-+            int layer = atoi(tensor->name + 17);
-+            const struct ggml_tensor * logits = tensor->src[0];
-+            if (logits && logits->op == GGML_OP_ARGSORT) logits = logits->src[0];
-+            const float * ldata = (logits && logits->type == GGML_TYPE_F32) ? (const float *) logits->data : nullptr;
-+            size_t l_nb1 = logits ? logits->nb[1] : 0;
-+            int n_exp  = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
-+            int n_used = std::min<int>((int) tensor->ne[0], (int) rt.header().top_k);
-+            rt.prefetch_layer_decode(layer, (const int32_t *) tensor->data, tensor->nb[1],
-+                                     ldata, l_nb1, n_used, n_exp, (int) tensor->ne[1]);
-+        }
++    // Early io_uring DMA prefetch: Gemma4 ("ffn_moe_prefetch-L") AND universal build_moe_ffn ("ffn_moe_topk-L")!
++    const char * player = nullptr;
++    if      (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) player = tensor->name + 17;
++    else if (strncmp(tensor->name, "ffn_moe_topk-",     13) == 0) player = tensor->name + 13;
++    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
++        int layer = atoi(player);
++        const struct ggml_tensor * logits = tensor->src[0];
++        if (logits && logits->op == GGML_OP_VIEW)    logits = logits->src[0];
++        if (logits && logits->op == GGML_OP_ARGSORT) logits = logits->src[0];
++        const float * ldata = (logits && logits->type == GGML_TYPE_F32) ? (const float *) logits->data : nullptr;
++        size_t l_nb1 = logits ? logits->nb[1] : 0;
++        int n_exp  = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
++        int n_used = std::min<int>((int) tensor->ne[0], (int) rt.header().top_k);
++        rt.prefetch_layer_decode(layer, (const int32_t *) tensor->data, tensor->nb[1],
++                                 ldata, l_nb1, n_used, n_exp, (int) tensor->ne[1]);
 +        return;
 +    }
 +}

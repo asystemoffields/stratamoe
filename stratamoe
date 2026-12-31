@@ -30,17 +30,32 @@ MODEL_ALIASES = {
     "gemma4-26b": {
         "url": "https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/resolve/main/gemma-4-26B_q4_0-it.gguf",
         "filename": "gemma-4-26B_q4_0-it.gguf",
-        "desc": "Google Gemma 4 26B A4B Instruct (Official QAT Q4_0, 14.44 GB, Apache-2.0)",
+        "desc": "Google Gemma 4 26B A4B Instruct (Official QAT Q4_0, 14.44 GB, 3-plane MSB-Q4_0, Apache-2.0)",
     },
     "gemma4-26b-mtp": {
         "url": "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mtp-gemma-4-26B-A4B-it.gguf",
         "filename": "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
-        "desc": "Google Gemma 4 26B A4B Official MTP Drafter (462 MB, shared KV cache, Apache-2.0)",
+        "desc": "Google Gemma 4 26B A4B Official MTP Drafter (441 MB, shared KV cache, Apache-2.0)",
+    },
+    "olmoe-7b": {
+        "url": "https://huggingface.co/bartowski/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",
+        "filename": "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",
+        "desc": "AllenAI OLMoE 1B-7B Instruct (Q4_K_M mixed Q4_K+Q6_K, ~4.2 GB, 3-plane v3, Apache-2.0)",
+    },
+    "gpt-oss-20b": {
+        "url": "https://huggingface.co/unsloth/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-Q4_K_M.gguf",
+        "filename": "gpt-oss-20b-Q4_K_M.gguf",
+        "desc": "OpenAI GPT-OSS 20B (MXFP4 experts, ~11.6 GB, 3-plane MSB-MXFP4 v3, Apache-2.0)",
     },
     "qwen3-30b": {
         "url": "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
         "filename": "Qwen3-30B-A3B-Q4_K_M.gguf",
-        "desc": "Alibaba Qwen3-30B-A3B (Q4_K_M, 18.56 GB, Apache-2.0)",
+        "desc": "Alibaba Qwen3-30B-A3B (Q4_K_M mixed Q4_K+Q6_K, 18.56 GB, 3-plane v3, Apache-2.0)",
+    },
+    "qwen3-next-80b": {
+        "url": "https://huggingface.co/unsloth/Qwen3-Next-80B-A3B-Instruct-GGUF/resolve/main/Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf",
+        "filename": "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf",
+        "desc": "Alibaba Qwen3-Next-80B-A3B Instruct (Q4_K_M mixed Q4_K+Q6_K, ~48.5 GB, 3-plane v3, Apache-2.0)",
     },
 }
 
@@ -98,7 +113,7 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
     tmp_path = pack_path.with_suffix(".stmoe.tmp")
     print(f"[stratamoe] First-time optimization: repacking MoE experts into 4 KiB-aligned sidecar...")
     print(f"  Source : {gguf_path}")
-    print(f"  Sidecar: {pack_path} ({'v2 3-plane MSB-Q4_0 (0% dup)' if v2 else ('Tier-H only' if no_q2 else 'Tier-H + Q2_S')})")
+    print(f"  Sidecar: {pack_path} ({'v3 universal 3-plane (0% dup)' if v2 else ('Tier-H only' if no_q2 else 'Tier-H + Q2_S')})")
     cmd = [str(STMOE_PACK), "pack", str(gguf_path), str(tmp_path), "--sidecar",
            "--threads", str(physical_cores())]
     if v2:

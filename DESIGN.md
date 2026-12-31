@@ -385,5 +385,38 @@ Before implementing v2 bitplanes, we tested real Layer-15 Gemma 4 `Q4_0` weights
 | **Live `stratamoe serve` v2** | **v2 `bitaudit`** (`:18089`) | `6.73` | `5.16` *(1st turn)* | `58.1%` | `196.2 MiB` | `56.3 ms` | `/health ok` in `8s`, Web UI `200`, `MemAvail=5.44 GiB` post |
 
 ### 10.5 Upstream Patch & Test Verification Summary
-- **`patches/llama-cpp-stratamoe.patch` (`116 KB`)**: Touches only **`8` upstream files (`+313 / -7` lines)** + `ggml/src/ggml-cpu/stratamoe.h` & `stratamoe.cpp`. Verified via `git apply --check` against clean `llama.cpp` `d2b107c` with **0 fuzz**.
-- **`make test` (all 5 suites PASS)**: Verified `Q4_0`/`Q2_S` AVX2 kernels, Gemma 4 router top-k renorm, v1 `StrataCache`, GGUF → `.stmoe` v1 + `.v2.stmoe` 3-plane + `io_uring READV` lossless `b=4` (`max_err = 9.54e-07`), and `BitplaneCache` Dual-Pool Suffix-First prefix invariant.
+- **`patches/llama-cpp-stratamoe.patch`**: Touches only **`8` upstream files (`+313 / -7` lines)** + `ggml/src/ggml-cpu/stratamoe.h` & `stratamoe.cpp`. Verified via `git apply --check` against clean `llama.cpp` `d2b107c` with **0 fuzz**.
+- **`make test` (all 6 suites PASS)**: Verified `Q4_0`/`Q2_S` AVX2 kernels, Gemma 4 router top-k renorm, v1 `StrataCache`, GGUF → `.stmoe` v1 + `.v2.stmoe` 3-plane + `io_uring READV` lossless `b=4` (`max_err = 9.54e-07`), `BitplaneCache` Dual-Pool Suffix-First prefix invariant, and **TEST 6 Universal v3** (`MSB-Q4_K err = 6.10e-05`, `MSB-Q6_K err = 3.48e-05`, `MSB-MXFP4 err = 0.00e+00`, mixed `Q4_K+Q6_K+MXFP4+RAW Q5_K` + dense Layer 0 + 2-shard split GGUF round-trip!).
+
+---
+
+## 11. Phase 4 — Universal Multi-GGUF Support (`.stmoe` v3: `MSB-Q4_K`, `MSB-Q6_K`, `MSB-MXFP4`, Universal `RAW`, Split GGUFs, & All 40+ MoE Architectures)
+
+To extend StrataMoE beyond homogeneous `Q4_0` Gemma 4 checkpoints to the entire Hugging Face MoE GGUF ecosystem (`Qwen3-30B-A3B`, `Qwen3-Next-80B-A3B`, `gpt-oss-20b/120b`, `OLMoE`, `DeepSeek V2/V3/R1`, `Mixtral`, `Llama 4`, `GLM-4 MoE`, Unsloth dynamic quants, and sharded multi-file GGUFs), we designed **`.stmoe` v3** ([stmoe_format.hpp](include/stmoe_format.hpp)) with 100% backward compatibility for v1 & v2 packs.
+
+### 11.1 Per-Layer / Per-Role Descriptor Architecture (`LayerExpertDesc`)
+Probing real Hugging Face MoE GGUFs revealed that **`Q4_K_M` models are inherently heterogeneous**: e.g., `Qwen3-30B-A3B-Q4_K_M`, `Qwen3-Next-80B-A3B-Q4_K_M`, and `OLMoE-1B-7B-Q4_K_M` store `ffn_gate_exps` + `ffn_up_exps` in `Q4_K`, half of `ffn_down_exps` in `Q4_K`, and the other half in **`Q6_K`**; `gpt-oss-20b` stores all experts in **`MXFP4`** with resident `F32` expert biases; and DeepSeek/GLM/Llama 4 mix dense (`has_moe = 0`) and MoE layers.
+
+`.stmoe` v3 stores a compact `LayerExpertDesc[n_layers]` table (`104 B/layer`) recording per-(layer, role) `ggml_type`, `PlaneEncoding`, block count, and 64-byte-aligned plane offsets (`base_off`, `p1_off`, `p0_off`), while `tools/stmoe_pack.cpp` automatically discovers and merges **multi-shard split GGUFs (`*-00001-of-0000N.gguf`)**.
+
+### 11.2 Three New Exact-Lossless 3-Plane Formats + Universal `RAW` Fallback ([bitplane_kernels.hpp](include/bitplane_kernels.hpp))
+
+| GGML Format | 3-Plane Decomposition (0.00% Disk Overhead!) | Measured Real-Weights SNR (`b=2` / `b=3` / `b=4`) | Unit-Test `b=4` Max Err | Target Models |
+| :--- | :--- | :---: | :---: | :--- |
+| **`Q4_0`** | `Base` `10B` + `P1` `4B` + `P0` `4B` = `18B / 32w` | `9.47 dB` / `16.78 dB` / **`∞ dB`** | `9.54e-07` | Gemma 4 26B QAT |
+| **`Q4_K`** | `Base` `80B` + `P1` `32B` + `P0` `32B` = `144B / 256w` | **`10.48 dB`** / **`17.49 dB`** / **`∞ dB`** | `6.10e-05` | Qwen3, Qwen3-Next, OLMoE, Mixtral, DeepSeek |
+| **`Q6_K`** | `Base` `82B` (`[b5,b4]`) + `P1` `64B` (`[b3,b2]`) + `P0` `64B` (`[b1,b0]`) = `210B / 256w` | **`10.15 dB`** / **`22.70 dB`** *(4-bit!)* / **`∞ dB`** *(6-bit!)* | `3.48e-05` | Mixed `Q4_K_M` `down_exps` tensors |
+| **`MXFP4`** | `Base` `9B` (`[s,e1]`) + `P1` `4B` (`e0` → E2M0) + `P0` `4B` (`m` → E2M1) = `17B / 32w` | 2b / 3b E2M0 / **`∞ dB`** *(exact E2M1)* | **`0.00e+00`** | `gpt-oss-20b`, `gpt-oss-120b` |
+| **All Other 30+ GGML Types** | `PlaneEncoding::RAW` in Pool A (`Q5_K`, `IQ4_XS`, `IQ4_NL`, `Q3_K`, `Q2_K`, `Q8_0`, `F16`, `BF16`, ...) | **`∞ dB`** (native `ggml` SIMD `vec_dot`) | Exact | Any GGUF on Hugging Face |
+
+- **Zero-Overflow Sign-Free AVX2:** `MSB-Q4_K` and `MSB-Q6_K` operate directly on `ggml`'s native `block_q8_K` (reusing precomputed `bsums[16]` for free!) with zero `int16` overflow even at full 6-bit (`2 × 63 × 127 = 16,002 < 32,767`). `MSB-MXFP4` uses `_mm256_shuffle_epi8` unsigned LUT mapping directly into `_mm256_maddubs_epi16`.
+- **Universal Cross-Architecture Prefetch:** Hooking `ffn_moe_topk-%d` and `ffn_moe_weights*-%d` in `ggml_backend_cpu_stratamoe_on_tensor_done` covers **all 40+ MoE architectures** in `llama.cpp` without touching per-model graph files.
+
+### 11.3 Live Multi-GGUF Real-Weights Verification (`OLMoE-1B-7B`, Separate `gate+up+down`, Forced Streaming `--cache 900`)
+
+| Real GGUF Tested | v3 Encoding Summary | Pack Time | `exact` | `bitaudit` | `adaptive` | Verification Outcome |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`OLMoE-1B-7B Q4_K_M`** (`4.21 GB`) | `Q4_K(3p)x40, Q6_K(3p)x8` (`3.63 GiB`) | `7.5 s` | `8.7 t/s` (`21.5` pp) | **`9.4 t/s`** (`107 MiB/tok`) | **`13.4 t/s`** (`85 MiB/tok`) | Long-prompt Path B prefill: **`57.6 t/s`**; `BitAudit` caught low-margin token slips cleanly (`GovShrinks=0`) |
+| **`OLMoE-1B-7B MXFP4`** | `MXFP4(3p)x48` (`3.19 GiB`) | `7.8 s` | `11.4 t/s` (`117 MiB/tok`) | **`13.1 t/s`** (`62.9 MiB/tok`) | **`16.0 t/s`** (`54.4 MiB/tok`) | **`exact` AND `bitaudit` 100% character-for-character identical to stock `llama.cpp`!** (`-46%` to `-53%` NVMe) |
+| **`OLMoE-1B-7B IQ4_XS`** | `IQ4_XS(raw)x46, Q5_K(raw)x2` (`3.23 GiB`) | `6.6 s` | — | **`12.4 t/s`** (`21.1` pp) | — | Auto 100% Pool A (`PoolB=0`, `Audit=0/0`), `MoE=16.4 ms/tok`, `GovShrinks=0` |
+| **2-Shard Split GGUF** (`-00001-of-00002`) | `Q4_K(3p)x40, Q6_K(3p)x8` (`3.63 GiB`) | `7.5 s` | — | **`11.0 t/s`** (`16.7` pp) | — | Auto-discovered both 2.0 GB shards via `split.count`, packed 1 sidecar, `97 MiB/tok`, `GovShrinks=0` |

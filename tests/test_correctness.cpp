@@ -454,6 +454,345 @@ static void test_bitplane_dual_pool_cache() {
            bc.base_cached_count(), bc.active_base_limit(), bc.p1_cached_count(), bc.p0_cached_count());
 }
 
+static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin, const std::string& tmp_dir) {
+    printf("[TEST 6] Universal v3 Mixed-Quant Pack (MSB-Q4_K, MSB-Q6_K, MSB-MXFP4, RAW Q5_K + Dense Layer)...\n");
+    std::mt19937 rng(98765);
+    const int K = 512; // 2 super-blocks of 256 (16 blocks of 32)
+    const int nb256 = K / 256;
+    const int nb32  = K / 32;
+
+    // Generate 4 quantized Q8_K activation vectors + 4 Q8_0 activation vectors
+    std::vector<std::vector<BlockQ8_K>> xq8k(4, std::vector<BlockQ8_K>(nb256));
+    std::vector<std::vector<BlockQ8_0>> xq8(4, std::vector<BlockQ8_0>(nb32));
+    std::vector<std::vector<float>>     xq8_sums(4, std::vector<float>(nb32));
+    std::vector<std::vector<float>>     xf(4, std::vector<float>(K));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int t = 0; t < 4; ++t) {
+        for (int i = 0; i < K; ++i) xf[t][i] = nd(rng);
+        for (int b = 0; b < nb256; ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(xf[t][b*256 + i]));
+            float d = amax / 127.0f;
+            xq8k[t][b].d = d;
+            for (int g = 0; g < 16; ++g) {
+                int16_t s = 0;
+                for (int i = 0; i < 16; ++i) {
+                    int idx = g * 16 + i;
+                    int q = (int)std::lround(xf[t][b*256 + idx] / std::max(d, 1e-12f));
+                    q = std::clamp(q, -127, 127);
+                    xq8k[t][b].qs[idx] = (int8_t)q;
+                    s = (int16_t)(s + q);
+                }
+                xq8k[t][b].bsums[g] = s;
+            }
+        }
+        quantize_q8_0(xf[t].data(), xq8[t].data(), K);
+        for (int b = 0; b < nb32; ++b) {
+            float xd = f16_to_f32(xq8[t][b].d);
+            int s = 0;
+            for (int i = 0; i < 32; ++i) s += xq8[t][b].qs[i];
+            xq8_sums[t][b] = xd * (float)s;
+        }
+    }
+
+    // --- 6A: MSB-Q4_K exactness (b=4 vs exact scalar Q4_K x Q8_K) ---
+    std::vector<BlockQ4_K> raw_q4k(nb256);
+    for (int b = 0; b < nb256; ++b) {
+        raw_q4k[b].d    = f32_to_f16(0.03f + 0.01f * b);
+        raw_q4k[b].dmin = f32_to_f16(0.02f + 0.005f * b);
+        for (int i = 0; i < 12; ++i) raw_q4k[b].scales[i] = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < 128; ++i) raw_q4k[b].qs[i]    = (uint8_t)(rng() & 0xFF);
+    }
+    std::vector<BlockBaseQ4K> b_q4k(nb256);
+    std::vector<uint32_t> p1_q4k(nb256 * 8), p0_q4k(nb256 * 8);
+    q4_K_to_bitplane(raw_q4k.data(), b_q4k.data(), p1_q4k.data(), p0_q4k.data(), nb256);
+
+    auto ref_q4k_dot = [&](int t) {
+        double acc = 0.0;
+        for (int b = 0; b < nb256; ++b) {
+            double d = f16_to_f32(raw_q4k[b].d), dm = f16_to_f32(raw_q4k[b].dmin), xd = xq8k[t][b].d;
+            for (int c = 0; c < 4; ++c) {
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4_u8(2*c,   raw_q4k[b].scales, sc0, m0);
+                get_scale_min_k4_u8(2*c+1, raw_q4k[b].scales, sc1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    uint8_t ql = raw_q4k[b].qs[c*32 + l] & 0xF;
+                    uint8_t qh = raw_q4k[b].qs[c*32 + l] >> 4;
+                    acc += (d * sc0 * ql - dm * m0) * (xd * xq8k[t][b].qs[(2*c)*32 + l]);
+                    acc += (d * sc1 * qh - dm * m1) * (xd * xq8k[t][b].qs[(2*c+1)*32 + l]);
+                }
+            }
+        }
+        return (float)acc;
+    };
+    const BlockQ8_K* xk_ptrs[4] = { xq8k[0].data(), xq8k[1].data(), xq8k[2].data(), xq8k[3].data() };
+    float b4_q4k_out[4];
+    dot_bp_q4_K_q8_K_batch4_avx2(b_q4k.data(), p1_q4k.data(), p0_q4k.data(), 4, xk_ptrs, b4_q4k_out, K);
+    float max_err_q4k = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        float ref = ref_q4k_dot(t);
+        float d1  = dot1_bp_q4_K_q8_K_avx2(b_q4k.data(), p1_q4k.data(), p0_q4k.data(), 4, xq8k[t].data(), K);
+        max_err_q4k = std::max(max_err_q4k, std::max(std::fabs(ref - d1), std::fabs(ref - b4_q4k_out[t])));
+    }
+    assert(max_err_q4k < 1e-3f);
+
+    // --- 6B: MSB-Q6_K exactness (b=4 vs exact scalar Q6_K x Q8_K) ---
+    std::vector<BlockQ6_K> raw_q6k(nb256);
+    for (int b = 0; b < nb256; ++b) {
+        raw_q6k[b].d = f32_to_f16(0.015f + 0.005f * b);
+        for (int i = 0; i < 128; ++i) raw_q6k[b].ql[i]     = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < 64;  ++i) raw_q6k[b].qh[i]     = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < 16;  ++i) raw_q6k[b].scales[i] = (int8_t)((int)(rng() % 120) - 60);
+    }
+    std::vector<BlockBaseQ6K> b_q6k(nb256);
+    std::vector<uint8_t> p1_q6k(nb256 * 64), p0_q6k(nb256 * 64);
+    q6_K_to_bitplane(raw_q6k.data(), b_q6k.data(), p1_q6k.data(), p0_q6k.data(), nb256);
+
+    auto ref_q6k_dot = [&](int t) {
+        double acc = 0.0;
+        for (int b = 0; b < nb256; ++b) {
+            double d = f16_to_f32(raw_q6k[b].d), xd = xq8k[t][b].d;
+            for (int n = 0; n < 256; n += 128) {
+                const uint8_t* ql = raw_q6k[b].ql + n/2;
+                const uint8_t* qh = raw_q6k[b].qh + n/4;
+                const int8_t*  sc = raw_q6k[b].scales + n/16;
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    int q1 = (int)((ql[l+ 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    int q2 = (int)((ql[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    int q3 = (int)((ql[l+ 0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    int q4 = (int)((ql[l+32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    acc += d * sc[is+0] * q1 * (xd * xq8k[t][b].qs[n + l +  0]);
+                    acc += d * sc[is+2] * q2 * (xd * xq8k[t][b].qs[n + l + 32]);
+                    acc += d * sc[is+4] * q3 * (xd * xq8k[t][b].qs[n + l + 64]);
+                    acc += d * sc[is+6] * q4 * (xd * xq8k[t][b].qs[n + l + 96]);
+                }
+            }
+        }
+        return (float)acc;
+    };
+    float b4_q6k_out[4];
+    dot_bp_q6_K_q8_K_batch4_avx2(b_q6k.data(), p1_q6k.data(), p0_q6k.data(), 4, xk_ptrs, b4_q6k_out, K);
+    float max_err_q6k = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        float ref = ref_q6k_dot(t);
+        float d1  = dot1_bp_q6_K_q8_K_avx2(b_q6k.data(), p1_q6k.data(), p0_q6k.data(), 4, xq8k[t].data(), K);
+        max_err_q6k = std::max(max_err_q6k, std::max(std::fabs(ref - d1), std::fabs(ref - b4_q6k_out[t])));
+    }
+    assert(max_err_q6k < 1e-3f);
+
+    // --- 6C: MSB-MXFP4 exactness (b=4 vs exact scalar MXFP4 x Q8_0) ---
+    static const int8_t kv_fp4[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+    std::vector<BlockMXFP4> raw_mx(nb32);
+    for (int b = 0; b < nb32; ++b) {
+        raw_mx[b].e = (uint8_t)(122 + (b % 6));
+        for (int i = 0; i < 16; ++i) raw_mx[b].qs[i] = (uint8_t)(rng() & 0xFF);
+    }
+    std::vector<BlockBaseMXFP4> b_mx(nb32);
+    std::vector<uint32_t> p1_mx(nb32), p0_mx(nb32);
+    mxfp4_to_bitplane(raw_mx.data(), b_mx.data(), p1_mx.data(), p0_mx.data(), nb32);
+
+    auto ref_mx_dot = [&](int t) {
+        double acc = 0.0;
+        for (int b = 0; b < nb32; ++b) {
+            double d = e8m0_to_fp32_half_bp(raw_mx[b].e), xd = f16_to_f32(xq8[t][b].d);
+            for (int j = 0; j < 16; ++j) {
+                acc += d * kv_fp4[raw_mx[b].qs[j] & 0xF] * (xd * xq8[t][b].qs[j]);
+                acc += d * kv_fp4[raw_mx[b].qs[j] >>  4] * (xd * xq8[t][b].qs[j + 16]);
+            }
+        }
+        return (float)acc;
+    };
+    const BlockQ8_0* x8_ptrs[4] = { xq8[0].data(), xq8[1].data(), xq8[2].data(), xq8[3].data() };
+    const float*     xs_ptrs[4] = { xq8_sums[0].data(), xq8_sums[1].data(), xq8_sums[2].data(), xq8_sums[3].data() };
+    float b4_mx_out[4];
+    dot_bp_mxfp4_q8_batch4_avx2(b_mx.data(), p1_mx.data(), p0_mx.data(), 4, x8_ptrs, xs_ptrs, b4_mx_out, K);
+    float max_err_mx = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        float ref = ref_mx_dot(t);
+        float d1  = dot1_bp_mxfp4_q8_avx2(b_mx.data(), p1_mx.data(), p0_mx.data(), 4, xq8[t].data(), xq8_sums[t].data(), K);
+        max_err_mx = std::max(max_err_mx, std::max(std::fabs(ref - d1), std::fabs(ref - b4_mx_out[t])));
+    }
+    assert(max_err_mx < 1e-3f);
+
+    // --- 6D: End-to-end Mixed-Quant + Dense-Layer v3 GGUF -> .stmoe v3 pack + io_uring READV ---
+    const uint32_t NL = 3, NE = 4, H = 256, M = 256; // L0=dense, L1=Q4_K+Q4_K+Q6_K, L2=MXFP4+MXFP4+Q5_K(RAW)
+    const size_t SZ_Q4K = (size_t)(H * M / 256) * sizeof(BlockQ4_K);
+    const size_t SZ_Q6K = (size_t)(H * M / 256) * sizeof(BlockQ6_K);
+    const size_t SZ_MX  = (size_t)(H * M / 32)  * sizeof(BlockMXFP4);
+    const size_t SZ_Q5K = (size_t)(H * M / 256) * 176;
+
+    std::vector<uint8_t> l1_g(NE * SZ_Q4K), l1_u(NE * SZ_Q4K), l1_d(NE * SZ_Q6K);
+    std::vector<uint8_t> l2_g(NE * SZ_MX),  l2_u(NE * SZ_MX),  l2_d(NE * SZ_Q5K);
+    for (auto* v : {&l1_g, &l1_u, &l1_d, &l2_g, &l2_u, &l2_d})
+        for (auto& b : *v) b = (uint8_t)(rng() & 0xFF);
+
+    std::string gguf_v3 = tmp_dir + "/unit_v3_mixed.gguf";
+    std::string stmoe_v3 = tmp_dir + "/unit_v3_mixed.stmoe";
+    {
+        FILE* f = fopen(gguf_v3.c_str(), "wb");
+        assert(f != nullptr);
+        auto w_u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+        auto w_u64 = [&](uint64_t v) { fwrite(&v, 8, 1, f); };
+        auto w_str = [&](const std::string& s) { w_u64(s.size()); fwrite(s.data(), 1, s.size(), f); };
+        auto w_kv_u32 = [&](const std::string& k, uint32_t v) { w_str(k); w_u32(4); w_u32(v); };
+        auto w_kv_str = [&](const std::string& k, const std::string& v) { w_str(k); w_u32(8); w_str(v); };
+
+        fwrite("GGUF", 1, 4, f);
+        w_u32(3); w_u64(6); w_u64(5);
+        w_kv_str("general.architecture", "qwen3moe");
+        w_kv_u32("qwen3moe.block_count", NL);
+        w_kv_u32("qwen3moe.embedding_length", H);
+        w_kv_u32("qwen3moe.expert_count", NE);
+        w_kv_u32("qwen3moe.expert_used_count", 2);
+
+        uint64_t off = 0;
+        auto w_tinfo = [&](const std::string& name, uint32_t tt, uint64_t sz) {
+            w_str(name); w_u32(3); w_u64(H); w_u64(M); w_u64(NE); w_u32(tt); w_u64(off);
+            off = align_up(off + sz, 32);
+        };
+        w_tinfo("blk.1.ffn_gate_exps.weight", 12, l1_g.size());
+        w_tinfo("blk.1.ffn_up_exps.weight",   12, l1_u.size());
+        w_tinfo("blk.1.ffn_down_exps.weight", 14, l1_d.size());
+        w_tinfo("blk.2.ffn_gate_exps.weight", 39, l2_g.size());
+        w_tinfo("blk.2.ffn_up_exps.weight",   39, l2_u.size());
+        w_tinfo("blk.2.ffn_down_exps.weight", 13, l2_d.size());
+
+        long pos = ftell(f);
+        long pad = (long)align_up((uint64_t)pos, 32) - pos;
+        if (pad > 0) { std::vector<uint8_t> z(pad, 0); fwrite(z.data(), 1, pad, f); }
+        auto w_al = [&](const std::vector<uint8_t>& d) {
+            fwrite(d.data(), 1, d.size(), f);
+            size_t p = (size_t)(align_up(d.size(), 32) - d.size());
+            if (p > 0) { std::vector<uint8_t> zz(p, 0); fwrite(zz.data(), 1, p, f); }
+        };
+        w_al(l1_g); w_al(l1_u); w_al(l1_d);
+        w_al(l2_g); w_al(l2_u); w_al(l2_d);
+        fclose(f);
+    }
+
+    std::string cmd = pack_bin + " pack " + gguf_v3 + " " + stmoe_v3 + " --v2 --sidecar";
+    assert(system(cmd.c_str()) == 0);
+
+    DirectIoEngine io3;
+    assert(io3.open_file(stmoe_v3.c_str(), 32));
+    void* hbuf = nullptr;
+    assert(posix_memalign(&hbuf, 4096, 4096) == 0);
+    assert(io3.read_sync(0, hbuf, 4096));
+    StmoeHeader hdr3;
+    memcpy(&hdr3, hbuf, sizeof(hdr3));
+    free(hbuf);
+
+    assert(is_v3_universal(hdr3));
+    assert(hdr3.n_layers == NL && hdr3.n_experts == NE);
+
+    void* ldbuf = nullptr;
+    size_t ldal = (size_t)align_up(hdr3.layer_desc_bytes, 4096);
+    assert(posix_memalign(&ldbuf, 4096, ldal) == 0);
+    assert(io3.read_sync(hdr3.layer_desc_offset, ldbuf, ldal));
+    std::vector<LayerExpertDesc> lds(NL);
+    memcpy(lds.data(), ldbuf, NL * sizeof(LayerExpertDesc));
+    free(ldbuf);
+
+    assert(lds[0].has_moe == 0);
+    assert(lds[1].has_moe == 1 && lds[1].is_fused_gu == 0 && lds[1].has_bitplanes == 1);
+    assert(lds[1].roles[0].encoding == (uint8_t)PlaneEncoding::BP_Q4_K);
+    assert(lds[1].roles[1].encoding == (uint8_t)PlaneEncoding::BP_Q4_K);
+    assert(lds[1].roles[2].encoding == (uint8_t)PlaneEncoding::BP_Q6_K);
+    assert(lds[2].has_moe == 1 && lds[2].roles[0].encoding == (uint8_t)PlaneEncoding::BP_MXFP4);
+    assert(lds[2].roles[2].encoding == (uint8_t)PlaneEncoding::RAW && lds[2].roles[2].ggml_type == 13);
+
+    // Read Layer 2 Expert 3 via io_uring READV and verify RAW Q5_K down bytes are 100% byte-exact!
+    void *b2 = nullptr, *p1_2 = nullptr, *p0_2 = nullptr;
+    assert(posix_memalign(&b2,   4096, lds[2].base_bytes) == 0);
+    assert(posix_memalign(&p1_2, 4096, lds[2].p1_bytes)   == 0);
+    assert(posix_memalign(&p0_2, 4096, lds[2].p0_bytes)   == 0);
+    IoRequest rv{};
+    rv.file_offset = layer_base_offset(lds[2], 3);
+    rv.tag = 99;
+    rv.iov_cnt = 3;
+    rv.iov_bufs[0] = b2;   rv.iov_lens[0] = lds[2].base_bytes;
+    rv.iov_bufs[1] = p1_2; rv.iov_lens[1] = lds[2].p1_bytes;
+    rv.iov_bufs[2] = p0_2; rv.iov_lens[2] = lds[2].p0_bytes;
+    io3.enqueue_read(rv);
+    io3.submit(1);
+    std::vector<IoCompletion> cq3;
+    while (cq3.empty()) io3.wait_and_reap(1, cq3);
+    assert(cq3[0].result == (int32_t)(lds[2].base_bytes + lds[2].p1_bytes + lds[2].p0_bytes));
+    assert(memcmp((uint8_t*)b2 + lds[2].roles[2].base_off, l2_d.data() + 3 * SZ_Q5K, SZ_Q5K) == 0);
+    free(b2); free(p1_2); free(p0_2);
+
+    // --- 6E: Split 2-Shard GGUF (*-00001-of-00002.gguf + *-00002-of-00002.gguf) -> .stmoe v3 ---
+    std::string sh1 = tmp_dir + "/split_test-00001-of-00002.gguf";
+    std::string sh2 = tmp_dir + "/split_test-00002-of-00002.gguf";
+    std::string stmoe_sh = tmp_dir + "/split_test.stmoe";
+    {
+        auto write_shard = [&](const std::string& p, uint32_t split_no,
+                               const std::string& t0n, uint32_t t0t, const std::vector<uint8_t>& d0,
+                               const std::string& t1n, uint32_t t1t, const std::vector<uint8_t>& d1,
+                               const std::string& t2n, uint32_t t2t, const std::vector<uint8_t>& d2) {
+            FILE* f = fopen(p.c_str(), "wb");
+            assert(f != nullptr);
+            auto w_u32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+            auto w_u64 = [&](uint64_t v) { fwrite(&v, 8, 1, f); };
+            auto w_str = [&](const std::string& s) { w_u64(s.size()); fwrite(s.data(), 1, s.size(), f); };
+            auto w_kv_u32 = [&](const std::string& k, uint32_t v) { w_str(k); w_u32(4); w_u32(v); };
+            auto w_kv_str = [&](const std::string& k, const std::string& v) { w_str(k); w_u32(8); w_str(v); };
+
+            fwrite("GGUF", 1, 4, f);
+            w_u32(3); w_u64(3); w_u64(split_no == 0 ? 7 : 2);
+            w_kv_u32("split.no", split_no);
+            w_kv_u32("split.count", 2);
+            if (split_no == 0) {
+                w_kv_str("general.architecture", "qwen3moe");
+                w_kv_u32("qwen3moe.block_count", 2);
+                w_kv_u32("qwen3moe.embedding_length", H);
+                w_kv_u32("qwen3moe.expert_count", NE);
+                w_kv_u32("qwen3moe.expert_used_count", 2);
+            }
+            uint64_t off = 0;
+            auto w_t = [&](const std::string& n, uint32_t tt, uint64_t sz) {
+                w_str(n); w_u32(3); w_u64(H); w_u64(M); w_u64(NE); w_u32(tt); w_u64(off);
+                off = align_up(off + sz, 32);
+            };
+            w_t(t0n, t0t, d0.size());
+            w_t(t1n, t1t, d1.size());
+            w_t(t2n, t2t, d2.size());
+            long pos = ftell(f);
+            long pad = (long)align_up((uint64_t)pos, 32) - pos;
+            if (pad > 0) { std::vector<uint8_t> z(pad, 0); fwrite(z.data(), 1, pad, f); }
+            for (const auto* d : {&d0, &d1, &d2}) {
+                fwrite(d->data(), 1, d->size(), f);
+                size_t pd = (size_t)(align_up(d->size(), 32) - d->size());
+                if (pd > 0) { std::vector<uint8_t> zz(pd, 0); fwrite(zz.data(), 1, pd, f); }
+            }
+            fclose(f);
+        };
+        write_shard(sh1, 0, "blk.0.ffn_gate_exps.weight", 12, l1_g, "blk.0.ffn_up_exps.weight", 12, l1_u, "blk.0.ffn_down_exps.weight", 14, l1_d);
+        write_shard(sh2, 1, "blk.1.ffn_gate_exps.weight", 39, l2_g, "blk.1.ffn_up_exps.weight", 39, l2_u, "blk.1.ffn_down_exps.weight", 13, l2_d);
+    }
+    assert(system((pack_bin + " pack " + sh1 + " " + stmoe_sh + " --v2 --sidecar").c_str()) == 0);
+    DirectIoEngine io4;
+    assert(io4.open_file(stmoe_sh.c_str(), 32));
+    void* h4 = nullptr;
+    assert(posix_memalign(&h4, 4096, 4096) == 0);
+    assert(io4.read_sync(0, h4, 4096));
+    StmoeHeader hdr4; memcpy(&hdr4, h4, sizeof(hdr4)); free(h4);
+    assert(is_v3_universal(hdr4) && hdr4.n_layers == 2);
+    void* ld4b = nullptr;
+    assert(posix_memalign(&ld4b, 4096, (size_t)align_up(hdr4.layer_desc_bytes, 4096)) == 0);
+    assert(io4.read_sync(hdr4.layer_desc_offset, ld4b, (size_t)align_up(hdr4.layer_desc_bytes, 4096)));
+    LayerExpertDesc lds4[2]; memcpy(lds4, ld4b, sizeof(lds4)); free(ld4b);
+    void* bsh = nullptr;
+    assert(posix_memalign(&bsh, 4096, lds4[1].base_bytes) == 0);
+    assert(io4.read_sync(layer_base_offset(lds4[1], 2), bsh, lds4[1].base_bytes));
+    assert(memcmp((uint8_t*)bsh + lds4[1].roles[2].base_off, l2_d.data() + 2 * SZ_Q5K, SZ_Q5K) == 0);
+    free(bsh);
+
+    printf("  MSB-Q4_K err=%.2e | MSB-Q6_K err=%.2e | MSB-MXFP4 err=%.2e | v3 Mixed+Dense+Split+RAW -> PASS!\n",
+           max_err_q4k, max_err_q6k, max_err_mx);
+}
+
 int main(int argc, char** argv) {
     std::string pack_bin = (argc > 1) ? argv[1] : "./bin/stmoe_pack";
     std::string tmp_dir  = (argc > 2) ? argv[2] : ".test_tmp";
@@ -462,6 +801,7 @@ int main(int argc, char** argv) {
     test_cache_scan_resistance_and_swap();
     test_gguf_repack_and_iouring(pack_bin, tmp_dir);
     test_bitplane_dual_pool_cache();
+    test_universal_v3_and_multiquant_kernels(pack_bin, tmp_dir);
     printf("\nALL STRATAMOE CORRECTNESS TESTS PASSED!\n");
     return 0;
 }
