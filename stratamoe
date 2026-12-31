@@ -52,10 +52,25 @@ MODEL_ALIASES = {
         "filename": "Qwen3-30B-A3B-Q4_K_M.gguf",
         "desc": "Alibaba Qwen3-30B-A3B (Q4_K_M mixed Q4_K+Q6_K, 18.56 GB, 3-plane v3, Apache-2.0)",
     },
+    "qwen3-coder-next": {
+        "url": "https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF/resolve/main/Qwen3-Coder-Next-Q4_K_M.gguf",
+        "filename": "Qwen3-Coder-Next-Q4_K_M.gguf",
+        "desc": "Alibaba Qwen3-Coder-Next 80B A3B (Q4_K_M, ~48.5 GB, 1.60 GiB Spine, 100% 3-plane v3, Apache-2.0)",
+    },
     "qwen3-next-80b": {
         "url": "https://huggingface.co/unsloth/Qwen3-Next-80B-A3B-Instruct-GGUF/resolve/main/Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf",
         "filename": "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf",
-        "desc": "Alibaba Qwen3-Next-80B-A3B Instruct (Q4_K_M mixed Q4_K+Q6_K, ~48.5 GB, 3-plane v3, Apache-2.0)",
+        "desc": "Alibaba Qwen3-Next-80B-A3B Instruct (Q4_K_M, ~48.5 GB, 1.58 GiB Spine, 100% 3-plane v3, Apache-2.0)",
+    },
+    "glm-4.7-flash": {
+        "url": "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/main/GLM-4.7-Flash-Q4_K_M.gguf",
+        "filename": "GLM-4.7-Flash-Q4_K_M.gguf",
+        "desc": "Zhipu GLM-4.7-Flash 31B A3B (Q4_K_M, ~18.3 GB, 1.46 GiB Spine, 100% 3-plane v3, MIT)",
+    },
+    "qwen3.6-35b": {
+        "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "desc": "Alibaba Qwen3.6-35B-A3B (UD-Q4_K_M, ~22.1 GB, 2.38 GiB Spine, v3, Apache-2.0)",
     },
 }
 
@@ -223,18 +238,33 @@ def cmd_pack(args):
 
 
 def cmd_pull(args):
-    if args.alias not in MODEL_ALIASES:
-        print("Available curated MoE aliases:")
+    if args.alias in MODEL_ALIASES:
+        spec = MODEL_ALIASES[args.alias]
+    elif args.alias.startswith("http://") or args.alias.startswith("https://"):
+        url = args.alias
+        fname = url.split("?")[0].rstrip("/").split("/")[-1]
+        spec = {"url": url, "filename": fname, "desc": f"Direct URL ({fname})"}
+    elif ":" in args.alias and "/" in args.alias.split(":", 1)[0]:
+        repo, path_in_repo = args.alias.split(":", 1)
+        fname = path_in_repo.rstrip("/").split("/")[-1]
+        spec = {
+            "url": f"https://huggingface.co/{repo}/resolve/main/{path_in_repo}",
+            "filename": fname,
+            "desc": f"Hugging Face {repo} :: {path_in_repo}",
+        }
+    else:
+        print("Available curated MoE aliases (or pass `org/repo:file.gguf` or a direct URL):")
         for k, v in MODEL_ALIASES.items():
-            print(f"  {k:<14s} — {v['desc']}")
+            print(f"  {k:<18s} — {v['desc']}")
         sys.exit(1)
-    spec = MODEL_ALIASES[args.alias]
+
     out_dir = Path(args.dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / spec["filename"]
     part_path = out_path.with_suffix(".gguf.part")
+    state_path = out_path.with_suffix(".gguf.chunks")
 
-    req = urllib.request.Request(spec["url"], method="HEAD")
+    req = urllib.request.Request(spec["url"], method="HEAD", headers={"User-Agent": "StrataMoE/2"})
     with urllib.request.urlopen(req, timeout=20) as r:
         total = int(r.headers["Content-Length"])
 
@@ -242,42 +272,84 @@ def cmd_pull(args):
         print(f"[stratamoe] Already downloaded: {out_path} ({total/1e9:.2f} GB)")
         return
 
-    print(f"[stratamoe] Pulling {spec['desc']}")
-    print(f"  Destination: {out_path} ({total/1e9:.2f} GB)")
-    fd = os.open(part_path, os.O_CREAT | os.O_RDWR, 0o644)
-    os.ftruncate(fd, total)
-
     chunk = 16 * 1024 * 1024
-    ranges = [(off, min(off + chunk - 1, total - 1)) for off in range(0, total, chunk)]
-    done = 0
-    t0 = time.monotonic()
+    all_ranges = [(idx, off, min(off + chunk - 1, total - 1)) for idx, off in enumerate(range(0, total, chunk))]
+    done_set = set()
+    if part_path.exists() and part_path.stat().st_size == total and state_path.exists():
+        try:
+            for line in state_path.read_text().splitlines():
+                if line.strip().isdigit():
+                    done_set.add(int(line.strip()))
+        except Exception:
+            done_set.clear()
 
-    def fetch(rng):
-        s, e = rng
-        for attempt in range(5):
+    todo = [r for r in all_ranges if r[0] not in done_set]
+    done = sum(e - s + 1 for idx, s, e in all_ranges if idx in done_set)
+    print(f"[stratamoe] Pulling {spec['desc']}")
+    print(f"  Destination: {out_path} ({total/1e9:.2f} GB{f', resuming from {done/1e9:.2f} GB' if done else ''})")
+
+    fd = os.open(part_path, os.O_CREAT | os.O_RDWR, 0o644)
+    if os.fstat(fd).st_size != total:
+        os.ftruncate(fd, total)
+        done_set.clear()
+        todo = all_ranges
+        done = 0
+        if state_path.exists():
+            state_path.unlink()
+
+    t0 = time.monotonic()
+    bytes_this_run = 0
+
+    def fetch(item):
+        idx, s, e = item
+        for attempt in range(8):
             try:
-                rq = urllib.request.Request(spec["url"], headers={"Range": f"bytes={s}-{e}"})
-                with urllib.request.urlopen(rq, timeout=60) as resp:
+                rq = urllib.request.Request(
+                    spec["url"],
+                    headers={"Range": f"bytes={s}-{e}", "User-Agent": "StrataMoE/2"},
+                )
+                with urllib.request.urlopen(rq, timeout=90) as resp:
                     data = resp.read()
                 if len(data) != (e - s + 1):
                     raise IOError("short read")
                 os.pwrite(fd, data, s)
-                return len(data)
+                return idx, len(data)
             except Exception:
-                if attempt == 4:
+                if attempt == 7:
                     raise
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(2.0 * (attempt + 1))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        for i, n in enumerate(ex.map(fetch, ranges), 1):
-            done += n
-            if i % 32 == 0 or i == len(ranges):
-                dt = max(time.monotonic() - t0, 1e-3)
-                print(f"  [{100.0*done/total:5.1f}%] {done/1e9:5.2f}/{total/1e9:.2f} GB ({done/1e6/dt:.1f} MB/s)", flush=True)
+    try:
+        with open(state_path, "a", buffering=1) as state_f:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                for i, (idx, n) in enumerate(ex.map(fetch, todo), 1):
+                    done += n
+                    bytes_this_run += n
+                    state_f.write(f"{idx}\n")
+                    # Every 128 MiB, flush dirty pages to NVMe and drop them from page cache
+                    # so huge 48 GB+ downloads never bloat an 8 GB laptop's RAM.
+                    if i % 8 == 0 or i == len(todo):
+                        try:
+                            os.fdatasync(fd)
+                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                        except Exception:
+                            pass
+                    if i % 16 == 0 or i == len(todo):
+                        dt = max(time.monotonic() - t0, 1e-3)
+                        rate = bytes_this_run / 1e6 / dt
+                        eta_min = ((total - done) / 1e6 / max(rate, 0.1)) / 60.0
+                        print(f"  [{100.0*done/total:5.1f}%] {done/1e9:5.2f}/{total/1e9:.2f} GB ({rate:.1f} MB/s, ETA ~{eta_min:.0f}m)", flush=True)
 
-    os.fsync(fd)
-    os.close(fd)
+        os.fsync(fd)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except Exception:
+            pass
+    finally:
+        os.close(fd)
     os.replace(part_path, out_path)
+    if state_path.exists():
+        state_path.unlink()
     print(f"[stratamoe] Download complete: {out_path}")
 
 
