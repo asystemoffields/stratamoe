@@ -362,10 +362,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..2e5517a
+index 0000000..99f64a9
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2819 @@
+@@ -0,0 +1,2893 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -461,6 +461,7 @@ index 0000000..2e5517a
 +    switch ((PlaneEncoding)rl.encoding) {
 +        case PlaneEncoding::BP_Q4_0:   return (size_t)rl.n_blocks * sizeof(BlockBase2);
 +        case PlaneEncoding::BP_Q4_K:   return (size_t)rl.n_blocks * sizeof(BlockBaseQ4K);
++        case PlaneEncoding::BP_Q5_K:   return (size_t)rl.n_blocks * sizeof(BlockBaseQ5K);
 +        case PlaneEncoding::BP_Q6_K:   return (size_t)rl.n_blocks * sizeof(BlockBaseQ6K);
 +        case PlaneEncoding::BP_MXFP4:  return (size_t)rl.n_blocks * sizeof(BlockBaseMXFP4);
 +        case PlaneEncoding::RAW:       return (size_t)rl.n_blocks;
@@ -468,10 +469,23 @@ index 0000000..2e5517a
 +    }
 +}
 +
-+static inline size_t role_plane_bytes_of(const RoleLayout & rl) {
++static inline size_t role_p1_bytes_of(const RoleLayout & rl) {
 +    switch ((PlaneEncoding)rl.encoding) {
 +        case PlaneEncoding::BP_Q4_0:   return (size_t)rl.n_blocks * sizeof(uint32_t);
 +        case PlaneEncoding::BP_Q4_K:   return (size_t)rl.n_blocks * 8 * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q5_K:   return (size_t)rl.n_blocks * 8 * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q6_K:   return (size_t)rl.n_blocks * 64;
++        case PlaneEncoding::BP_MXFP4:  return (size_t)rl.n_blocks * sizeof(uint32_t);
++        case PlaneEncoding::RAW:       return 0;
++        default:                       return 0;
++    }
++}
++
++static inline size_t role_p0_bytes_of(const RoleLayout & rl) {
++    switch ((PlaneEncoding)rl.encoding) {
++        case PlaneEncoding::BP_Q4_0:   return (size_t)rl.n_blocks * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q4_K:   return (size_t)rl.n_blocks * 8 * sizeof(uint32_t);
++        case PlaneEncoding::BP_Q5_K:   return (size_t)rl.n_blocks * 64;
 +        case PlaneEncoding::BP_Q6_K:   return (size_t)rl.n_blocks * 64;
 +        case PlaneEncoding::BP_MXFP4:  return (size_t)rl.n_blocks * sizeof(uint32_t);
 +        case PlaneEncoding::RAW:       return 0;
@@ -1531,24 +1545,26 @@ index 0000000..2e5517a
 +        if (!prefill_up_buf_ || e >= hdr_.n_experts || prefill_up_valid_[e]) return;
 +        const RoleLayout * rl = role_layout(layer, ROLE_UP);
 +        if (!rl) return;
-+        size_t ub = role_base_bytes_of(*rl);
-+        size_t up = role_plane_bytes_of(*rl);
++        size_t ub  = role_base_bytes_of(*rl);
++        size_t up1 = role_p1_bytes_of(*rl);
++        size_t up0 = role_p0_bytes_of(*rl);
 +        uint8_t * dst = prefill_up_buf_ + (size_t)e * v2_up_rec_sz_;
 +        if (base_up && ub > 0) memcpy(dst, base_up, ub);
-+        if (p1_up && up > 0)   memcpy(dst + v2_up_base_sz_, p1_up, up);
-+        if (p0_up && up > 0)   memcpy(dst + v2_up_base_sz_ + v2_up_plane_sz_, p0_up, up);
++        if (p1_up && up1 > 0)  memcpy(dst + v2_up_base_sz_, p1_up, up1);
++        if (p0_up && up0 > 0)  memcpy(dst + v2_up_base_sz_ + v2_up_plane_sz_, p0_up, up0);
 +        prefill_up_valid_[e] = 1;
 +    }
 +    void stash_prefill_down_v2(int layer, uint32_t e, const void * base_dn, const void * p1_dn, const void * p0_dn) {
 +        if (!prefill_down_buf_ || e >= hdr_.n_experts || prefill_down_valid_[e]) return;
 +        const RoleLayout * rl = role_layout(layer, ROLE_DOWN);
 +        if (!rl) return;
-+        size_t db = role_base_bytes_of(*rl);
-+        size_t dp = role_plane_bytes_of(*rl);
++        size_t db  = role_base_bytes_of(*rl);
++        size_t dp1 = role_p1_bytes_of(*rl);
++        size_t dp0 = role_p0_bytes_of(*rl);
 +        uint8_t * dst = prefill_down_buf_ + (size_t)e * v2_dn_rec_sz_;
 +        if (base_dn && db > 0) memcpy(dst, base_dn, db);
-+        if (p1_dn && dp > 0)   memcpy(dst + v2_dn_base_sz_, p1_dn, dp);
-+        if (p0_dn && dp > 0)   memcpy(dst + v2_dn_base_sz_ + v2_dn_plane_sz_, p0_dn, dp);
++        if (p1_dn && dp1 > 0)  memcpy(dst + v2_dn_base_sz_, p1_dn, dp1);
++        if (p0_dn && dp0 > 0)  memcpy(dst + v2_dn_base_sz_ + v2_dn_plane_sz_, p0_dn, dp0);
 +        prefill_down_valid_[e] = 1;
 +    }
 +    const uint8_t * get_prefill_down_v1(int layer, uint32_t e) const {
@@ -1783,11 +1799,11 @@ index 0000000..2e5517a
 +                max_plane_bytes_  = std::max<uint64_t>(max_plane_bytes_,  std::max(ld.p1_bytes, ld.p0_bytes));
 +                max_record_bytes_ = std::max<uint64_t>(max_record_bytes_, ld.record_bytes);
 +                max_dn_base_bytes_  = std::max<size_t>(max_dn_base_bytes_,  role_base_bytes_of(ld.roles[2]));
-+                max_dn_plane_bytes_ = std::max<size_t>(max_dn_plane_bytes_, role_plane_bytes_of(ld.roles[2]));
++                max_dn_plane_bytes_ = std::max<size_t>(max_dn_plane_bytes_, std::max(role_p1_bytes_of(ld.roles[2]), role_p0_bytes_of(ld.roles[2])));
 +                if (!ld.is_fused_gu && ld.roles[1].n_blocks > 0) {
 +                    has_separate_up_ = true;
 +                    max_up_base_bytes_  = std::max<size_t>(max_up_base_bytes_,  role_base_bytes_of(ld.roles[1]));
-+                    max_up_plane_bytes_ = std::max<size_t>(max_up_plane_bytes_, role_plane_bytes_of(ld.roles[1]));
++                    max_up_plane_bytes_ = std::max<size_t>(max_up_plane_bytes_, std::max(role_p1_bytes_of(ld.roles[1]), role_p0_bytes_of(ld.roles[1])));
 +                }
 +            }
 +            if (first_moe_layer_ < 0) first_moe_layer_ = 0;
@@ -2149,6 +2165,64 @@ index 0000000..2e5517a
 +            } else {
 +                for (int64_t r = r0; r < r1; ++r)
 +                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
++                                                             nullptr, xq, (int)ne00);
++            }
++        }
++        return;
++    }
++
++    // ------------------------------------------------------------------------
++    // 3b. MSB-Q5_K (256w/blk, Q8_K activations) — exact lossless 5-bit at b=4!
++    // ------------------------------------------------------------------------
++    if (encoding == PlaneEncoding::BP_Q5_K) {
++        const BlockBaseQ5K * b_sl  = (const BlockBaseQ5K *) base_slice;
++        const uint32_t     * p1_sl = (const uint32_t *)     p1_slice;
++        const uint8_t      * p0_sl = (const uint8_t *)      p0_slice;
++        const size_t blk_stride = (size_t)(ne00 >> 8);
++        const size_t p1_stride  = blk_stride * 8;
++        const size_t p0_stride  = blk_stride * 64;
++        int64_t ir1 = 0;
++
++        if (cne1 >= 4) {
++            for (; ir1 + 3 < cne1; ir1 += 4) {
++                const block_q8_K * xs[4];
++                float * dcols[4];
++                for (int b = 0; b < 4; ++b) {
++                    const MmidRowMap rm = rows[ir1 + b];
++                    const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++                    const int64_t flat_row = i11 + i12 * ne11;
++                    xs[b] = (const block_q8_K *)((const char *) src1_wdata +
++                            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                    dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++                }
++                float o[4];
++                for (int64_t r = r0; r < r1; ++r) {
++                    dot_bp_q5_K_q8_K_batch4_avx2(b_sl + r * blk_stride,
++                                                 p1_sl ? (p1_sl + r * p1_stride) : nullptr,
++                                                 p0_sl ? (p0_sl + r * p0_stride) : nullptr,
++                                                 (int)depth, xs, o, (int)ne00);
++                    dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++                }
++            }
++        }
++        for (; ir1 < cne1; ++ir1) {
++            const MmidRowMap rm = rows[ir1];
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
++            const int64_t flat_row = i11 + i12 * ne11;
++            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
++                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            if (depth == 4 && p1_sl && p0_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p1_stride,
++                                                             p0_sl + r * p0_stride, xq, (int)ne00);
++            } else if (depth >= 3 && p1_sl) {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p1_stride,
++                                                             nullptr, xq, (int)ne00);
++            } else {
++                for (int64_t r = r0; r < r1; ++r)
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
 +                                                             nullptr, xq, (int)ne00);
 +            }
 +        }

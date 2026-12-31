@@ -7,9 +7,9 @@
 //   v1: Homogeneous Tier-H (raw GGML) + optional Tier-L (Q2_S shadow)
 //   v2: Homogeneous 3-plane exact-lossless MSB-Q4_0 [Base(2.5b) | P1(1b) | P0(1b)]
 //   v3: Universal per-layer/per-role descriptor table (LayerExpertDesc[n_layers]):
-//       - Native lossless 3-plane bitplanes for Q4_0, Q4_K, Q6_K, and MXFP4 (0% disk dup!)
-//       - Mixed per-layer & per-role quants (e.g. Q4_K_M with Q4_K gate/up + Q6_K down)
-//       - Universal ENC_RAW lossless streaming for ALL other GGML types (Q5_K, IQ4_XS, IQ4_NL,
+//       - Native lossless 3-plane bitplanes for Q4_0, Q4_K, Q5_K, Q6_K, and MXFP4 (0% disk dup!)
+//       - Mixed per-layer & per-role quants (e.g. Q4_K_M / UD-Q4_K_XL with Q4_K + Q5_K + Q6_K)
+//       - Universal ENC_RAW lossless streaming for ALL other GGML types (IQ4_XS, IQ4_NL,
 //         Q3_K, Q2_K, Q8_0, F16, BF16, etc.)
 //       - Dense leading/alternating layers (has_moe=0), fused or separate gate/up, split GGUFs
 
@@ -54,6 +54,7 @@ enum class PlaneEncoding : uint8_t {
     BP_Q4_K  = 2, // Lossless 3-plane MSB-Q4_K:  80 B Base + 32 B P1 + 32 B P0 per 256w (2.5/3.5/4.5 bpw)
     BP_Q6_K  = 3, // Lossless 3-plane MSB-Q6_K:  82 B Base + 64 B P1 + 64 B P0 per 256w (2.56/4.56/6.56 bpw)
     BP_MXFP4 = 4, // Lossless 3-plane MSB-MXFP4:  9 B Base +  4 B P1 +  4 B P0 per  32w (2.25/3.25/4.25 bpw)
+    BP_Q5_K  = 5, // Lossless 3-plane MSB-Q5_K:  80 B Base + 32 B P1 + 64 B P0 per 256w (2.50/3.50/5.50 bpw)
 };
 
 enum class ArchType : uint32_t {

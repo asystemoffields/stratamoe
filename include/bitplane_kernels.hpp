@@ -690,6 +690,230 @@ static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* __restrict__
 }
 
 // ============================================================================
+// MSB-Q5_K: Lossless 3-Plane Bitplane Format & AVX2 Kernels (256w / block)
+//   Raw GGML block_q5_K = 176 B (5.50 bpw)
+//   -> BlockBaseQ5K (80 B = 2.50 bpw, d + dmin + scales[12] + [b4,b3])
+//    + P1           (32 B = 1.00 bpw, [b2]     -> 3-bit [b4,b3,b2]!)
+//    + P0           (64 B = 2.00 bpw, [b1,b0]  -> 100% BIT-EXACT 5-bit Q5_K!)
+//   Total = 176 B (0% disk overhead; enables 100% 3-plane UD-Q4_K_XL / Q5_K_M!)
+// ============================================================================
+struct __attribute__((packed)) BlockQ5_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];
+    uint8_t  qh[32];
+    uint8_t  qs[128];
+};
+static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K must be 176 bytes");
+
+using BlockBaseQ5K = BlockBaseQ4K;
+static_assert(sizeof(BlockBaseQ5K) == 80, "BlockBaseQ5K must be 80 bytes");
+
+// Lossless MSB-to-LSB transpose: BlockQ5_K[n] -> (BlockBaseQ5K[n], uint32_t[n*8], uint8_t[n*64])
+inline void q5_K_to_bitplane(const BlockQ5_K* __restrict__ src,
+                             BlockBaseQ5K* __restrict__ base_out,
+                             uint32_t* __restrict__ p1_out,
+                             uint8_t* __restrict__ p0_out,
+                             size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ5_K& sb = src[b];
+        BlockBaseQ5K& db = base_out[b];
+        db.d    = sb.d;
+        db.dmin = sb.dmin;
+        memcpy(db.scales, sb.scales, 12);
+
+        uint8_t* p0_b = p0_out + b * 64;
+        for (int sb_idx = 0; sb_idx < 8; ++sb_idx) {
+            const uint8_t* qpair = sb.qs + (sb_idx >> 1) * 32;
+            const int hi_nib = sb_idx & 1;
+            uint8_t h2[32], l2[32];
+            uint32_t p1_mask = 0;
+            for (int l = 0; l < 32; ++l) {
+                uint8_t lo4 = hi_nib ? (qpair[l] >> 4) : (qpair[l] & 0x0Fu);
+                uint8_t bit4 = (sb.qh[l] >> sb_idx) & 1u;
+                uint8_t q5 = (uint8_t)(lo4 | (bit4 << 4));
+                h2[l] = (q5 >> 3) & 3u;
+                p1_mask |= (uint32_t)((q5 >> 2) & 1u) << l;
+                l2[l] = q5 & 3u;
+            }
+            pack_hi2_32(h2, db.hi2 + sb_idx * 8);
+            p1_out[b * 8 + sb_idx] = p1_mask;
+            pack_hi2_32(l2, p0_b + sb_idx * 8);
+        }
+    }
+}
+
+// Linear MMSE reconstruction for unsigned 5-bit q5 in [0..31]:
+//   b=2: q5 ≈ 7.75 * hi2 + 3.88  (~10.6 dB SNR)
+//   b=3: q5 ≈ 3.98 * hi3 + 1.57  (~17.6 dB SNR)
+//   b=4: q5 = 1.00 * q5  + 0.00  (100% BIT-EXACT LOSSLESS Q5_K!)
+static constexpr float BP_Q5K_A2 = 7.75f;
+static constexpr float BP_Q5K_C2 = 3.88f;
+static constexpr float BP_Q5K_A3 = 3.98f;
+static constexpr float BP_Q5K_C3 = 1.57f;
+
+// Template-specialized 1-row sequential AVX2 GEMV (MSB-Q5_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* __restrict__ w,
+                                                const uint32_t* __restrict__ p1,
+                                                const uint8_t* __restrict__ p0,
+                                                const Q8KBlock* __restrict__ x,
+                                                int K) {
+    const int nb = K >> 8; // K / 256
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    __m256 acc = _mm256_setzero_ps();
+    float m_acc = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ5K& wb = w[b];
+        const float xd = x[b].d;
+        const size_t pb1 = (size_t)b * 8;
+        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+
+        uint32_t u0, u1, u2;
+        memcpy(&u0, wb.scales + 0, 4);
+        memcpy(&u1, wb.scales + 4, 4);
+        memcpy(&u2, wb.scales + 8, 4);
+        uint32_t sc_lo = u0 & 0x3f3f3f3fu;
+        uint32_t mn_lo = u1 & 0x3f3f3f3fu;
+        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
+        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
+        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
+        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
+        __m128i s_sb8 = _mm_hadd_epi16(
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 0)),
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 8)));
+
+        int32_t sum_m = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+        int32_t sum_sc_bsum = 0;
+        if constexpr (DEPTH < 4) {
+            __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
+            sum_sc_bsum = hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8));
+        }
+
+        __m256i sumi = _mm256_setzero_si256();
+        for (int sb = 0; sb < 8; ++sb) {
+            __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+            __m256i u  = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
+            if constexpr (DEPTH >= 3) {
+                __m256i b2 = unpack_bitplane_ff_32(p1[pb1 + sb], shuf_b, bit_m);
+                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b2);
+            }
+            if constexpr (DEPTH >= 4) {
+                // u in [0..7] -> slli_epi16 by 2 has zero cross-byte spill, OR with lo2 in [0..3] -> [0..31]!
+                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + sb * 8, mask2));
+            }
+            int16_t scv = (int16_t)((sc64 >> (sb * 8)) & 0xFFu);
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), _mm256_set1_epi16(scv)));
+        }
+        const float wd = _cvtsh_ss(wb.d);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd * a_mul), _mm256_cvtepi32_ps(sumi), acc);
+        if constexpr (DEPTH < 4) {
+            m_acc += xd * (wd * c_off * (float)sum_sc_bsum - _cvtsh_ss(wb.dmin) * (float)sum_m);
+        } else {
+            m_acc -= xd * _cvtsh_ss(wb.dmin) * (float)sum_m;
+        }
+    }
+    return hsum256_ps(acc) + m_acc;
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* __restrict__ w,
+                                           const uint32_t* __restrict__ p1,
+                                           const uint8_t* __restrict__ p0,
+                                           int depth,
+                                           const Q8KBlock* __restrict__ x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q5_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q5_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q5_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* __restrict__ w,
+                                                const uint32_t* __restrict__ p1,
+                                                const uint8_t* __restrict__ p0,
+                                                int depth,
+                                                const Q8KBlock* const* __restrict__ xs,
+                                                float* __restrict__ out4,
+                                                int K) {
+    const int nb = K >> 8;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ5K& wb = w[b];
+        const float wd   = _cvtsh_ss(wb.d);
+        const float wmin = _cvtsh_ss(wb.dmin);
+        const uint32_t* p1_b = p1 ? (p1 + (size_t)b * 8)  : nullptr;
+        const uint8_t*  p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+
+        uint32_t u0, u1, u2;
+        memcpy(&u0, wb.scales + 0, 4);
+        memcpy(&u1, wb.scales + 4, 4);
+        memcpy(&u2, wb.scales + 8, 4);
+        uint32_t sc_lo = u0 & 0x3f3f3f3fu, mn_lo = u1 & 0x3f3f3f3fu;
+        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
+        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
+        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
+        __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
+        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
+
+        int32_t sm[4], ssc[4];
+        for (int idx = 0; idx < 4; ++idx) {
+            __m128i s_sb8 = _mm_hadd_epi16(
+                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 0)),
+                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 8)));
+            sm[idx]  = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+            ssc[idx] = (depth < 4) ? hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8)) : 0;
+        }
+
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+
+        for (int sb = 0; sb < 8; ++sb) {
+            __m256i scv = _mm256_set1_epi16((int16_t)((sc64 >> (sb * 8)) & 0xFFu));
+            __m256i u = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
+            if (depth >= 3 && p1_b) {
+                __m256i b2 = unpack_bitplane_ff_32(p1_b[sb], shuf_b, bit_m);
+                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b2);
+            }
+            if (depth >= 4 && p0_b) {
+                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + sb * 8, mask2));
+            }
+            auto step = [&](int idx, __m256i& si) {
+                __m256i qx  = _mm256_loadu_si256((const __m256i*)(xs[idx][b].qs + sb * 32));
+                __m256i p16 = _mm256_maddubs_epi16(u, qx);
+                si = _mm256_add_epi32(si, _mm256_madd_epi16(p16, scv));
+            };
+            step(0, s0); step(1, s1); step(2, s2); step(3, s3);
+        }
+        float wda = wd * a_mul;
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xs[0][b].d * wda), _mm256_cvtepi32_ps(s0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xs[1][b].d * wda), _mm256_cvtepi32_ps(s1), acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(xs[2][b].d * wda), _mm256_cvtepi32_ps(s2), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(xs[3][b].d * wda), _mm256_cvtepi32_ps(s3), acc3);
+        m0 += xs[0][b].d * (wd * c_off * (float)ssc[0] - wmin * (float)sm[0]);
+        m1 += xs[1][b].d * (wd * c_off * (float)ssc[1] - wmin * (float)sm[1]);
+        m2 += xs[2][b].d * (wd * c_off * (float)ssc[2] - wmin * (float)sm[2]);
+        m3 += xs[3][b].d * (wd * c_off * (float)ssc[3] - wmin * (float)sm[3]);
+    }
+    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+}
+
+// ============================================================================
 // MSB-Q6_K: Lossless 3-Plane Bitplane Format & AVX2 Kernels (256w / block)
 //   Raw GGML block_q6_K = 210 B (6.5625 bpw)
 //   -> BlockBaseQ6K (82 B = 2.56 bpw, [b5,b4])

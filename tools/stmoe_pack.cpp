@@ -335,6 +335,13 @@ static void plan_role_encoding(const GgufTensor* t, uint32_t n_experts,
         base_sz = nb * sizeof(BlockBaseQ4K);
         p1_sz   = nb * 8 * sizeof(uint32_t);
         p0_sz   = nb * 8 * sizeof(uint32_t);
+    } else if (t->ttype == (uint32_t)QuantType::Q5_K && (exp_b % sizeof(BlockQ5_K) == 0)) {
+        uint64_t nb = exp_b / sizeof(BlockQ5_K);
+        rl.encoding = (uint8_t)PlaneEncoding::BP_Q5_K;
+        rl.n_blocks = (uint32_t)nb;
+        base_sz = nb * sizeof(BlockBaseQ5K);
+        p1_sz   = nb * 8 * sizeof(uint32_t);
+        p0_sz   = nb * 64;
     } else if (t->ttype == (uint32_t)QuantType::Q6_K && (exp_b % sizeof(BlockQ6_K) == 0)) {
         uint64_t nb = exp_b / sizeof(BlockQ6_K);
         rl.encoding = (uint8_t)PlaneEncoding::BP_Q6_K;
@@ -374,6 +381,13 @@ static void encode_role_expert(const RoleLayout& rl, const uint8_t* src,
                              (BlockBaseQ4K*)(base_dst + rl.base_off),
                              (uint32_t*)(p1_dst + rl.p1_off),
                              (uint32_t*)(p0_dst + rl.p0_off),
+                             (size_t)rl.n_blocks);
+            break;
+        case PlaneEncoding::BP_Q5_K:
+            q5_K_to_bitplane((const BlockQ5_K*)src,
+                             (BlockBaseQ5K*)(base_dst + rl.base_off),
+                             (uint32_t*)(p1_dst + rl.p1_off),
+                             (uint8_t*)(p0_dst + rl.p0_off),
                              (size_t)rl.n_blocks);
             break;
         case PlaneEncoding::BP_Q6_K:

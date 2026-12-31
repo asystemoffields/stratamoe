@@ -456,7 +456,7 @@ static void test_bitplane_dual_pool_cache() {
 }
 
 static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin, const std::string& tmp_dir) {
-    printf("[TEST 6] Universal v3 Mixed-Quant Pack (MSB-Q4_K, MSB-Q6_K, MSB-MXFP4, RAW Q5_K + Dense Layer)...\n");
+    printf("[TEST 6] Universal v3 Mixed-Quant Pack (MSB-Q4_K, MSB-Q5_K, MSB-Q6_K, MSB-MXFP4, RAW Q3_K + Dense Layer)...\n");
     std::mt19937 rng(98765);
     const int K = 512; // 2 super-blocks of 256 (16 blocks of 32)
     const int nb256 = K / 256;
@@ -558,6 +558,67 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
             assert(std::fabs(o2[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, nullptr, nullptr, 2, xq8k[0].data(), K)) < 1e-4f);
             assert(std::fabs(o3[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 8, nullptr, 3, xq8k[0].data(), K)) < 1e-4f);
             assert(std::fabs(o4[r] - dot1_bp_q4_K_q8_K_avx2(b4_rows.data() + r * nb256, p1_4.data() + r * nb256 * 8, p0_4.data() + r * nb256 * 8, 4, xq8k[0].data(), K)) < 1e-4f);
+        }
+    }
+
+    // --- 6B2: MSB-Q5_K exactness (b=4 vs exact scalar Q5_K x Q8_K, plus b=2/3/4 batch4 == dot1) ---
+    std::vector<BlockQ5_K> raw_q5k(nb256);
+    for (int b = 0; b < nb256; ++b) {
+        raw_q5k[b].d    = f32_to_f16(0.02f + 0.005f * b);
+        raw_q5k[b].dmin = f32_to_f16(0.01f + 0.003f * b);
+        for (int i = 0; i < 12;  ++i) raw_q5k[b].scales[i] = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < 32;  ++i) raw_q5k[b].qh[i]     = (uint8_t)(rng() & 0xFF);
+        for (int i = 0; i < 128; ++i) raw_q5k[b].qs[i]     = (uint8_t)(rng() & 0xFF);
+    }
+    std::vector<BlockBaseQ5K> b_q5k(nb256);
+    std::vector<uint32_t> p1_q5k(nb256 * 8);
+    std::vector<uint8_t>  p0_q5k(nb256 * 64);
+    q5_K_to_bitplane(raw_q5k.data(), b_q5k.data(), p1_q5k.data(), p0_q5k.data(), nb256);
+
+    auto ref_q5k_dot = [&](int t) {
+        double acc = 0.0;
+        for (int b = 0; b < nb256; ++b) {
+            double d = f16_to_f32(raw_q5k[b].d), dmin = f16_to_f32(raw_q5k[b].dmin);
+            double xd = xq8k[t][b].d;
+            uint8_t sc[8], mn[8];
+            for (int sb = 0; sb < 8; ++sb) {
+                if (sb < 4) {
+                    sc[sb] = raw_q5k[b].scales[sb] & 63u;
+                    mn[sb] = raw_q5k[b].scales[sb + 4] & 63u;
+                } else {
+                    sc[sb] = (raw_q5k[b].scales[sb + 4] & 0xFu) | ((raw_q5k[b].scales[sb - 4] >> 6) << 4);
+                    mn[sb] = (raw_q5k[b].scales[sb + 4] >> 4)   | ((raw_q5k[b].scales[sb]     >> 6) << 4);
+                }
+            }
+            for (int sb = 0; sb < 8; ++sb) {
+                const uint8_t* qp = raw_q5k[b].qs + (sb >> 1) * 32;
+                int hi_nib = sb & 1;
+                for (int l = 0; l < 32; ++l) {
+                    uint8_t lo4 = hi_nib ? (qp[l] >> 4) : (qp[l] & 0x0Fu);
+                    uint8_t q5  = (uint8_t)(lo4 | (((raw_q5k[b].qh[l] >> sb) & 1u) << 4));
+                    double w = d * sc[sb] * (double)q5 - dmin * mn[sb];
+                    acc += w * (xd * (double)xq8k[t][b].qs[sb * 32 + l]);
+                }
+            }
+        }
+        return (float)acc;
+    };
+    float b4_q5k_out[4];
+    dot_bp_q5_K_q8_K_batch4_avx2(b_q5k.data(), p1_q5k.data(), p0_q5k.data(), 4, xk_ptrs, b4_q5k_out, K);
+    float max_err_q5k = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        float ref = ref_q5k_dot(t);
+        float d1  = dot1_bp_q5_K_q8_K_avx2(b_q5k.data(), p1_q5k.data(), p0_q5k.data(), 4, xq8k[t].data(), K);
+        max_err_q5k = std::max(max_err_q5k, std::max(std::fabs(ref - d1), std::fabs(ref - b4_q5k_out[t])));
+    }
+    assert(max_err_q5k < 1e-3f);
+    // Also verify batch4 == dot1 at depths 2 and 3!
+    for (int depth : {2, 3}) {
+        float bo[4];
+        dot_bp_q5_K_q8_K_batch4_avx2(b_q5k.data(), depth >= 3 ? p1_q5k.data() : nullptr, nullptr, depth, xk_ptrs, bo, K);
+        for (int t = 0; t < 4; ++t) {
+            float d1 = dot1_bp_q5_K_q8_K_avx2(b_q5k.data(), depth >= 3 ? p1_q5k.data() : nullptr, nullptr, depth, xq8k[t].data(), K);
+            assert(std::fabs(bo[t] - d1) < 1e-4f * (1.0f + std::fabs(d1)));
         }
     }
 
@@ -687,16 +748,17 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     }
 
     // --- 6D: End-to-end Mixed-Quant + Dense-Layer v3 GGUF -> .stmoe v3 pack + io_uring READV ---
-    const uint32_t NL = 3, NE = 4, H = 256, M = 256; // L0=dense, L1=Q4_K+Q4_K+Q6_K, L2=MXFP4+MXFP4+Q5_K(RAW)
+    const uint32_t NL = 3, NE = 4, H = 256, M = 256; // L0=dense, L1=Q4_K+Q5_K+Q6_K(3-plane!), L2=MXFP4+MXFP4+Q3_K(RAW)
     const size_t SZ_Q4K = (size_t)(H * M / 256) * sizeof(BlockQ4_K);
+    const size_t SZ_Q5K = (size_t)(H * M / 256) * sizeof(BlockQ5_K);
     const size_t SZ_Q6K = (size_t)(H * M / 256) * sizeof(BlockQ6_K);
     const size_t SZ_MX  = (size_t)(H * M / 32)  * sizeof(BlockMXFP4);
-    const size_t SZ_Q5K = (size_t)(H * M / 256) * 176;
+    const size_t SZ_Q3K = (size_t)(H * M / 256) * 110;
 
     std::vector<uint8_t> dense0(H * 4);
     for (auto& b : dense0) b = (uint8_t)(rng() & 0xFF);
-    std::vector<uint8_t> l1_g(NE * SZ_Q4K), l1_u(NE * SZ_Q4K), l1_d(NE * SZ_Q6K);
-    std::vector<uint8_t> l2_g(NE * SZ_MX),  l2_u(NE * SZ_MX),  l2_d(NE * SZ_Q5K);
+    std::vector<uint8_t> l1_g(NE * SZ_Q4K), l1_u(NE * SZ_Q5K), l1_d(NE * SZ_Q6K);
+    std::vector<uint8_t> l2_g(NE * SZ_MX),  l2_u(NE * SZ_MX),  l2_d(NE * SZ_Q3K);
     for (auto* v : {&l1_g, &l1_u, &l1_d, &l2_g, &l2_u, &l2_d})
         for (auto& b : *v) b = (uint8_t)(rng() & 0xFF);
 
@@ -725,14 +787,14 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
             off = align_up(off + sz, 32);
         };
         w_tinfo("blk.1.ffn_gate_exps.weight", 12, l1_g.size());
-        w_tinfo("blk.1.ffn_up_exps.weight",   12, l1_u.size());
+        w_tinfo("blk.1.ffn_up_exps.weight",   13, l1_u.size());
         w_tinfo("blk.1.ffn_down_exps.weight", 14, l1_d.size());
         // Put dense Spine tensor in the middle to verify .spine.gguf reorders Spine before Experts!
         w_str("blk.0.ffn_gate.weight"); w_u32(1); w_u64(H); w_u32(0); w_u64(off);
         off = align_up(off + dense0.size(), 32);
         w_tinfo("blk.2.ffn_gate_exps.weight", 39, l2_g.size());
         w_tinfo("blk.2.ffn_up_exps.weight",   39, l2_u.size());
-        w_tinfo("blk.2.ffn_down_exps.weight", 13, l2_d.size());
+        w_tinfo("blk.2.ffn_down_exps.weight", 11, l2_d.size());
 
         long pos = ftell(f);
         long pad = (long)align_up((uint64_t)pos, 32) - pos;
@@ -774,12 +836,13 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     assert(lds[0].has_moe == 0);
     assert(lds[1].has_moe == 1 && lds[1].is_fused_gu == 0 && lds[1].has_bitplanes == 1);
     assert(lds[1].roles[0].encoding == (uint8_t)PlaneEncoding::BP_Q4_K);
-    assert(lds[1].roles[1].encoding == (uint8_t)PlaneEncoding::BP_Q4_K);
+    assert(lds[1].roles[1].encoding == (uint8_t)PlaneEncoding::BP_Q5_K);
     assert(lds[1].roles[2].encoding == (uint8_t)PlaneEncoding::BP_Q6_K);
+    assert(lds[1].p1_bytes != lds[1].p0_bytes); // Asymmetric P1(32B/blk) vs P0(64B/blk) for Q5_K!
     assert(lds[2].has_moe == 1 && lds[2].roles[0].encoding == (uint8_t)PlaneEncoding::BP_MXFP4);
-    assert(lds[2].roles[2].encoding == (uint8_t)PlaneEncoding::RAW && lds[2].roles[2].ggml_type == 13);
+    assert(lds[2].roles[2].encoding == (uint8_t)PlaneEncoding::RAW && lds[2].roles[2].ggml_type == 11);
 
-    // Read Layer 2 Expert 3 via io_uring READV and verify RAW Q5_K down bytes are 100% byte-exact!
+    // Read Layer 2 Expert 3 via io_uring READV and verify RAW Q3_K down bytes are 100% byte-exact!
     void *b2 = nullptr, *p1_2 = nullptr, *p0_2 = nullptr;
     assert(posix_memalign(&b2,   4096, lds[2].base_bytes) == 0);
     assert(posix_memalign(&p1_2, 4096, lds[2].p1_bytes)   == 0);
@@ -796,7 +859,7 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     std::vector<IoCompletion> cq3;
     while (cq3.empty()) io3.wait_and_reap(1, cq3);
     assert(cq3[0].result == (int32_t)(lds[2].base_bytes + lds[2].p1_bytes + lds[2].p0_bytes));
-    assert(memcmp((uint8_t*)b2 + lds[2].roles[2].base_off, l2_d.data() + 3 * SZ_Q5K, SZ_Q5K) == 0);
+    assert(memcmp((uint8_t*)b2 + lds[2].roles[2].base_off, l2_d.data() + 3 * SZ_Q3K, SZ_Q3K) == 0);
     free(b2); free(p1_2); free(p0_2);
 
     // --- 6E: Split 2-Shard GGUF (*-00001-of-00002.gguf + *-00002-of-00002.gguf) -> .stmoe v3 ---
@@ -845,8 +908,8 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
             }
             fclose(f);
         };
-        write_shard(sh1, 0, "blk.0.ffn_gate_exps.weight", 12, l1_g, "blk.0.ffn_up_exps.weight", 12, l1_u, "blk.0.ffn_down_exps.weight", 14, l1_d);
-        write_shard(sh2, 1, "blk.1.ffn_gate_exps.weight", 39, l2_g, "blk.1.ffn_up_exps.weight", 39, l2_u, "blk.1.ffn_down_exps.weight", 13, l2_d);
+        write_shard(sh1, 0, "blk.0.ffn_gate_exps.weight", 12, l1_g, "blk.0.ffn_up_exps.weight", 13, l1_u, "blk.0.ffn_down_exps.weight", 14, l1_d);
+        write_shard(sh2, 1, "blk.1.ffn_gate_exps.weight", 39, l2_g, "blk.1.ffn_up_exps.weight", 39, l2_u, "blk.1.ffn_down_exps.weight", 11, l2_d);
     }
     assert(system((pack_bin + " pack " + sh1 + " " + stmoe_sh + " --v2 --sidecar").c_str()) == 0);
     DirectIoEngine io4;
@@ -863,7 +926,7 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     void* bsh = nullptr;
     assert(posix_memalign(&bsh, 4096, lds4[1].base_bytes) == 0);
     assert(io4.read_sync(layer_base_offset(lds4[1], 2), bsh, lds4[1].base_bytes));
-    assert(memcmp((uint8_t*)bsh + lds4[1].roles[2].base_off, l2_d.data() + 2 * SZ_Q5K, SZ_Q5K) == 0);
+    assert(memcmp((uint8_t*)bsh + lds4[1].roles[2].base_off, l2_d.data() + 2 * SZ_Q3K, SZ_Q3K) == 0);
     free(bsh);
 
     // --- 6F: Zero-Duplication .spine.gguf Extraction (preserves Dense Layer 0, strips experts!) ---
@@ -887,8 +950,8 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
         assert(std::search(sbuf.begin(), sbuf.end(), dense0.begin(), dense0.end()) != sbuf.end());
     }
 
-    printf("  MSB-Q4_K err=%.2e | MSB-Q6_K err=%.2e | MSB-MXFP4 err=%.2e | v3 Mixed+Dense+Split+RAW+Spine -> PASS!\n",
-           max_err_q4k, max_err_q6k, max_err_mx);
+    printf("  MSB-Q4_K err=%.2e | MSB-Q5_K err=%.2e | MSB-Q6_K err=%.2e | MSB-MXFP4 err=%.2e | v3 Mixed+Dense+Split+RAW+Spine -> PASS!\n",
+           max_err_q4k, max_err_q5k, max_err_q6k, max_err_mx);
 }
 
 // ============================================================================

@@ -82,6 +82,11 @@ MODEL_ALIASES = {
         ],
         "desc": "Alibaba Qwen4-35B-A3B (Q4_K_M, 32.9 GB -> 3.02 GiB Spine + v4 NVMe PLE 10.73 GiB + 100% 3-plane Q4_K, Apache-2.0)",
     },
+    "kvark-sparkle-2.2": {
+        "url": "https://huggingface.co/Egzakta/Kvark-Sparkle-2.2-35B-A3B-GGUF/resolve/main/Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.gguf",
+        "filename": "Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.gguf",
+        "desc": "Egzakta Kvark-Sparkle-2.2-35B-A3B (UD-Q4_K_XL, 36.6 GB -> 2.94 GiB Spine + v4 PLE 10.73 GiB + 100% 3-plane Q4_K/Q5_K/Q6_K + MTP-3, Apache-2.0)",
+    },
     "deepseek-coder-v2-lite": {
         "url": "https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF/resolve/main/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
         "filename": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
@@ -574,10 +579,11 @@ def launch_llama(binary_name: str, args, extra_args: list):
             sys.exit(f"[stratamoe] MTP drafter not found: {mtp_path}")
         mtp_mb = int(mtp_path.stat().st_size // 1048576) + 64
         env["STRATAMOE_MTP_RESERVE_MB"] = str(mtp_mb)
+        draft_n = args.draft_max if args.draft_max is not None else 4
         cmd += [
             "--spec-type", "draft-mtp",
             "-md", str(mtp_path),
-            "--spec-draft-n-max", str(args.draft_max),
+            "--spec-draft-n-max", str(draft_n),
             "--spec-draft-p-min", "0.0",
         ]
     elif args.spec == "ngram":
@@ -593,9 +599,10 @@ def launch_llama(binary_name: str, args, extra_args: list):
             "--spec-ngram-simple-size-m", "6",
         ]
     elif args.spec == "mtp":
+        draft_n = args.draft_max if args.draft_max is not None else 3
         cmd += [
             "--spec-type", "draft-mtp",
-            "--spec-draft-n-max", str(args.draft_max),
+            "--spec-draft-n-max", str(draft_n),
             "--spec-draft-p-min", "0.0",
         ]
     if binary_name == "llama-server":
@@ -674,7 +681,7 @@ def add_common_runtime_args(p):
     p.add_argument("--mtp", default=None, help="Path to external MTP drafter .gguf (enables draft-mtp + MissStop)")
     p.add_argument("--spec", choices=["none", "ngram", "ngram-strict", "mtp"], default="none",
                    help="Zero-RAM speculation: ngram (n=4,m=6, +28%% on code edits), ngram-strict (n=5,m=6), or built-in mtp")
-    p.add_argument("--draft-max", type=int, default=4, help="Max MTP draft tokens per step (default: 4)")
+    p.add_argument("--draft-max", type=int, default=None, help="Max MTP draft tokens per step (default: 3 for built-in --spec mtp, 4 for external --mtp)")
     p.add_argument("--audit-tau", type=float, default=1.20, help="BitAudit logit-margin threshold (default: 1.20)")
     p.add_argument("--no-missstop", action="store_true", help="Disable MissStop confidence gating during MTP")
     p.add_argument("--hobbit-tau", type=float, default=0.13, help="HOBBIT cold-tail threshold (default: 0.13)")
