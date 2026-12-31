@@ -2,11 +2,11 @@
 """
 StrataMoE — Run 20B–35B+ Sparse MoE LLMs Painlessly on 8 GB Consumer Laptops.
 
-Zero-dependency CLI wrapper around StrataMoE-powered llama.cpp (CPU_STRATAMOE):
-  - Auto-packs any MoE GGUF into a 4 KiB-aligned .stmoe sidecar once (~15s)
-  - Streams cold experts via Linux io_uring + O_DIRECT (0 MiB OS page-cache bloat)
-  - Auto-sizes global StrataCache + Elastic OS Memory Governor (never freezes desktop)
-  - Supports exact (bit-identical), hobbit (Q4_0 + Q2_S cold tail), and turbo presets
+Zero-dependency CLI wrapper around StrataMoE v2-powered llama.cpp (CPU_STRATAMOE):
+  - Auto-packs MoE experts into a 0%-duplication 3-plane MSB-Q4_0 .v2.stmoe sidecar once (~30s)
+  - Streams cold bitplanes via Linux io_uring (READV) + O_DIRECT (0 MiB OS page-cache bloat)
+  - Dual-Pool Suffix-First BitplaneCache + Elastic OS Memory Governor (never freezes desktop)
+  - Supports bitaudit (certified lossless rollback), adaptive (7.6+ t/s, 0 skipped experts), exact, and MTP + MissStop
   - Works with interactive chat (run), OpenAI API + Web UI (serve), and benchmarks (bench)
 """
 
@@ -31,6 +31,11 @@ MODEL_ALIASES = {
         "url": "https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf/resolve/main/gemma-4-26B_q4_0-it.gguf",
         "filename": "gemma-4-26B_q4_0-it.gguf",
         "desc": "Google Gemma 4 26B A4B Instruct (Official QAT Q4_0, 14.44 GB, Apache-2.0)",
+    },
+    "gemma4-26b-mtp": {
+        "url": "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mtp-gemma-4-26B-A4B-it.gguf",
+        "filename": "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+        "desc": "Google Gemma 4 26B A4B Official MTP Drafter (462 MB, shared KV cache, Apache-2.0)",
     },
     "qwen3-30b": {
         "url": "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
@@ -65,34 +70,43 @@ def physical_cores() -> int:
 
 
 def default_pack_path(gguf_path: Path) -> Path:
-    return gguf_path.with_suffix(".stmoe")
+    v2 = gguf_path.with_suffix(".v2.stmoe")
+    if v2.exists() and v2.stat().st_size > 4096:
+        return v2
+    v1 = gguf_path.with_suffix(".stmoe")
+    if v1.exists() and v1.stat().st_size > 4096:
+        return v1
+    return v2
 
 
-def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False) -> Path:
+def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: bool = True, cliques: str = None) -> Path:
     if pack_path.exists() and pack_path.stat().st_size > 4096:
         return pack_path
     if not STMOE_PACK.exists():
         sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
 
-    # Verify disk space (sidecar is ~0.9x GGUF without Q2, ~1.35x GGUF with Q2_S shadow)
     gguf_sz = gguf_path.stat().st_size
-    need_bytes = int(gguf_sz * (0.95 if no_q2 else 1.45))
+    need_bytes = int(gguf_sz * (0.95 if (v2 or no_q2) else 1.45))
     free_bytes = shutil.disk_usage(pack_path.parent).free
     if free_bytes < need_bytes:
         sys.exit(
             f"[stratamoe] Insufficient disk space in {pack_path.parent}: "
             f"need ~{need_bytes/1e9:.1f} GB, have {free_bytes/1e9:.1f} GB free.\n"
-            f"  Tip: pass `--pack /other/nvme/path.stmoe` or `--no-q2` (saves ~6.6 GB)."
+            f"  Tip: pass `--pack /other/nvme/path.v2.stmoe`."
         )
 
     tmp_path = pack_path.with_suffix(".stmoe.tmp")
     print(f"[stratamoe] First-time optimization: repacking MoE experts into 4 KiB-aligned sidecar...")
     print(f"  Source : {gguf_path}")
-    print(f"  Sidecar: {pack_path} ({'Tier-H only' if no_q2 else 'Tier-H + Q2_S HOBBIT shadow'})")
+    print(f"  Sidecar: {pack_path} ({'v2 3-plane MSB-Q4_0 (0% dup)' if v2 else ('Tier-H only' if no_q2 else 'Tier-H + Q2_S')})")
     cmd = [str(STMOE_PACK), "pack", str(gguf_path), str(tmp_path), "--sidecar",
            "--threads", str(physical_cores())]
-    if no_q2:
+    if v2:
+        cmd.append("--v2")
+    elif no_q2:
         cmd.append("--no-q2")
+    if cliques:
+        cmd += ["--cliques", str(cliques)]
     rc = subprocess.call(cmd)
     if rc != 0:
         if tmp_path.exists():
@@ -103,17 +117,26 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False) -> Path
 
 
 def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: int,
-                     hobbit_tau: float, turbo_beta: float, stats: bool) -> dict:
+                     hobbit_tau: float, turbo_beta: float, stats: bool,
+                     audit_tau: float = 1.20, missstop: bool = True) -> dict:
     env = os.environ.copy()
-    mode_map = {"exact": "exact", "balanced": "hobbit", "hobbit": "hobbit", "turbo": "turbo"}
+    mode_map = {
+        "exact": "exact",
+        "bitaudit": "bitaudit",
+        "adaptive": "adaptive",
+        "balanced": "bitaudit",
+        "hobbit": "hobbit",
+        "turbo": "turbo",
+    }
     env["STRATAMOE_PACK"] = str(pack_path)
-    env["STRATAMOE_MODE"] = mode_map.get(preset, "exact")
+    env["STRATAMOE_MODE"] = mode_map.get(preset, "bitaudit")
     env["STRATAMOE_CACHE_MB"] = str(cache_mb)
     env["STRATAMOE_RESERVE_MB"] = str(reserve_mb)
     env["STRATAMOE_HOBBIT_TAU"] = f"{hobbit_tau:.3f}"
     env["STRATAMOE_TURBO_BETA"] = f"{turbo_beta:.3f}"
+    env["STRATAMOE_AUDIT_TAU"] = f"{audit_tau:.3f}"
+    env["STRATAMOE_MISSSTOP"] = "1" if missstop else "0"
     env["STRATAMOE_STATS"] = "1" if stats else "0"
-    # Ensure shared libs in build/llama-stratamoe/bin are found cleanly
     ld = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"{BIN_STRATA}:{ld}" if ld else str(BIN_STRATA)
     return env
@@ -160,11 +183,11 @@ def cmd_doctor(_args):
     avail = mem.get("MemAvailable", 0)
     print("\nRecommendation:")
     if avail >= 3200:
-        print("  -> Ideal for Gemma 4 26B A4B (exact / hobbit / turbo) with `--cache auto --reserve 900`")
-        print("  -> Example: stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset hobbit")
+        print("  -> Ideal for Gemma 4 26B A4B v2 (bitaudit / adaptive / exact) with `--cache auto --reserve 900`")
+        print("  -> Example: stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit")
     elif avail >= 2200:
         print("  -> Ready for Gemma 4 26B A4B or Qwen3-30B-A3B; close heavy browser tabs for higher hit rate.")
-        print("  -> Example: stratamoe run <model.gguf> --preset hobbit --reserve 768")
+        print("  -> Example: stratamoe run <model.gguf> --preset adaptive --reserve 768")
     else:
         print("  -> Tight free RAM (<2.2 GiB). Close background apps or use Qwen3-30B-A3B (0.93 GiB Spine).")
 
@@ -173,13 +196,15 @@ def cmd_pack(args):
     gguf_path = Path(args.model).resolve()
     if not gguf_path.exists():
         sys.exit(f"[stratamoe] Model not found: {gguf_path}")
-    pack_path = Path(args.out).resolve() if args.out else default_pack_path(gguf_path)
+    use_v2 = not args.v1
+    default_out = gguf_path.with_suffix(".v2.stmoe" if use_v2 else ".stmoe")
+    pack_path = Path(args.out).resolve() if args.out else default_out
     if pack_path.exists() and not args.force:
         print(f"[stratamoe] Already exists: {pack_path} (use --force to overwrite)")
         return
     if pack_path.exists():
         pack_path.unlink()
-    ensure_packed(gguf_path, pack_path, no_q2=args.no_q2)
+    ensure_packed(gguf_path, pack_path, no_q2=args.no_q2, v2=use_v2, cliques=args.cliques)
 
 
 def cmd_pull(args):
@@ -251,11 +276,12 @@ def launch_llama(binary_name: str, args, extra_args: list):
         sys.exit(f"[stratamoe] Model not found: {gguf_path}")
 
     pack_path = Path(args.pack).resolve() if args.pack else default_pack_path(gguf_path)
-    pack_path = ensure_packed(gguf_path, pack_path, no_q2=(args.preset == "exact" and args.no_q2))
+    pack_path = ensure_packed(gguf_path, pack_path, no_q2=(args.preset == "exact" and args.no_q2), v2=True)
 
     threads = args.threads or physical_cores()
     env = build_strata_env(pack_path, args.preset, args.cache, args.reserve,
-                           args.hobbit_tau, args.turbo_beta, not args.no_stats)
+                           args.hobbit_tau, args.turbo_beta, not args.no_stats,
+                           audit_tau=args.audit_tau, missstop=not args.no_missstop)
 
     cmd = [
         str(bin_path),
@@ -265,6 +291,18 @@ def launch_llama(binary_name: str, args, extra_args: list):
         "-ctk", "q8_0", "-ctv", "q8_0",
         "--load-mode", "none",
     ]
+    if args.mtp:
+        mtp_path = Path(args.mtp).resolve()
+        if not mtp_path.exists():
+            sys.exit(f"[stratamoe] MTP drafter not found: {mtp_path}")
+        mtp_mb = int(mtp_path.stat().st_size // 1048576) + 64
+        env["STRATAMOE_MTP_RESERVE_MB"] = str(mtp_mb)
+        cmd += [
+            "--spec-type", "draft-mtp",
+            "-md", str(mtp_path),
+            "--spec-draft-n-max", str(args.draft_max),
+            "--spec-draft-p-min", "0.0",
+        ]
     if binary_name == "llama-server":
         cmd += ["--host", args.host, "--port", str(args.port)]
         print(f"[stratamoe] Starting OpenAI API + Web Chat UI at http://{args.host}:{args.port}")
@@ -298,9 +336,9 @@ def cmd_bench(args):
     bench_stock  = BIN_STOCK / "llama-bench"
     threads = args.threads or physical_cores()
 
-    modes = [("exact", "exact"), ("hobbit", "hobbit"), ("turbo", "turbo")]
+    modes = [("exact", "exact"), ("bitaudit", "bitaudit"), ("adaptive", "adaptive")]
     for label, preset in modes:
-        print(f"\n=== StrataMoE Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB) ===")
+        print(f"\n=== StrataMoE v2 Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB) ===")
         env = build_strata_env(pack_path, preset, args.cache, args.reserve, 0.13, 0.28, True)
         cmd = [
             str(bench_strata), "-m", str(gguf_path),
@@ -326,16 +364,20 @@ def cmd_bench(args):
 
 def add_common_runtime_args(p):
     p.add_argument("model", help="Path to MoE .gguf model file")
-    p.add_argument("--pack", default=None, help="Path to .stmoe sidecar (default: <model>.stmoe)")
-    p.add_argument("--preset", choices=["exact", "balanced", "hobbit", "turbo"], default="hobbit",
-                   help="exact=100%% bit-exact Q4_0; hobbit/balanced=Q4_0+Q2_S cold tail; turbo=+tail skip")
+    p.add_argument("--pack", default=None, help="Path to .v2.stmoe or .stmoe sidecar (auto-detected)")
+    p.add_argument("--preset", choices=["exact", "bitaudit", "adaptive", "balanced", "hobbit", "turbo"], default="bitaudit",
+                   help="exact=100%% lossless 4b; bitaudit=margin-certified 2.5-3b; adaptive=max-speed survival 2.5-3b")
     p.add_argument("--cache", default="auto", help="Hot-expert RAM cache in MiB or 'auto' (default: auto)")
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
     p.add_argument("--ctx", type=int, default=8192, help="Context window tokens (default: 8192)")
     p.add_argument("--threads", type=int, default=None, help="CPU threads (default: physical core count)")
-    p.add_argument("--hobbit-tau", type=float, default=0.13, help="HOBBIT Q2_S probability threshold (default: 0.13)")
+    p.add_argument("--mtp", default=None, help="Path to MTP drafter .gguf (enables draft-mtp + MissStop)")
+    p.add_argument("--draft-max", type=int, default=4, help="Max MTP draft tokens per step (default: 4)")
+    p.add_argument("--audit-tau", type=float, default=1.20, help="BitAudit logit-margin threshold (default: 1.20)")
+    p.add_argument("--no-missstop", action="store_true", help="Disable MissStop confidence gating during MTP")
+    p.add_argument("--hobbit-tau", type=float, default=0.13, help="HOBBIT cold-tail threshold (default: 0.13)")
     p.add_argument("--turbo-beta", type=float, default=0.28, help="Turbo relative tail-skip beta (default: 0.28)")
-    p.add_argument("--no-q2", action="store_true", help="Skip Q2_S shadow tier when auto-packing exact mode")
+    p.add_argument("--no-q2", action="store_true", help="Skip Q2_S shadow tier when packing legacy v1 exact")
     p.add_argument("--no-stats", action="store_true", help="Suppress telemetry summary on exit")
 
 
@@ -352,10 +394,12 @@ def main():
     p_pull.add_argument("alias", help=f"Model alias: {', '.join(MODEL_ALIASES.keys())}")
     p_pull.add_argument("--dir", default="/data/models", help="Destination directory (default: /data/models)")
 
-    p_pack = sub.add_parser("pack", help="Repack a MoE GGUF into a 4 KiB-aligned .stmoe sidecar")
+    p_pack = sub.add_parser("pack", help="Repack a MoE GGUF into a 4 KiB-aligned .v2.stmoe bitplane sidecar")
     p_pack.add_argument("model", help="Input .gguf path")
     p_pack.add_argument("-o", "--out", default=None, help="Output .stmoe path")
-    p_pack.add_argument("--no-q2", action="store_true", help="Omit Tier-L Q2_S shadow arena (saves ~6.6 GB disk)")
+    p_pack.add_argument("--v1", action="store_true", help="Pack legacy v1 format (Q4_0 + Q2_S shadow)")
+    p_pack.add_argument("--cliques", default=None, help="Optional CLIQ0001 co-activation clique map")
+    p_pack.add_argument("--no-q2", action="store_true", help="Omit Tier-L Q2_S shadow arena (legacy v1 only)")
     p_pack.add_argument("--force", action="store_true", help="Overwrite existing .stmoe")
 
     p_run = sub.add_parser("run", help="Run interactive chat or single prompt with StrataMoE")

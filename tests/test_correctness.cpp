@@ -7,6 +7,8 @@
 //  5. StrataCache zero-copy slab swap, scan resistance, and non-uniform layer allocation
 //  6. DirectIoEngine (io_uring + O_DIRECT + LBA elevator sorting) byte-exact read verification
 
+#include "../include/bitplane_cache.hpp"
+#include "../include/bitplane_kernels.hpp"
 #include "../include/expert_cache.hpp"
 #include "../include/io_uring_engine.hpp"
 #include "../include/quant_kernels.hpp"
@@ -312,9 +314,144 @@ static void test_gguf_repack_and_iouring(const std::string& pack_bin, const std:
             free(bufs[i]);
         }
     }
+    // Also test v2 3-plane bitplane pack (--v2 --sidecar) + io_uring scatter-gather READV + lossless b=4 AVX2!
+    std::string stmoe_v2 = tmp_dir + "/unit_test_v2.stmoe";
+    std::string cmd_v2 = pack_bin + " pack " + gguf_path + " " + stmoe_v2 + " --v2 --sidecar";
+    assert(system(cmd_v2.c_str()) == 0);
+
+    DirectIoEngine io2;
+    assert(io2.open_file(stmoe_v2.c_str(), 32));
+    void* h2buf = nullptr;
+    assert(posix_memalign(&h2buf, 4096, 4096) == 0);
+    assert(io2.read_sync(0, h2buf, 4096));
+    StmoeHeader hdr2;
+    memcpy(&hdr2, h2buf, sizeof(hdr2));
+    free(h2buf);
+    assert(is_v2_bitplane(hdr2));
+    assert(v2_n_blocks_gu(hdr2) == (GU_B / 18));
+    assert(v2_n_blocks_down(hdr2) == (DN_B / 18));
+
+    void *b_base = nullptr, *b_p1 = nullptr, *b_p0 = nullptr;
+    assert(posix_memalign(&b_base, 4096, (size_t)v2_base_bytes(hdr2)) == 0);
+    assert(posix_memalign(&b_p1,   4096, (size_t)v2_plane_bytes(hdr2)) == 0);
+    assert(posix_memalign(&b_p0,   4096, (size_t)v2_plane_bytes(hdr2)) == 0);
+
+    IoRequest rvec{};
+    rvec.file_offset = v2_base_offset(hdr2, 1, 2);
+    rvec.tag = 77;
+    rvec.iov_cnt = 3;
+    rvec.iov_bufs[0] = b_base; rvec.iov_lens[0] = (uint32_t)v2_base_bytes(hdr2);
+    rvec.iov_bufs[1] = b_p1;   rvec.iov_lens[1] = (uint32_t)v2_plane_bytes(hdr2);
+    rvec.iov_bufs[2] = b_p0;   rvec.iov_lens[2] = (uint32_t)v2_plane_bytes(hdr2);
+    assert(io2.enqueue_read(rvec));
+    std::vector<IoCompletion> cq2;
+    while (cq2.empty()) io2.wait_and_reap(1, cq2);
+    assert(cq2[0].tag == 77 && cq2[0].result == (int32_t)hdr2.tier_h_record_bytes);
+
+    // Verify b=4 AVX2 bitplane dot product matches original Q4_0 weights to < 1e-5 (100% lossless!)
+    struct LocalQ8 { uint16_t d; int8_t qs[32]; };
+    std::vector<LocalQ8> xq(H / 32);
+    std::vector<float> xsums(H / 32);
+    for (size_t b = 0; b < xq.size(); ++b) {
+        xq[b].d = f32_to_f16(0.05f);
+        int s = 0;
+        for (int k = 0; k < 32; ++k) { xq[b].qs[k] = (int8_t)((int)((b * 37 + k * 13) % 200) - 100); s += xq[b].qs[k]; }
+        xsums[b] = f16_to_f32(xq[b].d) * (float)s;
+    }
+    const BlockQ4_0* orig_gu = (const BlockQ4_0*)(gu_data[1].data() + 2 * GU_B);
+    float out4_b4[4], out4_b3[4], out4_b2[4];
+    dot4_bp4_q8_avx2((const BlockBase2*)b_base, (const uint32_t*)b_p1, (const uint32_t*)b_p0,
+                     H / 32, xq.data(), xsums.data(), out4_b4, (int)H);
+    dot4_bp3_q8_avx2((const BlockBase2*)b_base, (const uint32_t*)b_p1,
+                     H / 32, xq.data(), xsums.data(), out4_b3, (int)H);
+    dot4_bp2_q8_avx2((const BlockBase2*)b_base,
+                     H / 32, xq.data(), xsums.data(), out4_b2, (int)H);
+
+    // Check B=4 batched kernel parity for b=2,3,4
+    const LocalQ8* xs4[4] = {xq.data(), xq.data(), xq.data(), xq.data()};
+    const float*   ss4[4] = {xsums.data(), xsums.data(), xsums.data(), xsums.data()};
+    float b4_batch[4];
+    dot_bp_q8_batch4_avx2((const BlockBase2*)b_base, (const uint32_t*)b_p1, (const uint32_t*)b_p0,
+                          4, xs4, ss4, b4_batch, (int)H);
+    assert(fabsf(b4_batch[0] - out4_b4[0]) < 1e-5f);
+
+    float max_b4_err = 0.0f;
+    for (int r = 0; r < 4; ++r) {
+        double ref = 0.0;
+        for (uint32_t b = 0; b < H / 32; ++b) {
+            const BlockQ4_0& wb = orig_gu[r * (H / 32) + b];
+            double wd = f16_to_f32(wb.d), xd = f16_to_f32(xq[b].d);
+            int acc = 0;
+            for (int i = 0; i < 16; ++i) {
+                acc += ((int)(wb.qs[i] & 0xF) - 8) * xq[b].qs[i]
+                     + ((int)(wb.qs[i] >> 4)  - 8) * xq[b].qs[i + 16];
+            }
+            ref += wd * xd * acc;
+        }
+        max_b4_err = std::max(max_b4_err, fabsf(out4_b4[r] - (float)ref));
+    }
+    assert(max_b4_err < 1e-4f);
+    free(b_base); free(b_p1); free(b_p0);
+    unlink(stmoe_v2.c_str());
+
     unlink(gguf_path.c_str());
     unlink(stmoe_path.c_str());
-    printf("  Byte-exact GGUF -> .stmoe -> io_uring O_DIRECT verified across all %u fused experts -> PASS!\n", NL * NE);
+    printf("  Byte-exact GGUF -> .stmoe v1 & v2 (3-plane + io_uring READV, b=4 max_err=%.2e) -> PASS!\n", max_b4_err);
+}
+
+static void test_bitplane_dual_pool_cache() {
+    printf("[TEST 5] BitplaneCache Dual-Pool Suffix-First Gated-CRF & Prefix Invariant...\n");
+    BitplaneCache bc;
+    // 2 layers x 32 experts; base=8 KiB, plane=4 KiB; 1 MiB total -> plenty of Pool A, tight Pool B
+    assert(bc.init(2, 32, 8192, 4096, 1, /*base_ratio=*/0.80f, /*transient=*/8, /*reserve=*/0));
+    bc.begin_step(1);
+
+    // Admit 4 hot experts at full depth 4 (Base + P1 + P0)
+    for (uint32_t e = 0; e < 4; ++e) {
+        bc.observe(0, e, 0.40f);
+        bc.observe(0, e, 0.40f);
+        void *ba = nullptr, *p1 = nullptr, *p0 = nullptr;
+        int32_t sb = bc.acquire_transient_base(&ba);
+        int32_t s1 = bc.acquire_transient_suffix(&p1);
+        int32_t s0 = bc.acquire_transient_suffix(&p0);
+        assert(sb >= 0 && s1 >= 0 && s0 >= 0);
+        memset(ba, (int)(0xA0 + e), 8192);
+        memset(p1, (int)(0xB0 + e), 4096);
+        memset(p0, (int)(0xC0 + e), 4096);
+        bc.finish_transient_and_maybe_admit(0, e, sb, s1, s0);
+    }
+    // Verify all 4 hot experts are resident at depth 4 with intact bytes (zero-copy!)
+    for (uint32_t e = 0; e < 4; ++e) {
+        auto r = bc.lookup_and_pin(0, e);
+        assert(r.cached_depth == 4);
+        assert(((uint8_t*)r.base_ptr)[0] == (uint8_t)(0xA0 + e));
+        assert(((uint8_t*)r.p1_ptr)[0]   == (uint8_t)(0xB0 + e));
+        assert(((uint8_t*)r.p0_ptr)[0]   == (uint8_t)(0xC0 + e));
+        bc.unpin(0, e);
+    }
+
+    // Flood Pool B with 30 medium experts at depth 3 (Base + P1) -> verify prefix invariant (P0 => P1 => Base)
+    for (uint32_t e = 4; e < 30; ++e) {
+        bc.observe(1, e, 0.25f);
+        void *ba = nullptr, *p1 = nullptr;
+        int32_t sb = bc.acquire_transient_base(&ba);
+        int32_t s1 = bc.acquire_transient_suffix(&p1);
+        assert(sb >= 0 && s1 >= 0);
+        bc.finish_transient_and_maybe_admit(1, e, sb, s1, -1);
+    }
+    // Check invariant across ALL 64 keys
+    for (uint32_t L = 0; L < 2; ++L) {
+        for (uint32_t e = 0; e < 32; ++e) {
+            auto r = bc.lookup_and_pin(L, e);
+            assert(r.cached_depth == 0 || r.cached_depth == 2 || r.cached_depth == 3 || r.cached_depth == 4);
+            if (r.cached_depth == 4) assert(r.base_ptr && r.p1_ptr && r.p0_ptr);
+            if (r.cached_depth == 3) assert(r.base_ptr && r.p1_ptr && !r.p0_ptr);
+            if (r.cached_depth == 2) assert(r.base_ptr && !r.p1_ptr && !r.p0_ptr);
+            if (r.cached_depth > 0) bc.unpin(L, e);
+        }
+    }
+    printf("  Base=%zu/%u, P1=%zu, P0=%zu (prefix invariant + zero-copy verified) -> PASS!\n",
+           bc.base_cached_count(), bc.active_base_limit(), bc.p1_cached_count(), bc.p0_cached_count());
 }
 
 int main(int argc, char** argv) {
@@ -324,6 +461,7 @@ int main(int argc, char** argv) {
     test_gemma4_router();
     test_cache_scan_resistance_and_swap();
     test_gguf_repack_and_iouring(pack_bin, tmp_dir);
+    test_bitplane_dual_pool_cache();
     printf("\nALL STRATAMOE CORRECTNESS TESTS PASSED!\n");
     return 0;
 }

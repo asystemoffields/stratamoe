@@ -1,3 +1,214 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 1a39ec1..ac93e8b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -20,6 +20,42 @@
+ #include <map>
+ #include <random>
+ #include <cinttypes>
++#ifdef __linux__
++#include <dlfcn.h>
++#endif
++
++// StrataMoE MissStop runtime hooks (resolved lazily via dlsym so builds without StrataMoE link cleanly)
++namespace {
++struct StrataSpecHooks {
++    bool  (*missstop_enabled)(void) = nullptr;
++    float (*get_miss_rate)(void) = nullptr;
++    void  (*set_survival)(const float *, int) = nullptr;
++    void  (*record_spec)(int, int) = nullptr;
++    StrataSpecHooks() {
++#ifdef __linux__
++        missstop_enabled = (bool (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_missstop_enabled");
++        get_miss_rate    = (float (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_get_miss_rate");
++        set_survival     = (void (*)(const float *, int)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_set_survival");
++        record_spec      = (void (*)(int, int)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_record_spec_stats");
++#endif
++    }
++    static const StrataSpecHooks & get() { static StrataSpecHooks h; return h; }
++};
++
++static inline float strata_exact_top1_prob(const float * logits, int n_vocab) {
++    if (!logits || n_vocab <= 0) return 1.0f;
++    float max_l = logits[0];
++    for (int v = 1; v < n_vocab; ++v) {
++        if (logits[v] > max_l) max_l = logits[v];
++    }
++    float cutoff = max_l - 20.0f;
++    double sum_e = 0.0;
++    for (int v = 0; v < n_vocab; ++v) {
++        if (logits[v] > cutoff) sum_e += (double) expf(logits[v] - max_l);
++    }
++    return (sum_e > 0.0) ? (float)(1.0 / sum_e) : 1.0f;
++}
++} // namespace
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -419,6 +455,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
+ 
++        // StrataMoE MissStop: query live EWMA cache miss rate & compute confidence thresholds
++        const auto & sh = StrataSpecHooks::get();
++        const bool  ms_on = sh.missstop_enabled && sh.missstop_enabled();
++        const float ms_mr = (ms_on && sh.get_miss_rate) ? sh.get_miss_rate() : 0.0f;
++        const float ms_tau_conf = std::clamp(0.10f + 0.55f * ms_mr, 0.15f, 0.45f);
++        const float ms_tau_surv = std::clamp(0.08f + 0.40f * ms_mr, 0.12f, 0.35f);
++        const int   n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++        std::vector<float> surv_cur(n_seq, 1.0f);
++        std::vector<std::vector<float>> surv_vec(n_seq, { 1.0f });
++        int ms_stopped_early = 0;
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
+@@ -488,6 +535,21 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                     continue;
+                 }
+ 
++                // StrataMoE MissStop: exact full-vocab top-1 softmax + cumulative survival gate vs live cache miss rate
++                if (ms_on) {
++                    const float * lg_dft = llama_get_logits_ith(ctx_dft, i_batch - 1);
++                    const float p_top1 = strata_exact_top1_prob(lg_dft, n_vocab_dft);
++                    const float next_surv = surv_cur[seq_id] * p_top1;
++                    if (p_top1 < ms_tau_conf || next_surv < ms_tau_surv) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        ms_stopped_early++;
++                        continue;
++                    }
++                    surv_cur[seq_id] = next_surv;
++                    surv_vec[seq_id].push_back(next_surv);
++                }
++
+                 common_sampler_accept(smpl, id, true);
+ 
+                 auto & dp = dparams.at(seq_id);
+@@ -532,6 +594,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                 dp.result->clear();
+             }
+         }
++
++        // Forward real cumulative survival probabilities [1.0, p0, p0*p1, ...] to StrataMoE bitplane allocator!
++        if (sh.set_survival && !surv_vec.empty()) {
++            sh.set_survival(surv_vec[0].data(), (int) surv_vec[0].size());
++        }
++        if (ms_on && sh.record_spec && !dparams.empty() && dparams[0].result) {
++            sh.record_spec((int) dparams[0].result->size(), ms_stopped_early);
++        }
+     }
+ 
+     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+@@ -866,6 +936,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
+ 
++        // StrataMoE MissStop: query live EWMA cache miss rate & compute confidence thresholds
++        const auto & sh = StrataSpecHooks::get();
++        const bool  ms_on = sh.missstop_enabled && sh.missstop_enabled();
++        const float ms_mr = (ms_on && sh.get_miss_rate) ? sh.get_miss_rate() : 0.0f;
++        const float ms_tau_conf = std::clamp(0.10f + 0.55f * ms_mr, 0.15f, 0.45f);
++        const float ms_tau_surv = std::clamp(0.08f + 0.40f * ms_mr, 0.12f, 0.35f);
++        const int   n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++        std::vector<float> surv_cur(n_seq, 1.0f);
++        std::vector<std::vector<float>> surv_vec(n_seq, { 1.0f });
++        int ms_stopped_early = 0;
++
+         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
+         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
+         // token after verify, or first generated token after prefill), matching the
+@@ -938,6 +1019,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+                     continue;
+                 }
+ 
++                if (ms_on) {
++                    const float * lg_dft = llama_get_logits_ith(ctx_dft, i_batch - 1);
++                    const float p_top1 = strata_exact_top1_prob(lg_dft, n_vocab_dft);
++                    const float next_surv = surv_cur[seq_id] * p_top1;
++                    if (p_top1 < ms_tau_conf || next_surv < ms_tau_surv) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        ms_stopped_early++;
++                        continue;
++                    }
++                    surv_cur[seq_id] = next_surv;
++                    surv_vec[seq_id].push_back(next_surv);
++                }
++
+                 common_sampler_accept(smpl, id, true);
+ 
+                 auto & dp = dparams.at(seq_id);
+@@ -978,6 +1073,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+                 dp.result->clear();
+             }
+         }
++
++        // Forward real cumulative survival probabilities [1.0, p0, p0*p1, ...] to StrataMoE bitplane allocator!
++        if (sh.set_survival && !surv_vec.empty()) {
++            sh.set_survival(surv_vec[0].data(), (int) surv_vec[0].size());
++        }
++        if (ms_on && sh.record_spec && !dparams.empty() && dparams[0].result) {
++            sh.record_spec((int) dparams[0].result->size(), ms_stopped_early);
++        }
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+@@ -2373,6 +2476,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
+ 
++        // StrataMoE MissStop: query live EWMA cache miss rate & compute confidence thresholds
++        const auto & sh = StrataSpecHooks::get();
++        const bool  ms_on = sh.missstop_enabled && sh.missstop_enabled();
++        const float ms_mr = (ms_on && sh.get_miss_rate) ? sh.get_miss_rate() : 0.0f;
++        const float ms_tau_conf = std::clamp(0.10f + 0.55f * ms_mr, 0.15f, 0.45f);
++        const float ms_tau_surv = std::clamp(0.08f + 0.40f * ms_mr, 0.12f, 0.35f);
++        const int   n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++        std::vector<float> surv_cur(n_seq, 1.0f);
++        std::vector<std::vector<float>> surv_vec(n_seq, { 1.0f });
++        int ms_stopped_early = 0;
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
+@@ -2466,6 +2580,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     continue;
+                 }
+ 
++                // StrataMoE MissStop: exact full-vocab top-1 softmax + cumulative survival gate vs live cache miss rate
++                if (ms_on) {
++                    const float * lg_dft = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
++                    const float p_top1 = strata_exact_top1_prob(lg_dft, n_vocab_dft);
++                    const float next_surv = surv_cur[seq_id] * p_top1;
++                    if (p_top1 < ms_tau_conf || next_surv < ms_tau_surv) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
++                        ms_stopped_early++;
++                        continue;
++                    }
++                    surv_cur[seq_id] = next_surv;
++                    surv_vec[seq_id].push_back(next_surv);
++                }
++
+                 common_sampler_accept(smpl, id, true);
+ 
+                 auto & dp = dparams.at(seq_id);
+@@ -2528,6 +2657,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 dp.result->clear();
+             }
+         }
++
++        // Forward real cumulative survival probabilities [1.0, p0, p0*p1, ...] to StrataMoE bitplane allocator!
++        if (sh.set_survival && !surv_vec.empty()) {
++            sh.set_survival(surv_vec[0].data(), (int) surv_vec[0].size());
++        }
++        if (ms_on && sh.record_spec && !dparams.empty() && dparams[0].result) {
++            sh.record_spec((int) dparams[0].result->size(), ms_stopped_early);
++        }
+     }
+ 
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
 index 24f11e8..ce27005 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
@@ -83,25 +294,27 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..058d4e3
+index 0000000..332bd93
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,1398 @@
-+// StrataMoE Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
+@@ -0,0 +1,1837 @@
++// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
-+// Drop-in ggml-cpu extra_buffer_type that virtualizes routed MoE expert tensors
-+// (*.ffn_{gate_up,gate,up,down}_exps.weight) over a 4 KiB-aligned .stmoe NVMe pack:
++// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
++//   - .stmoe v1: 4 KiB-aligned Q4_0 Tier-H + Q2_S Tier-L shadow (StrataCache)
++//   - .stmoe v2: Progressive 3-Plane Exact-Lossless MSB-Q4_0 ([Base(2b) | P1(1b) | P0(1b)], 0% disk dup!)
++//                + Dual-Pool Suffix-First Gated-CRF BitplaneCache + io_uring scatter-gather READV
++//
++// Key Capabilities:
 +//   - 0 bytes of mmap page-cache pollution (strict O_DIRECT + Linux io_uring)
 +//   - Resident Spine stays in CPU_REPACK RAM (~1.5 GiB for Gemma 4 26B A4B)
-+//   - Unified zero-copy slab-swap StrataCache with global non-uniform per-layer quotas
-+//   - Elastic OS Memory Governor (/proc/meminfo -> madvise(MADV_DONTNEED))
-+//   - Smart HOBBIT mixed-precision: hot/promotable experts fetch Q4_0; cold tail misses fetch Q2_S (2.5 bpw)
-+//   - Conservative beta-threshold cold-tail skipping (turbo mode)
-+//   - 4-row-unrolled AVX2/FMA Q4_0 & Q2_S GEMV + B=4 batched GEMM kernels
-+//   - Parallel Dense-MLP I/O overlap (kicks io_uring DMA before Gemma 4's Shared MLP runs!)
-+//   - Zero-reread Layer-Streaming Sequential Prefill: caches down_proj slices in 136 MiB RAM during
-+//     gate_up pass so down_exps reads 0 bytes from NVMe (cuts long-prompt I/O in half!), and uses
-+//     cache-backed decode path for short/medium prompts (<=56 unique experts) to warm StrataCache!
++//   - Suffix-First Elastic OS Memory Governor (/proc/meminfo -> madvise(MADV_DONTNEED))
++//   - Parallel Shared-MLP DMA overlap for BOTH M=1 decode AND M=2..8 MTP speculative verification!
++//   - Survival-weighted bitplane allocation (p_t * g_{t,e}) driven by MissStop confidence gating
++//   - Logit-margin BitAudit exactness rollback (certifies ~100% Top-1 fidelity at Avg 2.5-3.0b speed)
++//   - Sign-free 4-row-unrolled AVX2/FMA GEMV & Batched B=4 GEMM kernels for b=2, b=3, and lossless b=4
++//   - Zero-reread Layer-Streaming Sequential Prefill (with CLIQ0001 inverse LBA map & prefill-to-cache warming)
++//   - Optional routing trace recorder (STRATAMOE_TRACE_OUT) for offline co-activation clique optimization
 +
 +#define GGML_COMMON_DECL_CPP
 +#include "stratamoe.h"
@@ -113,6 +326,8 @@ index 0000000..058d4e3
 +#include "ggml-impl.h"
 +#include "traits.h"
 +
++#include "../../../../include/bitplane_cache.hpp"
++#include "../../../../include/bitplane_kernels.hpp"
 +#include "../../../../include/expert_cache.hpp"
 +#include "../../../../include/io_uring_engine.hpp"
 +#include "../../../../include/quant_kernels.hpp"
@@ -145,12 +360,18 @@ index 0000000..058d4e3
 +};
 +
 +struct StrataModeCfg {
-+    enum Mode { EXACT = 0, HOBBIT = 1, TURBO = 2 } mode = EXACT;
-+    int   cache_mb_override = -1; // -1 = auto from MemAvailable
++    enum Mode { EXACT = 0, HOBBIT = 1, TURBO = 2, BITAUDIT = 3, ADAPTIVE = 4 } mode = EXACT;
++    int   cache_mb_override = -1; // -1 = auto from MemAvailable (capped at 32% physical RAM)
 +    int   os_reserve_mb     = 900;
 +    float hobbit_tau        = 0.13f;
 +    float turbo_beta        = 0.28f;
 +    int   turbo_min_active  = 5;
++    float audit_tau         = 1.20f; // BitAudit logit-margin threshold z_(1) - z_(2)
++    float bp4_thresh        = 0.22f; // Survival-weighted energy threshold for b=4
++    float bp3_thresh        = 0.135f;// Survival-weighted energy threshold for b=3 (16.78 dB)
++    float base_ratio        = -1.0f; // -1 = auto (0.556 exact, 0.72 bitaudit/adaptive)
++    int   mtp_reserve_mb    = 0;     // Extra RAM reserved upfront when MTP drafter loads after target warmup
++    bool  missstop_enabled  = true;
 +    bool  print_stats       = false;
 +};
 +
@@ -160,25 +381,15 @@ index 0000000..058d4e3
 +    if (!dot2) return false;
 +    int layer = atoi(name + 4);
 +    const char * suf = dot2 + 1;
-+    if (strcmp(suf, "ffn_gate_up_exps.weight") == 0) {
-+        out_layer = layer; out_role = ROLE_GATE_UP; return true;
-+    }
-+    if (strcmp(suf, "ffn_gate_exps.weight") == 0) {
-+        out_layer = layer; out_role = ROLE_GATE; return true;
-+    }
-+    if (strcmp(suf, "ffn_up_exps.weight") == 0) {
-+        out_layer = layer; out_role = ROLE_UP; return true;
-+    }
-+    if (strcmp(suf, "ffn_down_exps.weight") == 0) {
-+        out_layer = layer; out_role = ROLE_DOWN; return true;
-+    }
++    if (strcmp(suf, "ffn_gate_up_exps.weight") == 0) { out_layer = layer; out_role = ROLE_GATE_UP; return true; }
++    if (strcmp(suf, "ffn_gate_exps.weight")    == 0) { out_layer = layer; out_role = ROLE_GATE;    return true; }
++    if (strcmp(suf, "ffn_up_exps.weight")      == 0) { out_layer = layer; out_role = ROLE_UP;      return true; }
++    if (strcmp(suf, "ffn_down_exps.weight")    == 0) { out_layer = layer; out_role = ROLE_DOWN;    return true; }
 +    return false;
 +}
 +
 +// ============================================================================
-+// Sign-Free 4-Row-Unrolled AVX2/FMA Q4_0 x GGML block_q8_0 GEMV
-+// Uses algebraic identity: sum((u4 - 8) * qx) = sum(u4 * qx) - 8 * sum(qx)
-+// Eliminates sub_epi8 + 2x sign_epi8 (12 AVX2 ops/block!) AND reuses qx 4x across rows!
++// Sign-Free 4-Row-Unrolled AVX2/FMA Q4_0 & Q2_S GEMV + B=4 GEMM (v1 packs)
 +// ============================================================================
 +static inline void precompute_ggml_q8_sums(const block_q8_0 * __restrict__ x,
 +                                           float * __restrict__ sums,
@@ -201,16 +412,13 @@ index 0000000..058d4e3
 +    const int nb = K >> 5;
 +    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
 +    const __m256i ones16  = _mm256_set1_epi16(1);
-+
 +    const BlockQ4_0 * w0 = (const BlockQ4_0 *)(wbase + 0 * row_stride);
 +    const BlockQ4_0 * w1 = (const BlockQ4_0 *)(wbase + 1 * row_stride);
 +    const BlockQ4_0 * w2 = (const BlockQ4_0 *)(wbase + 2 * row_stride);
 +    const BlockQ4_0 * w3 = (const BlockQ4_0 *)(wbase + 3 * row_stride);
 +
-+    __m256 acc0 = _mm256_setzero_ps();
-+    __m256 acc1 = _mm256_setzero_ps();
-+    __m256 acc2 = _mm256_setzero_ps();
-+    __m256 acc3 = _mm256_setzero_ps();
++    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
++    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
 +    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 +
 +    for (int b = 0; b < nb; ++b) {
@@ -226,24 +434,11 @@ index 0000000..058d4e3
 +            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u4, qx), ones16);
 +            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd), _mm256_cvtepi32_ps(p32), acc);
 +        };
-+        row_fma(w0[b], acc0, m0);
-+        row_fma(w1[b], acc1, m1);
-+        row_fma(w2[b], acc2, m2);
-+        row_fma(w3[b], acc3, m3);
++        row_fma(w0[b], acc0, m0); row_fma(w1[b], acc1, m1);
++        row_fma(w2[b], acc2, m2); row_fma(w3[b], acc3, m3);
 +    }
-+
-+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
-+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(acc1), _mm256_extractf128_ps(acc1, 1));
-+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(acc2), _mm256_extractf128_ps(acc2, 1));
-+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(acc3), _mm256_extractf128_ps(acc3, 1));
-+    __m128 res = _mm_hadd_ps(_mm_hadd_ps(s0, s1), _mm_hadd_ps(s2, s3));
-+    res = _mm_add_ps(res, _mm_set_ps(m3, m2, m1, m0));
-+    _mm_storeu_ps(out4, res);
++    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 +}
-+
-+// ============================================================================
-+// Basis-matched 4-Row-Unrolled Q2_S x GGML block_q8_0 AVX2 GEMV
-+// ============================================================================
 +
 +static inline void dot4_q2_s_ggml_q8_0_avx2(const uint8_t * __restrict__ wbase,
 +                                            size_t row_stride,
@@ -254,7 +449,6 @@ index 0000000..058d4e3
 +    const int nb64 = K >> 6;
 +    const __m256i mask2  = _mm256_set1_epi8(0x03);
 +    const __m256i ones16 = _mm256_set1_epi16(1);
-+
 +    const BlockQ2_S * w0 = (const BlockQ2_S *)(wbase + 0 * row_stride);
 +    const BlockQ2_S * w1 = (const BlockQ2_S *)(wbase + 1 * row_stride);
 +    const BlockQ2_S * w2 = (const BlockQ2_S *)(wbase + 2 * row_stride);
@@ -268,8 +462,7 @@ index 0000000..058d4e3
 +        const block_q8_0 & x0 = x[2 * b];
 +        const block_q8_0 & x1 = x[2 * b + 1];
 +        float xs = x_sums[2 * b] + x_sums[2 * b + 1];
-+        float xd0 = _cvtsh_ss(x0.d);
-+        float xd1 = _cvtsh_ss(x1.d);
++        float xd0 = _cvtsh_ss(x0.d), xd1 = _cvtsh_ss(x1.d);
 +        __m256i qx0 = _mm256_loadu_si256((const __m256i *) x0.qs);
 +        __m256i qx1 = _mm256_loadu_si256((const __m256i *) x1.qs);
 +
@@ -284,19 +477,10 @@ index 0000000..058d4e3
 +            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd0), _mm256_cvtepi32_ps(p0), acc);
 +            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd1), _mm256_cvtepi32_ps(p1), acc);
 +        };
-+        row_fma(w0[b], acc0, m0);
-+        row_fma(w1[b], acc1, m1);
-+        row_fma(w2[b], acc2, m2);
-+        row_fma(w3[b], acc3, m3);
++        row_fma(w0[b], acc0, m0); row_fma(w1[b], acc1, m1);
++        row_fma(w2[b], acc2, m2); row_fma(w3[b], acc3, m3);
 +    }
-+
-+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
-+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(acc1), _mm256_extractf128_ps(acc1, 1));
-+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(acc2), _mm256_extractf128_ps(acc2, 1));
-+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(acc3), _mm256_extractf128_ps(acc3, 1));
-+    __m128 res = _mm_hadd_ps(_mm_hadd_ps(s0, s1), _mm_hadd_ps(s2, s3));
-+    res = _mm_add_ps(res, _mm_set_ps(m3, m2, m1, m0));
-+    _mm_storeu_ps(out4, res);
++    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 +}
 +
 +static inline float dot_q2_s_ggml_q8_0_avx2(const BlockQ2_S * __restrict__ w,
@@ -324,7 +508,6 @@ index 0000000..058d4e3
 +    return hsum256_ps(acc) + m_acc;
 +}
 +
-+// Sign-free batched B=4 Q4_0 x GGML block_q8_0 AVX2 GEMM (accelerates prefill & speculative verify!)
 +static inline void dot_q4_0_ggml_q8_0_batch4_avx2(const BlockQ4_0 * __restrict__ w,
 +                                                  const block_q8_0 * const * __restrict__ xs,
 +                                                  const float * const * __restrict__ xsums,
@@ -333,10 +516,8 @@ index 0000000..058d4e3
 +    const int nb = K >> 5;
 +    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
 +    const __m256i ones16  = _mm256_set1_epi16(1);
-+    __m256 acc0 = _mm256_setzero_ps();
-+    __m256 acc1 = _mm256_setzero_ps();
-+    __m256 acc2 = _mm256_setzero_ps();
-+    __m256 acc3 = _mm256_setzero_ps();
++    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
++    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
 +    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 +
 +    for (int b = 0; b < nb; ++b) {
@@ -351,26 +532,19 @@ index 0000000..058d4e3
 +            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u4, qx), ones16);
 +            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * _cvtsh_ss(xb.d)), _mm256_cvtepi32_ps(p32), acc);
 +        };
-+        step(xs[0][b], xsums[0][b], acc0, m0);
-+        step(xs[1][b], xsums[1][b], acc1, m1);
-+        step(xs[2][b], xsums[2][b], acc2, m2);
-+        step(xs[3][b], xsums[3][b], acc3, m3);
++        step(xs[0][b], xsums[0][b], acc0, m0); step(xs[1][b], xsums[1][b], acc1, m1);
++        step(xs[2][b], xsums[2][b], acc2, m2); step(xs[3][b], xsums[3][b], acc3, m3);
 +    }
-+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
-+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(acc1), _mm256_extractf128_ps(acc1, 1));
-+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(acc2), _mm256_extractf128_ps(acc2, 1));
-+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(acc3), _mm256_extractf128_ps(acc3, 1));
-+    __m128 res = _mm_hadd_ps(_mm_hadd_ps(s0, s1), _mm_hadd_ps(s2, s3));
-+    _mm_storeu_ps(out, _mm_add_ps(res, _mm_set_ps(m3, m2, m1, m0)));
++    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out);
 +}
 +
 +// ============================================================================
-+// Global StrataRuntime
++// Global StrataRuntime (unified v1 + v2 progressive bitplane engine)
 +// ============================================================================
 +class StrataRuntime {
 +public:
-+    static constexpr uint32_t MAX_DECODE_UNIQUE = 56; // Prompts up to ~35-50 tokens use cache-warming PATH A!
-+    static constexpr uint32_t TRANSIENT_SLABS   = 64;
++    static constexpr uint32_t MAX_DECODE_UNIQUE  = 56;
++    static constexpr uint32_t TRANSIENT_SLABS    = 64;
 +    static constexpr uint32_t PREFILL_CHUNK_EXPS = 4;
 +
 +    static StrataRuntime & instance() {
@@ -379,8 +553,37 @@ index 0000000..058d4e3
 +    }
 +
 +    bool enabled() const { return enabled_; }
++    bool is_v2()   const { return is_v2_; }
 +    const StmoeHeader & header() const { return hdr_; }
-+    const StrataModeCfg & cfg() const { return cfg_; }
++    const StrataModeCfg & cfg()  const { return cfg_; }
++
++    // --- MissStop & BitAudit public control hooks ---
++    bool missstop_enabled() const { return enabled_ && cfg_.missstop_enabled; }
++    float ewma_miss_rate() const {
++        if (!cache_ready_) return 0.35f;
++        return is_v2_ ? bp_cache_.ewma_miss_rate() : v1_ewma_miss_;
++    }
++    void set_survival(const float * probs, int n_tokens) {
++        n_surv_ = std::clamp(n_tokens, 0, 16);
++        for (int i = 0; i < n_surv_; ++i) surv_probs_[i] = std::clamp(probs[i], 0.0f, 1.0f);
++    }
++    void record_spec_stats(int n_drafted, int n_stopped_early) {
++        stat_spec_drafted_ += (uint64_t)std::max(0, n_drafted);
++        stat_spec_stopped_ += (uint64_t)std::max(0, n_stopped_early);
++        stat_spec_calls_++;
++    }
++
++    bool  bitaudit_enabled() const { return enabled_ && is_v2_ && (cfg_.mode == StrataModeCfg::BITAUDIT); }
++    float bitaudit_tau()     const { return cfg_.audit_tau; }
++    void  begin_batch(bool force_exact4) {
++        force_exact4_    = force_exact4;
++        batch_used_sub4_ = false;
++    }
++    bool  batch_used_sub4() const { return batch_used_sub4_; }
++    void  record_audit(bool rolled_back) {
++        stat_audit_checks_++;
++        if (rolled_back) stat_audit_rollbacks_++;
++    }
 +
 +    void ensure_cache_initialized() {
 +        if (cache_ready_) return;
@@ -390,22 +593,33 @@ index 0000000..058d4e3
 +        HostMemStatus m = query_host_memory();
 +        int cache_mb = cfg_.cache_mb_override;
 +        if (cache_mb < 0) {
-+            // Reserve os_reserve_mb + 200 MiB transient DMA + 140 MiB prefill down-buffer safety,
-+            // and cap auto-cache at 32% of physical RAM (~2.3 GiB on 8 GB hosts) so desktop apps
-+            // and background services never face OOM or swap storms.
-+            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - 340;
-+            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 32ULL / 100ULL) : avail_for_cache;
++            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - 340;
++            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 32ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb : avail_for_cache;
 +            avail_for_cache = std::min(avail_for_cache, phys_cap_mb);
 +            if (avail_for_cache < 128) avail_for_cache = 128;
 +            int64_t max_model_mb = (int64_t)(hdr_.tier_h_total_bytes / 1048576ULL) + 16;
 +            cache_mb = (int) std::min(avail_for_cache, max_model_mb);
 +        }
 +
-+        uint32_t cache_slots = (uint32_t)(((uint64_t) cache_mb * 1048576ULL) / hdr_.tier_h_record_bytes);
-+        if (!cache_.init(hdr_.n_layers, hdr_.n_experts, (size_t) hdr_.tier_h_record_bytes,
-+                         cache_slots, TRANSIENT_SLABS, (uint64_t) cfg_.os_reserve_mb)) {
-+            fprintf(stderr, "[StrataMoE] FATAL: failed to initialize StrataCache (%d MiB)\n", cache_mb);
-+            abort();
++        if (is_v2_) {
++            float br = cfg_.base_ratio;
++            if (br < 0.0f) {
++                br = (cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.72f;
++            }
++            if (!bp_cache_.init(hdr_.n_layers, hdr_.n_experts,
++                                (size_t) v2_base_bytes(hdr_), (size_t) v2_plane_bytes(hdr_),
++                                (uint32_t) cache_mb, br, TRANSIENT_SLABS, (uint64_t) cfg_.os_reserve_mb,
++                                /*exact_coupled=*/(cfg_.mode == StrataModeCfg::EXACT))) {
++                fprintf(stderr, "[StrataMoE] FATAL: failed to initialize v2 BitplaneCache (%d MiB)\n", cache_mb);
++                abort();
++            }
++        } else {
++            uint32_t cache_slots = (uint32_t)(((uint64_t) cache_mb * 1048576ULL) / hdr_.tier_h_record_bytes);
++            if (!cache_.init(hdr_.n_layers, hdr_.n_experts, (size_t) hdr_.tier_h_record_bytes,
++                             cache_slots, TRANSIENT_SLABS, (uint64_t) cfg_.os_reserve_mb)) {
++                fprintf(stderr, "[StrataMoE] FATAL: failed to initialize StrataCache (%d MiB)\n", cache_mb);
++                abort();
++            }
 +        }
 +
 +        prefill_chunk_bytes_ = (size_t) PREFILL_CHUNK_EXPS * (size_t) hdr_.tier_h_record_bytes;
@@ -415,8 +629,16 @@ index 0000000..058d4e3
 +            abort();
 +        }
 +
-+        // Reusable 1-layer down_proj stash (128 * 1.06 MiB = 136 MiB for Gemma 4) -> 0 bytes NVMe I/O on ROLE_DOWN!
-+        prefill_down_bytes_ = (size_t) hdr_.n_experts * (size_t) hdr_.tier_h_down_bytes;
++        // Reusable 1-layer down_proj stash (~136 MiB for Gemma 4) -> 0 bytes NVMe I/O on ROLE_DOWN!
++        if (is_v2_) {
++            size_t dn_blks = (size_t) v2_n_blocks_down(hdr_);
++            v2_dn_base_sz_  = dn_blks * sizeof(BlockBase2);
++            v2_dn_plane_sz_ = dn_blks * sizeof(uint32_t);
++            v2_dn_rec_sz_   = v2_dn_base_sz_ + 2 * v2_dn_plane_sz_;
++            prefill_down_bytes_ = (size_t) hdr_.n_experts * v2_dn_rec_sz_;
++        } else {
++            prefill_down_bytes_ = (size_t) hdr_.n_experts * (size_t) hdr_.tier_h_down_bytes;
++        }
 +        prefill_down_buf_ = (uint8_t *) mmap(nullptr, prefill_down_bytes_, PROT_READ | PROT_WRITE,
 +                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +        if (prefill_down_buf_ == MAP_FAILED) prefill_down_buf_ = nullptr;
@@ -425,57 +647,99 @@ index 0000000..058d4e3
 +        layer_probs_.assign(hdr_.n_layers, {});
 +        cache_ready_ = true;
 +
-+        const char * mode_str = cfg_.mode == StrataModeCfg::EXACT ? "exact"
-+                              : cfg_.mode == StrataModeCfg::HOBBIT ? "hobbit" : "turbo";
-+        fprintf(stderr,
-+                "[StrataMoE] Ready: mode=%s | cache=%u slots (%.0f MiB / %.1f%% of %u experts) | "
-+                "OS reserve=%d MiB (MemAvail=%lu MiB) | Q2_S shadow=%s\n",
-+                mode_str, cache_slots,
-+                cache_slots * hdr_.tier_h_record_bytes / 1048576.0,
-+                100.0 * cache_slots / (hdr_.n_layers * hdr_.n_experts),
-+                hdr_.n_layers * hdr_.n_experts,
-+                cfg_.os_reserve_mb, (unsigned long) m.mem_avail_mib,
-+                (hdr_.flags & FLAG_HAS_Q2_SHADOW) ? "yes" : "no");
++        const char * mode_str =
++            cfg_.mode == StrataModeCfg::EXACT    ? "exact"    :
++            cfg_.mode == StrataModeCfg::BITAUDIT ? "bitaudit" :
++            cfg_.mode == StrataModeCfg::ADAPTIVE ? "adaptive" :
++            cfg_.mode == StrataModeCfg::HOBBIT   ? "hobbit"   : "turbo";
++        if (is_v2_) {
++            fprintf(stderr,
++                    "[StrataMoE v2] Ready: mode=%s | PoolA=%u Base (%.0f MiB / %.1f%%) + PoolB=%u Suffix (%.0f MiB) | "
++                    "OS reserve=%d MiB (MemAvail=%lu MiB) | MissStop=%s%s\n",
++                    mode_str,
++                    bp_cache_.active_base_limit(),
++                    bp_cache_.active_base_limit() * v2_base_bytes(hdr_) / 1048576.0,
++                    100.0 * bp_cache_.active_base_limit() / (hdr_.n_layers * hdr_.n_experts),
++                    bp_cache_.active_suffix_limit(),
++                    bp_cache_.active_suffix_limit() * v2_plane_bytes(hdr_) / 1048576.0,
++                    cfg_.os_reserve_mb, (unsigned long) m.mem_avail_mib,
++                    cfg_.missstop_enabled ? "on" : "off",
++                    (hdr_.flags & FLAG_CLIQUE_ORDERED) ? " | CLIQ0001" : "");
++        } else {
++            fprintf(stderr,
++                    "[StrataMoE] Ready: mode=%s | cache=%u slots (%.0f MiB / %.1f%% of %u experts) | "
++                    "OS reserve=%d MiB (MemAvail=%lu MiB) | Q2_S shadow=%s\n",
++                    mode_str, cache_.active_limit(),
++                    cache_.active_limit() * hdr_.tier_h_record_bytes / 1048576.0,
++                    100.0 * cache_.active_limit() / (hdr_.n_layers * hdr_.n_experts),
++                    hdr_.n_layers * hdr_.n_experts,
++                    cfg_.os_reserve_mb, (unsigned long) m.mem_avail_mib,
++                    (hdr_.flags & FLAG_HAS_Q2_SHADOW) ? "yes" : "no");
++        }
 +    }
 +
-+    void record_layer_probs(int layer, const float * probs, int n_used) {
++    void record_layer_probs(int layer, const float * probs, int n_used, int n_tokens) {
 +        if (!cache_ready_ || layer < 0 || layer >= (int) hdr_.n_layers) return;
-+        layer_probs_[layer].assign(probs, probs + n_used);
++        layer_probs_[layer].assign(probs, probs + (size_t)n_used * n_tokens);
 +    }
 +
 +    struct ActiveExpert {
 +        int32_t expert_id  = -1;
++        // v1 fields
 +        int32_t slab_id    = -1;
 +        void *  buf        = nullptr;
 +        bool    from_cache = false;
 +        bool    is_tier_l  = false;
-+        bool    skipped    = false;
-+        bool    ready      = false;
-+        float   prob       = 0.0f;
++        // v2 bitplane fields
++        int32_t bp_base_slab = -1;
++        int32_t bp_p1_slab   = -1;
++        int32_t bp_p0_slab   = -1;
++        bool    bp_pinned    = false;
++        void *  base_ptr     = nullptr;
++        void *  p1_ptr       = nullptr;
++        void *  p0_ptr       = nullptr;
++        uint8_t run_depth    = 4; // 2, 3, or 4
++        // common
++        bool    skipped      = false;
++        bool    ready        = false;
++        float   prob         = 0.0f;
 +    };
 +
-+    void prefetch_layer_decode(int layer, const int32_t * ids, const float * logits, int n_used, int n_expert) {
++    // Multi-token prefetch (M=1..8): overlaps io_uring DMA with Gemma 4's dense Shared MLP!
++    void prefetch_layer_decode(int layer, const int32_t * ids_base, size_t ids_nb1,
++                               const float * logits_base, size_t logits_nb1,
++                               int n_used, int n_expert, int n_tokens) {
 +        ensure_cache_initialized();
 +        if (layer < 0 || layer >= (int) hdr_.n_layers) return;
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
-+        std::vector<float> probs(n_used, 1.0f / (float) n_used);
-+        if (logits && n_expert > 0) {
-+            float max_l = logits[0];
-+            for (int e = 1; e < n_expert; ++e) if (logits[e] > max_l) max_l = logits[e];
-+            float sum_all = 0.0f;
-+            for (int e = 0; e < n_expert; ++e) sum_all += expf(logits[e] - max_l);
-+            float top_sum = 0.0f;
-+            for (int k = 0; k < n_used; ++k) {
-+                int e = ids[k];
-+                probs[k] = (e >= 0 && e < n_expert) ? (expf(logits[e] - max_l) / sum_all) : 0.0f;
-+                top_sum += probs[k];
++        std::vector<int32_t> flat_ids((size_t)n_tokens * n_used);
++        std::vector<float> flat_probs((size_t)n_tokens * n_used, 1.0f / (float)std::max(1, n_used));
++        for (int t = 0; t < n_tokens; ++t) {
++            const int32_t * row_ids = (const int32_t *)((const char *)ids_base + (size_t)t * ids_nb1);
++            for (int k = 0; k < n_used; ++k) flat_ids[t * n_used + k] = row_ids[k];
++
++            if (logits_base && n_expert > 0) {
++                const float * lg = (const float *)((const char *)logits_base + (size_t)t * logits_nb1);
++                float max_l = lg[0];
++                for (int e = 1; e < n_expert; ++e) if (lg[e] > max_l) max_l = lg[e];
++                float sum_all = 0.0f;
++                for (int e = 0; e < n_expert; ++e) sum_all += expf(lg[e] - max_l);
++                float top_sum = 0.0f;
++                for (int k = 0; k < n_used; ++k) {
++                    int e = row_ids[k];
++                    float p = (e >= 0 && e < n_expert) ? (expf(lg[e] - max_l) / sum_all) : 0.0f;
++                    flat_probs[t * n_used + k] = p;
++                    top_sum += p;
++                }
++                if (top_sum > 0.0f) {
++                    for (int k = 0; k < n_used; ++k) flat_probs[t * n_used + k] /= top_sum;
++                }
 +            }
-+            if (top_sum > 0.0f) for (int k = 0; k < n_used; ++k) probs[k] /= top_sum;
-+            layer_probs_[layer] = probs;
 +        }
-+        start_layer_decode(layer, ids, probs.data(), n_used, 1);
++        layer_probs_[layer] = flat_probs;
++        start_layer_decode(layer, flat_ids.data(), flat_probs.data(), n_used, n_tokens);
 +    }
 +
 +    void start_layer_decode(int layer, const int32_t * ids, const float * probs_opt, int n_used, int n_tokens) {
@@ -483,113 +747,241 @@ index 0000000..058d4e3
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
-+        if (layer == 0 && n_tokens == 1) {
++        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
++        if (layer == 0 && is_decode_like) {
 +            auto now = std::chrono::steady_clock::now();
-+            if (token_step_ > 0) {
++            if (decode_batches_ > 0) {
 +                double dt = std::chrono::duration<double, std::milli>(now - last_step_tp_).count();
 +                if (dt > 0.0 && dt < 10000.0) {
 +                    stat_wall_ms_ += dt;
-+                    stat_wall_steps_++;
++                    stat_wall_toks_ += (uint64_t)last_batch_ntok_;
 +                }
 +            }
 +            last_step_tp_ = now;
-+            token_step_++;
-+            cache_.begin_step(token_step_);
++            last_batch_ntok_ = n_tokens;
++            decode_batches_++;
++            token_step_ += (uint64_t)n_tokens;
++            if (is_v2_) bp_cache_.begin_step(token_step_);
++            else        cache_.begin_step(token_step_);
++        }
++
++        // Optional routing trace recording for offline CLIQ0001 clique ordering!
++        if (trace_fp_ && is_decode_like) {
++            for (int t = 0; t < n_tokens; ++t) {
++                uint16_t hdr_rec[2] = { (uint16_t)layer, (uint16_t)n_used };
++                fwrite(hdr_rec, sizeof(uint16_t), 2, trace_fp_);
++                fwrite(ids + t * n_used, sizeof(int32_t), (size_t)n_used, trace_fp_);
++            }
 +        }
 +
 +        active_layer_ = layer;
 +        active_exps_.clear();
 +        active_map_.assign(hdr_.n_experts, -1);
 +
-+        uniq_tmp_.clear();
-+        seen_tmp_.assign(hdr_.n_experts, 0);
++        struct UniqInfo {
++            int32_t e;
++            float   max_prob;
++            float   surv_energy;
++            int     min_rank;
++            bool    touched_tok0;
++        };
++        uniq_v2_.clear();
++        seen_idx_.assign(hdr_.n_experts, -1);
 +        const auto & saved_probs = layer_probs_[layer];
 +
 +        for (int t = 0; t < n_tokens; ++t) {
++            float st = (is_decode_like && t < n_surv_) ? surv_probs_[t] : 1.0f;
++            if (t == 0) st = 1.0f;
 +            for (int k = 0; k < n_used; ++k) {
 +                int32_t e = ids[t * n_used + k];
 +                if (e < 0 || e >= (int32_t) hdr_.n_experts) continue;
-+                float p = (n_tokens == 1 && probs_opt) ? probs_opt[k]
-+                        : (n_tokens == 1 && k < (int) saved_probs.size()) ? saved_probs[k]
-+                        : (1.0f / (float) std::max(1, n_used));
-+                if (!seen_tmp_[e]) {
-+                    seen_tmp_[e] = 1;
-+                    uniq_tmp_.emplace_back(e, p);
++                float p = probs_opt ? probs_opt[t * n_used + k]
++                        : ((t * n_used + k) < (int)saved_probs.size()) ? saved_probs[t * n_used + k]
++                        : (1.0f / (float)std::max(1, n_used));
++                float en = st * p;
++                int32_t pos = seen_idx_[e];
++                if (pos < 0) {
++                    seen_idx_[e] = (int32_t)uniq_v2_.size();
++                    uniq_v2_.push_back({e, p, en, k, t == 0});
++                } else {
++                    auto & u = uniq_v2_[pos];
++                    if (p > u.max_prob) u.max_prob = p;
++                    if (en > u.surv_energy) u.surv_energy = en;
++                    if (k < u.min_rank) u.min_rank = k;
++                    if (t == 0) u.touched_tok0 = true;
 +                }
 +            }
 +        }
-+        if (n_tokens == 1) {
-+            std::sort(uniq_tmp_.begin(), uniq_tmp_.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
++        if (is_decode_like) {
++            std::sort(uniq_v2_.begin(), uniq_v2_.end(),
++                      [](const auto & a, const auto & b) { return a.surv_energy > b.surv_energy; });
 +        }
 +
-+        float top1_p = uniq_tmp_.empty() ? 0.25f : uniq_tmp_[0].second;
-+        int active_kept = 0;
 +        io_reqs_tmp_.clear();
 +
-+        for (size_t rank = 0; rank < uniq_tmp_.size(); ++rank) {
-+            int32_t e = uniq_tmp_[rank].first;
-+            float   p = uniq_tmp_[rank].second;
-+            cache_.observe((uint32_t) layer, (uint32_t) e, p);
++        if (is_v2_) {
++            // ================================================================
++            // v2 PROGRESSIVE 3-PLANE MSB-Q4_0 + DUAL-POOL SUFFIX-FIRST CACHE
++            // ================================================================
++            const uint32_t base_b  = (uint32_t)v2_base_bytes(hdr_);
++            const uint32_t plane_b = (uint32_t)v2_plane_bytes(hdr_);
++            float top1_p = uniq_v2_.empty() ? 0.25f : uniq_v2_[0].surv_energy;
++            int active_kept = 0;
 +
-+            ActiveExpert ae;
-+            ae.expert_id = e;
-+            ae.prob = p;
++            for (size_t rank = 0; rank < uniq_v2_.size(); ++rank) {
++                const auto & u = uniq_v2_[rank];
++                bp_cache_.observe((uint32_t)layer, (uint32_t)u.e, u.surv_energy);
 +
-+            void * cptr = nullptr;
-+            bool is_l = false;
-+            int32_t csid = cache_.lookup_and_pin((uint32_t) layer, (uint32_t) e, &cptr, &is_l);
-+            if (csid >= 0) {
-+                ae.slab_id = csid;
-+                ae.buf = cptr;
-+                ae.from_cache = true;
-+                ae.is_tier_l = is_l;
-+                ae.ready = true;
-+                active_kept++;
-+            } else if (cfg_.mode == StrataModeCfg::TURBO && n_tokens == 1 &&
-+                       active_kept >= cfg_.turbo_min_active && p < cfg_.turbo_beta * top1_p) {
-+                ae.skipped = true;
-+                ae.ready = true;
-+                stat_skipped_++;
-+            } else {
-+                // SMART HOBBIT ADMISSION POLICY:
-+                // Only fetch Tier-L Q2_S for genuinely cold tail experts (when cache is full
-+                // AND expert is NOT a hot promotable candidate!). Hot experts always fetch Q4_0
-+                // once so they get admitted to StrataCache and serve future tokens at full Q4_0!
-+                bool cache_wants_q4 = cache_.is_hot_candidate((uint32_t) layer, (uint32_t) e);
-+                bool fetch_q2 = (cfg_.mode != StrataModeCfg::EXACT) &&
-+                                (hdr_.flags & FLAG_HAS_Q2_SHADOW) &&
-+                                (n_tokens == 1) &&
-+                                (rank >= 2) &&
-+                                (p < cfg_.hobbit_tau) &&
-+                                !cache_wants_q4;
-+                void * tbuf = nullptr;
-+                int32_t tsid = cache_.acquire_transient_slab(&tbuf);
-+                if (tsid < 0) {
-+                    fprintf(stderr, "[StrataMoE] Transient slab pool exhausted!\n");
-+                    abort();
++                ActiveExpert ae;
++                ae.expert_id = u.e;
++                ae.prob      = u.surv_energy;
++
++                auto lr = bp_cache_.lookup_and_pin((uint32_t)layer, (uint32_t)u.e);
++                ae.bp_pinned = (lr.cached_depth > 0);
++                ae.base_ptr  = lr.base_ptr;
++                ae.p1_ptr    = lr.p1_ptr;
++                ae.p0_ptr    = lr.p0_ptr;
++
++                // Optional turbo tail-skip (only in explicit TURBO mode!)
++                if (lr.cached_depth == 0 && cfg_.mode == StrataModeCfg::TURBO && is_decode_like &&
++                    !force_exact4_ && !u.touched_tok0 && active_kept >= cfg_.turbo_min_active &&
++                    u.surv_energy < cfg_.turbo_beta * top1_p) {
++                    ae.skipped = true;
++                    ae.ready = true;
++                    stat_skipped_++;
++                    active_map_[u.e] = (int32_t)active_exps_.size();
++                    active_exps_.push_back(ae);
++                    continue;
 +                }
-+                uint16_t dslot = lba_map_[(size_t) layer * hdr_.n_experts + e];
-+                uint64_t foff  = expert_disk_offset(hdr_, (uint32_t) layer, dslot, fetch_q2);
-+                uint32_t flen  = (uint32_t)(fetch_q2 ? hdr_.tier_l_record_bytes : hdr_.tier_h_record_bytes);
 +
-+                ae.slab_id = tsid;
-+                ae.buf = tbuf;
-+                ae.from_cache = false;
-+                ae.is_tier_l = fetch_q2;
-+                ae.ready = false;
++                // Decide target bitplane depth {2, 3, 4} via survival-weighted energy!
++                uint8_t target_d = 4;
++                if (!force_exact4_ && is_decode_like && cfg_.mode != StrataModeCfg::EXACT) {
++                    if (cfg_.mode == StrataModeCfg::HOBBIT) {
++                        bool hot = bp_cache_.is_hot_candidate((uint32_t)layer, (uint32_t)u.e);
++                        target_d = (u.min_rank < 2 || u.surv_energy >= cfg_.hobbit_tau || hot) ? 4 : 2;
++                    } else {
++                        // BITAUDIT / ADAPTIVE / TURBO: 3-level survival-weighted bitplane allocation (Avg ~2.5-2.7b)!
++                        if ((u.min_rank == 0 && u.touched_tok0) || u.surv_energy >= cfg_.bp4_thresh) {
++                            target_d = 4;
++                        } else if ((u.min_rank == 1 && u.touched_tok0) || u.surv_energy >= cfg_.bp3_thresh) {
++                            target_d = 3;
++                        } else {
++                            target_d = 2;
++                        }
++                    }
++                }
 +
-+                io_reqs_tmp_.push_back({foff, flen, tbuf, (uint64_t) tsid});
-+                if (n_tokens == 1) {
-+                    if (fetch_q2) stat_q2_reads_++; else stat_q4_reads_++;
-+                    stat_bytes_read_ += flen;
++                // Never downgrade an expert whose planes are already resident in RAM!
++                uint8_t run_d = std::max<uint8_t>(lr.cached_depth, target_d);
++                if (run_d < 2) run_d = 2;
++                ae.run_depth = run_d;
++                if (is_decode_like) {
++                    if (run_d < 4) batch_used_sub4_ = true;
++                    stat_depth_sum_ += run_d;
++                    stat_depth_cnt_++;
++                }
++
++                int32_t idx = (int32_t)active_exps_.size();
++                if (lr.cached_depth >= run_d) {
++                    ae.ready = true;
 +                } else {
-+                    stat_prefill_bytes_ += flen;
-+                }
-+                active_kept++;
-+            }
++                    uint16_t dslot = lba_map_[(size_t)layer * hdr_.n_experts + u.e];
++                    IoRequest req{};
++                    req.tag = (uint64_t)idx;
++                    uint8_t iov_n = 0;
 +
-+            active_map_[e] = (int32_t) active_exps_.size();
-+            active_exps_.push_back(ae);
++                    if (lr.cached_depth == 0) {
++                        ae.bp_base_slab = bp_cache_.acquire_transient_base(&ae.base_ptr);
++                        if (ae.bp_base_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool A transient exhausted!\n"); abort(); }
++                        req.file_offset = v2_base_offset(hdr_, (uint32_t)layer, dslot);
++                        req.iov_bufs[iov_n] = ae.base_ptr; req.iov_lens[iov_n] = base_b; iov_n++;
++                        if (is_decode_like) { stat_v2_base_reads_++; stat_bytes_read_ += base_b; }
++                        else stat_prefill_bytes_ += base_b;
++                    }
++                    if (lr.cached_depth < 3 && run_d >= 3) {
++                        ae.bp_p1_slab = bp_cache_.acquire_transient_suffix(&ae.p1_ptr);
++                        if (ae.bp_p1_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool B transient exhausted!\n"); abort(); }
++                        if (iov_n == 0) req.file_offset = v2_p1_offset(hdr_, (uint32_t)layer, dslot);
++                        req.iov_bufs[iov_n] = ae.p1_ptr; req.iov_lens[iov_n] = plane_b; iov_n++;
++                        if (is_decode_like) { stat_v2_p1_reads_++; stat_bytes_read_ += plane_b; }
++                        else stat_prefill_bytes_ += plane_b;
++                    }
++                    if (lr.cached_depth < 4 && run_d >= 4) {
++                        ae.bp_p0_slab = bp_cache_.acquire_transient_suffix(&ae.p0_ptr);
++                        if (ae.bp_p0_slab < 0) { fprintf(stderr, "[StrataMoE v2] Pool B transient exhausted!\n"); abort(); }
++                        if (iov_n == 0) req.file_offset = v2_p0_offset(hdr_, (uint32_t)layer, dslot);
++                        req.iov_bufs[iov_n] = ae.p0_ptr; req.iov_lens[iov_n] = plane_b; iov_n++;
++                        if (is_decode_like) { stat_v2_p0_reads_++; stat_bytes_read_ += plane_b; }
++                        else stat_prefill_bytes_ += plane_b;
++                    }
++
++                    req.iov_cnt = iov_n;
++                    if (iov_n == 1) {
++                        req.dst_buf = req.iov_bufs[0];
++                        req.length  = req.iov_lens[0];
++                    }
++                    io_reqs_tmp_.push_back(req);
++                    ae.ready = false;
++                }
++
++                active_kept++;
++                active_map_[u.e] = idx;
++                active_exps_.push_back(ae);
++            }
++        } else {
++            // ================================================================
++            // v1 LEGACY PATH (Q4_0 Tier-H + Q2_S Tier-L shadow)
++            // ================================================================
++            float top1_p = uniq_v2_.empty() ? 0.25f : uniq_v2_[0].surv_energy;
++            int active_kept = 0;
++
++            for (size_t rank = 0; rank < uniq_v2_.size(); ++rank) {
++                const auto & u = uniq_v2_[rank];
++                cache_.observe((uint32_t)layer, (uint32_t)u.e, u.surv_energy);
++
++                ActiveExpert ae;
++                ae.expert_id = u.e;
++                ae.prob      = u.surv_energy;
++
++                void * cptr = nullptr;
++                bool is_l = false;
++                int32_t csid = cache_.lookup_and_pin((uint32_t)layer, (uint32_t)u.e, &cptr, &is_l);
++                v1_ewma_miss_ = 0.992f * v1_ewma_miss_ + 0.008f * (csid < 0 ? 1.0f : 0.0f);
++
++                int32_t idx = (int32_t)active_exps_.size();
++                if (csid >= 0) {
++                    ae.slab_id = csid; ae.buf = cptr; ae.from_cache = true; ae.is_tier_l = is_l; ae.ready = true;
++                    active_kept++;
++                } else if (cfg_.mode == StrataModeCfg::TURBO && is_decode_like &&
++                           active_kept >= cfg_.turbo_min_active && u.surv_energy < cfg_.turbo_beta * top1_p) {
++                    ae.skipped = true; ae.ready = true; stat_skipped_++;
++                } else {
++                    bool cache_wants_q4 = cache_.is_hot_candidate((uint32_t)layer, (uint32_t)u.e);
++                    bool fetch_q2 = (cfg_.mode != StrataModeCfg::EXACT) &&
++                                    (hdr_.flags & FLAG_HAS_Q2_SHADOW) &&
++                                    is_decode_like && (u.min_rank >= 2) &&
++                                    (u.surv_energy < cfg_.hobbit_tau) && !cache_wants_q4;
++                    void * tbuf = nullptr;
++                    int32_t tsid = cache_.acquire_transient_slab(&tbuf);
++                    if (tsid < 0) { fprintf(stderr, "[StrataMoE] Transient slab pool exhausted!\n"); abort(); }
++                    uint16_t dslot = lba_map_[(size_t)layer * hdr_.n_experts + u.e];
++                    uint64_t foff  = expert_disk_offset(hdr_, (uint32_t)layer, dslot, fetch_q2);
++                    uint32_t flen  = (uint32_t)(fetch_q2 ? hdr_.tier_l_record_bytes : hdr_.tier_h_record_bytes);
++
++                    ae.slab_id = tsid; ae.buf = tbuf; ae.from_cache = false; ae.is_tier_l = fetch_q2; ae.ready = false;
++                    io_reqs_tmp_.push_back({foff, flen, tbuf, (uint64_t)idx, 1, {}, {}});
++                    if (is_decode_like) {
++                        if (fetch_q2) stat_q2_reads_++; else stat_q4_reads_++;
++                        stat_bytes_read_ += flen;
++                    } else {
++                        stat_prefill_bytes_ += flen;
++                    }
++                    active_kept++;
++                }
++                active_map_[u.e] = idx;
++                active_exps_.push_back(ae);
++            }
 +        }
 +
 +        if (!io_reqs_tmp_.empty()) {
@@ -601,7 +993,10 @@ index 0000000..058d4e3
 +    int poll_ready() {
 +        cq_tmp_.clear();
 +        int n = io_.reap(cq_tmp_);
-+        for (const auto & c : cq_tmp_) mark_slab_ready((int32_t) c.tag);
++        for (const auto & c : cq_tmp_) {
++            size_t idx = (size_t)c.tag;
++            if (idx < active_exps_.size()) active_exps_[idx].ready = true;
++        }
 +        return n;
 +    }
 +
@@ -610,19 +1005,35 @@ index 0000000..058d4e3
 +        cq_tmp_.clear();
 +        io_.wait_and_reap(1, cq_tmp_);
 +        stat_io_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-+        for (const auto & c : cq_tmp_) mark_slab_ready((int32_t) c.tag);
++        for (const auto & c : cq_tmp_) {
++            size_t idx = (size_t)c.tag;
++            if (idx < active_exps_.size()) active_exps_[idx].ready = true;
++        }
 +    }
 +
 +    void finish_active_layer() {
 +        if (active_layer_ < 0) return;
 +        while (io_.inflight() > 0) wait_one_ready();
-+        for (const auto & ae : active_exps_) {
-+            if (ae.skipped) continue;
-+            if (ae.from_cache) {
-+                cache_.unpin_cached((uint32_t) active_layer_, (uint32_t) ae.expert_id);
-+            } else if (ae.slab_id >= 0) {
-+                cache_.finish_transient_and_maybe_admit((uint32_t) active_layer_, (uint32_t) ae.expert_id,
-+                                                        ae.slab_id, ae.is_tier_l);
++        if (is_v2_) {
++            for (const auto & ae : active_exps_) {
++                if (ae.skipped) continue;
++                if (ae.bp_pinned) bp_cache_.unpin((uint32_t)active_layer_, (uint32_t)ae.expert_id);
++                if (ae.bp_base_slab >= 0 || ae.bp_p1_slab >= 0 || ae.bp_p0_slab >= 0) {
++                    bp_cache_.finish_transient_and_maybe_admit(
++                        (uint32_t)active_layer_, (uint32_t)ae.expert_id,
++                        ae.bp_base_slab, ae.bp_p1_slab, ae.bp_p0_slab);
++                }
++            }
++        } else {
++            for (const auto & ae : active_exps_) {
++                if (ae.skipped) continue;
++                if (ae.from_cache) {
++                    cache_.unpin_cached((uint32_t)active_layer_, (uint32_t)ae.expert_id);
++                } else if (ae.slab_id >= 0) {
++                    cache_.finish_transient_and_maybe_admit(
++                        (uint32_t)active_layer_, (uint32_t)ae.expert_id,
++                        ae.slab_id, ae.is_tier_l);
++                }
 +            }
 +        }
 +        active_exps_.clear();
@@ -631,22 +1042,45 @@ index 0000000..058d4e3
 +
 +    std::vector<ActiveExpert> & active_exps() { return active_exps_; }
 +    StrataCache & cache() { return cache_; }
++    BitplaneCache & bp_cache() { return bp_cache_; }
++    uint16_t slot_to_expert(uint32_t layer, uint32_t dslot) const {
++        return inv_lba_map_[(size_t)layer * hdr_.n_experts + dslot];
++    }
 +
-+    // Prefill down-stash API (eliminates 2nd NVMe read on ROLE_DOWN during large prefill!)
++    // Prefill down-stash API (v1 + v2 -> 0 bytes NVMe I/O on ROLE_DOWN during large prefill!)
 +    void begin_prefill_down_stash(int layer) {
 +        prefill_down_layer_ = layer;
 +        std::fill(prefill_down_valid_.begin(), prefill_down_valid_.end(), 0);
 +    }
-+    void stash_prefill_down(uint32_t e, const uint8_t * down_src) {
++    void stash_prefill_down_v1(uint32_t e, const uint8_t * down_src) {
 +        if (!prefill_down_buf_ || e >= hdr_.n_experts) return;
-+        memcpy(prefill_down_buf_ + (size_t) e * hdr_.tier_h_down_bytes, down_src, (size_t) hdr_.tier_h_down_bytes);
++        memcpy(prefill_down_buf_ + (size_t)e * hdr_.tier_h_down_bytes, down_src, (size_t)hdr_.tier_h_down_bytes);
 +        prefill_down_valid_[e] = 1;
 +    }
-+    const uint8_t * get_prefill_down(int layer, uint32_t e) const {
++    void stash_prefill_down_v2(uint32_t e, const void * base_dn, const void * p1_dn, const void * p0_dn) {
++        if (!prefill_down_buf_ || e >= hdr_.n_experts) return;
++        uint8_t * dst = prefill_down_buf_ + (size_t)e * v2_dn_rec_sz_;
++        memcpy(dst,                                   base_dn, v2_dn_base_sz_);
++        memcpy(dst + v2_dn_base_sz_,                  p1_dn,   v2_dn_plane_sz_);
++        memcpy(dst + v2_dn_base_sz_ + v2_dn_plane_sz_, p0_dn,  v2_dn_plane_sz_);
++        prefill_down_valid_[e] = 1;
++    }
++    const uint8_t * get_prefill_down_v1(int layer, uint32_t e) const {
 +        if (prefill_down_buf_ && prefill_down_layer_ == layer && e < hdr_.n_experts && prefill_down_valid_[e]) {
-+            return prefill_down_buf_ + (size_t) e * hdr_.tier_h_down_bytes;
++            return prefill_down_buf_ + (size_t)e * hdr_.tier_h_down_bytes;
 +        }
 +        return nullptr;
++    }
++    bool get_prefill_down_v2(int layer, uint32_t e,
++                             const void ** out_base, const void ** out_p1, const void ** out_p0) const {
++        if (prefill_down_buf_ && prefill_down_layer_ == layer && e < hdr_.n_experts && prefill_down_valid_[e]) {
++            const uint8_t * p = prefill_down_buf_ + (size_t)e * v2_dn_rec_sz_;
++            *out_base = p;
++            *out_p1   = p + v2_dn_base_sz_;
++            *out_p0   = p + v2_dn_base_sz_ + v2_dn_plane_sz_;
++            return true;
++        }
++        return false;
 +    }
 +    void release_prefill_down_pages() {
 +        prefill_down_layer_ = -1;
@@ -654,10 +1088,10 @@ index 0000000..058d4e3
 +    }
 +
 +    void * prefill_buf(int idx) const { return prefill_ping_[idx & 1]; }
-+    void kick_prefill_chunk(uint32_t layer, uint32_t e_start, uint32_t count, int ping_idx) {
-+        uint64_t off = expert_disk_offset(hdr_, layer, e_start, false);
++    void kick_prefill_chunk(uint32_t layer, uint32_t dslot_start, uint32_t count, int ping_idx) {
++        uint64_t off = expert_disk_offset(hdr_, layer, dslot_start, false);
 +        uint32_t len = (uint32_t)(count * hdr_.tier_h_record_bytes);
-+        io_.enqueue_read({off, len, prefill_ping_[ping_idx & 1], (uint64_t)(ping_idx & 1)});
++        io_.enqueue_read({off, len, prefill_ping_[ping_idx & 1], (uint64_t)(ping_idx & 1), 1, {}, {}});
 +        io_.submit(0);
 +        stat_prefill_bytes_ += len;
 +    }
@@ -668,7 +1102,7 @@ index 0000000..058d4e3
 +        stat_prefill_io_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 +    }
 +
-+    size_t role_offset(StrataRole role, bool is_tier_l) const {
++    size_t role_offset_v1(StrataRole role, bool is_tier_l) const {
 +        uint64_t gu = is_tier_l ? hdr_.tier_l_gate_up_bytes : hdr_.tier_h_gate_up_bytes;
 +        switch (role) {
 +            case ROLE_GATE_UP: return 0;
@@ -678,35 +1112,70 @@ index 0000000..058d4e3
 +            default:           return 0;
 +        }
 +    }
++    size_t role_block_offset_v2(StrataRole role) const {
++        uint64_t gu_blks = v2_n_blocks_gu(hdr_);
++        switch (role) {
++            case ROLE_GATE_UP: return 0;
++            case ROLE_GATE:    return 0;
++            case ROLE_UP:      return (size_t)(gu_blks / 2);
++            case ROLE_DOWN:    return (size_t)gu_blks;
++            default:           return 0;
++        }
++    }
 +
 +    void add_moe_compute_ms(double ms) { stat_moe_comp_ms_ += ms; }
 +
 +    ~StrataRuntime() {
 +        if (!enabled_) return;
 +        finish_active_layer();
++        if (trace_fp_) { fclose(trace_fp_); trace_fp_ = nullptr; }
 +        if (cfg_.print_stats && token_step_ > 0) {
 +            HostMemStatus m = query_host_memory();
-+            double mib_per_tok = (double) stat_bytes_read_ / (double) token_step_ / 1048576.0;
-+            double io_ms = stat_io_wait_ms_ / (double) token_step_;
-+            double comp_ms = stat_moe_comp_ms_ / (double) token_step_;
-+            double wall_ms = stat_wall_steps_ > 0 ? (stat_wall_ms_ / (double) stat_wall_steps_) : 0.0;
++            double denom = (double)token_step_;
++            double mib_per_tok = (double)stat_bytes_read_ / denom / 1048576.0;
++            double io_ms   = stat_io_wait_ms_  / denom;
++            double comp_ms = stat_moe_comp_ms_ / denom;
++            double wall_ms = stat_wall_toks_ > 0 ? (stat_wall_ms_ / (double)stat_wall_toks_) : 0.0;
 +            double spine_ms = std::max(0.0, wall_ms - io_ms - comp_ms);
-+            fprintf(stderr,
-+                    "\n[StrataMoE Telemetry] steps=%lu | CacheHit=%.1f%% (%zu/%u slots) | "
-+                    "Reads/tok=%.1f Q4 + %.1f Q2 (%.1f skipped) | NVMe=%.1f MiB/tok | "
-+                    "Time/tok=%.1fms (MoE=%.1fms + IO=%.1fms + Spine=%.1fms) | "
-+                    "PrefillStream=%.2f GB (%.2fs wait) | GovShrinks=%lu | MemAvail=%lu MiB | SwapUsed=%lu MiB\n",
-+                    (unsigned long) token_step_,
-+                    cache_.hit_rate() * 100.0,
-+                    cache_.cached_count(), cache_.active_limit(),
-+                    (double) stat_q4_reads_ / (double) token_step_,
-+                    (double) stat_q2_reads_ / (double) token_step_,
-+                    (double) stat_skipped_  / (double) token_step_,
-+                    mib_per_tok,
-+                    wall_ms, comp_ms, io_ms, spine_ms,
-+                    stat_prefill_bytes_ / 1e9, stat_prefill_io_ms_ / 1000.0,
-+                    (unsigned long) cache_.governor_shrinks(),
-+                    (unsigned long) m.mem_avail_mib, (unsigned long) m.swap_used_mib);
++
++            if (is_v2_) {
++                double avg_b = stat_depth_cnt_ > 0 ? (double)stat_depth_sum_ / (double)stat_depth_cnt_ : 4.0;
++                fprintf(stderr,
++                        "\n[StrataMoE v2 Telemetry] toks=%lu (batches=%lu) | BaseHit=%.1f%% (A=%zu/%u, P1=%zu, P0=%zu) | "
++                        "AvgBits=%.2fb | Reads/tok=%.1fB/%.1fP1/%.1fP0 | NVMe=%.1f MiB/tok | "
++                        "Time/tok=%.1fms (MoE=%.1f + IO=%.1f + Spine=%.1f) | "
++                        "Audit=%lu/%lu | MissStop=%lu/%lu | Prefill=%.2f GB | GovShrinks=%lu | MemAvail=%lu MiB | Swap=%lu MiB\n",
++                        (unsigned long)token_step_, (unsigned long)decode_batches_,
++                        bp_cache_.base_hit_rate() * 100.0,
++                        bp_cache_.base_cached_count(), bp_cache_.active_base_limit(),
++                        bp_cache_.p1_cached_count(), bp_cache_.p0_cached_count(),
++                        avg_b,
++                        (double)stat_v2_base_reads_ / denom,
++                        (double)stat_v2_p1_reads_   / denom,
++                        (double)stat_v2_p0_reads_   / denom,
++                        mib_per_tok,
++                        wall_ms, comp_ms, io_ms, spine_ms,
++                        (unsigned long)stat_audit_rollbacks_, (unsigned long)stat_audit_checks_,
++                        (unsigned long)stat_spec_stopped_,    (unsigned long)stat_spec_calls_,
++                        stat_prefill_bytes_ / 1e9,
++                        (unsigned long)bp_cache_.governor_shrinks(),
++                        (unsigned long)m.mem_avail_mib, (unsigned long)m.swap_used_mib);
++            } else {
++                fprintf(stderr,
++                        "\n[StrataMoE Telemetry] steps=%lu | CacheHit=%.1f%% (%zu/%u slots) | "
++                        "Reads/tok=%.1f Q4 + %.1f Q2 (%.1f skipped) | NVMe=%.1f MiB/tok | "
++                        "Time/tok=%.1fms (MoE=%.1fms + IO=%.1fms + Spine=%.1fms) | "
++                        "PrefillStream=%.2f GB (%.2fs wait) | GovShrinks=%lu | MemAvail=%lu MiB | SwapUsed=%lu MiB\n",
++                        (unsigned long)token_step_,
++                        cache_.hit_rate() * 100.0,
++                        cache_.cached_count(), cache_.active_limit(),
++                        (double)stat_q4_reads_ / denom, (double)stat_q2_reads_ / denom, (double)stat_skipped_ / denom,
++                        mib_per_tok,
++                        wall_ms, comp_ms, io_ms, spine_ms,
++                        stat_prefill_bytes_ / 1e9, stat_prefill_io_ms_ / 1000.0,
++                        (unsigned long)cache_.governor_shrinks(),
++                        (unsigned long)m.mem_avail_mib, (unsigned long)m.swap_used_mib);
++            }
 +        }
 +        if (prefill_ping_[0]) free(prefill_ping_[0]);
 +        if (prefill_ping_[1]) free(prefill_ping_[1]);
@@ -736,89 +1205,228 @@ index 0000000..058d4e3
 +        void * mbuf = nullptr;
 +        if (posix_memalign(&mbuf, STMOE_ALIGN, (size_t) map_al) != 0) return;
 +        if (!io_.read_sync(hdr_.lba_map_offset, mbuf, (size_t) map_al)) { free(mbuf); return; }
-+        lba_map_.resize((size_t) hdr_.n_layers * hdr_.n_experts);
-+        memcpy(lba_map_.data(), mbuf, lba_map_.size() * sizeof(uint16_t));
++        size_t tot = (size_t) hdr_.n_layers * hdr_.n_experts;
++        lba_map_.resize(tot);
++        memcpy(lba_map_.data(), mbuf, tot * sizeof(uint16_t));
 +        free(mbuf);
 +
++        // Build inverse disk_slot -> logical_expert map (supports CLIQ0001 clique ordering in prefill!)
++        inv_lba_map_.resize(tot);
++        for (uint32_t L = 0; L < hdr_.n_layers; ++L) {
++            for (uint32_t e = 0; e < hdr_.n_experts; ++e) {
++                uint16_t dslot = lba_map_[(size_t)L * hdr_.n_experts + e];
++                if (dslot < hdr_.n_experts) inv_lba_map_[(size_t)L * hdr_.n_experts + dslot] = (uint16_t)e;
++            }
++        }
++
++        is_v2_ = is_v2_bitplane(hdr_);
++
 +        if (const char * m = getenv("STRATAMOE_MODE")) {
-+            if (strcmp(m, "hobbit") == 0) cfg_.mode = StrataModeCfg::HOBBIT;
-+            else if (strcmp(m, "turbo") == 0) cfg_.mode = StrataModeCfg::TURBO;
-+            else cfg_.mode = StrataModeCfg::EXACT;
++            if      (strcmp(m, "bitaudit") == 0) cfg_.mode = StrataModeCfg::BITAUDIT;
++            else if (strcmp(m, "adaptive") == 0) cfg_.mode = StrataModeCfg::ADAPTIVE;
++            else if (strcmp(m, "hobbit")   == 0) cfg_.mode = StrataModeCfg::HOBBIT;
++            else if (strcmp(m, "turbo")    == 0) cfg_.mode = StrataModeCfg::TURBO;
++            else                                 cfg_.mode = StrataModeCfg::EXACT;
 +        }
 +        if (const char * c = getenv("STRATAMOE_CACHE_MB")) {
 +            if (strcmp(c, "auto") != 0) cfg_.cache_mb_override = atoi(c);
 +        }
-+        if (const char * r = getenv("STRATAMOE_RESERVE_MB")) cfg_.os_reserve_mb = atoi(r);
-+        if (const char * t = getenv("STRATAMOE_HOBBIT_TAU")) cfg_.hobbit_tau = (float) atof(t);
-+        if (const char * b = getenv("STRATAMOE_TURBO_BETA")) cfg_.turbo_beta = (float) atof(b);
-+        if (const char * s = getenv("STRATAMOE_STATS")) cfg_.print_stats = (atoi(s) != 0);
++        if (const char * r = getenv("STRATAMOE_RESERVE_MB"))  cfg_.os_reserve_mb    = atoi(r);
++        if (const char * t = getenv("STRATAMOE_HOBBIT_TAU"))  cfg_.hobbit_tau       = (float)atof(t);
++        if (const char * b = getenv("STRATAMOE_TURBO_BETA"))  cfg_.turbo_beta       = (float)atof(b);
++        if (const char * a = getenv("STRATAMOE_AUDIT_TAU"))   cfg_.audit_tau        = (float)atof(a);
++        if (const char * x = getenv("STRATAMOE_BP4_THRESH"))  cfg_.bp4_thresh       = (float)atof(x);
++        if (const char * y = getenv("STRATAMOE_BP3_THRESH"))  cfg_.bp3_thresh       = (float)atof(y);
++        if (const char * br= getenv("STRATAMOE_BASE_RATIO"))  cfg_.base_ratio       = (float)atof(br);
++        if (const char * mr= getenv("STRATAMOE_MTP_RESERVE_MB")) cfg_.mtp_reserve_mb = atoi(mr);
++        if (const char * ms= getenv("STRATAMOE_MISSSTOP"))    cfg_.missstop_enabled = (atoi(ms) != 0);
++        if (const char * s = getenv("STRATAMOE_STATS"))       cfg_.print_stats      = (atoi(s) != 0);
++        if (const char * tr= getenv("STRATAMOE_TRACE_OUT")) {
++            if (*tr) trace_fp_ = fopen(tr, "wb");
++        }
 +
++        for (int i = 0; i < 16; ++i) surv_probs_[i] = 1.0f;
 +        cq_tmp_.reserve(64);
 +        enabled_ = true;
-+        fprintf(stderr, "[StrataMoE] Attached pack '%s' (%u layers x %u experts, Tier-H=%.2f GiB, Tier-L=%.2f GiB)\n",
-+                pack_path, hdr_.n_layers, hdr_.n_experts,
-+                hdr_.tier_h_total_bytes / 1073741824.0,
-+                hdr_.tier_l_total_bytes / 1073741824.0);
-+    }
 +
-+    void mark_slab_ready(int32_t slab_id) {
-+        for (auto & ae : active_exps_) {
-+            if (!ae.from_cache && !ae.skipped && ae.slab_id == slab_id) {
-+                ae.ready = true;
-+                return;
-+            }
++        if (is_v2_) {
++            fprintf(stderr,
++                    "[StrataMoE v2] Attached 3-plane pack '%s' (%u layers x %u experts, %.2f GiB, 0%% dup)\n",
++                    pack_path, hdr_.n_layers, hdr_.n_experts, hdr_.tier_h_total_bytes / 1073741824.0);
++        } else {
++            fprintf(stderr,
++                    "[StrataMoE] Attached pack '%s' (%u layers x %u experts, Tier-H=%.2f GiB, Tier-L=%.2f GiB)\n",
++                    pack_path, hdr_.n_layers, hdr_.n_experts,
++                    hdr_.tier_h_total_bytes / 1073741824.0, hdr_.tier_l_total_bytes / 1073741824.0);
 +        }
 +    }
 +
++    struct UniqV2 {
++        int32_t e;
++        float   max_prob;
++        float   surv_energy;
++        int     min_rank;
++        bool    touched_tok0;
++    };
++
 +    bool enabled_ = false;
++    bool is_v2_   = false;
 +    bool cache_ready_ = false;
 +    std::mutex init_mu_;
 +    StrataModeCfg cfg_;
 +    StmoeHeader hdr_{};
 +    DirectIoEngine io_;
 +    StrataCache cache_;
-+    std::vector<uint16_t> lba_map_;
++    BitplaneCache bp_cache_;
++    std::vector<uint16_t> lba_map_, inv_lba_map_;
 +    std::vector<std::vector<float>> layer_probs_;
 +
 +    int active_layer_ = -1;
 +    std::vector<ActiveExpert> active_exps_;
 +    std::vector<int32_t> active_map_;
 +    std::vector<IoCompletion> cq_tmp_;
-+    std::vector<std::pair<int32_t, float>> uniq_tmp_;
-+    std::vector<uint8_t> seen_tmp_;
++    std::vector<UniqV2> uniq_v2_;
++    std::vector<int32_t> seen_idx_;
 +    std::vector<IoRequest> io_reqs_tmp_;
++
++    // MissStop + BitAudit state
++    float surv_probs_[16];
++    int   n_surv_ = 1;
++    bool  force_exact4_    = false;
++    bool  batch_used_sub4_ = false;
++    float v1_ewma_miss_    = 0.35f;
++
++    FILE * trace_fp_ = nullptr;
 +
 +    void * prefill_ping_[2] = {nullptr, nullptr};
 +    size_t prefill_chunk_bytes_ = 0;
 +
 +    uint8_t * prefill_down_buf_ = nullptr;
 +    size_t    prefill_down_bytes_ = 0;
++    size_t    v2_dn_base_sz_ = 0, v2_dn_plane_sz_ = 0, v2_dn_rec_sz_ = 0;
 +    int       prefill_down_layer_ = -1;
 +    std::vector<uint8_t> prefill_down_valid_;
 +
-+    uint64_t token_step_ = 0;
-+    uint64_t stat_q4_reads_ = 0;
-+    uint64_t stat_q2_reads_ = 0;
-+    uint64_t stat_skipped_ = 0;
-+    uint64_t stat_bytes_read_ = 0;
-+    uint64_t stat_prefill_bytes_ = 0;
-+    double   stat_io_wait_ms_ = 0.0;
-+    double   stat_moe_comp_ms_ = 0.0;
++    // Telemetry
++    uint64_t token_step_ = 0, decode_batches_ = 0;
++    int      last_batch_ntok_ = 1;
++    uint64_t stat_q4_reads_ = 0, stat_q2_reads_ = 0, stat_skipped_ = 0;
++    uint64_t stat_v2_base_reads_ = 0, stat_v2_p1_reads_ = 0, stat_v2_p0_reads_ = 0;
++    uint64_t stat_depth_sum_ = 0, stat_depth_cnt_ = 0;
++    uint64_t stat_audit_checks_ = 0, stat_audit_rollbacks_ = 0;
++    uint64_t stat_spec_calls_ = 0, stat_spec_drafted_ = 0, stat_spec_stopped_ = 0;
++    uint64_t stat_bytes_read_ = 0, stat_prefill_bytes_ = 0;
++    double   stat_io_wait_ms_ = 0.0, stat_moe_comp_ms_ = 0.0;
 +    double   stat_wall_ms_ = 0.0;
-+    uint64_t stat_wall_steps_ = 0;
++    uint64_t stat_wall_toks_ = 0;
 +    std::chrono::steady_clock::time_point last_step_tp_{};
 +    double   stat_prefill_io_ms_ = 0.0;
 +};
 +
 +// ============================================================================
-+// Compute one expert's output rows across nth GGML worker threads
++// Compute one expert's output rows across nth GGML worker threads (v1 & v2!)
 +// ============================================================================
 +struct MmidRowMap {
 +    int32_t i1;
 +    int32_t i2;
 +};
 +
-+static inline void compute_expert_slice_parallel(
++static inline void compute_expert_v2_parallel(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst,
++        const struct ggml_tensor * src0,
++        const struct ggml_tensor * src1,
++        const BlockBase2 * base_slice,
++        const uint32_t   * p1_slice,
++        const uint32_t   * p0_slice,
++        uint8_t depth,
++        const MmidRowMap * rows,
++        int64_t cne1,
++        const void * src1_wdata,
++        const float * src1_q8_sums,
++        size_t row_size,
++        bool src1_cont,
++        enum ggml_type vec_dot_type) {
++    const int ith = params->ith;
++    const int nth = params->nth;
++    const int64_t ne00 = src0->ne[0];
++    const int64_t ne01 = src0->ne[1];
++    const int64_t ne11 = src1->ne[1];
++    const size_t  nb11 = src1->nb[1];
++    const size_t  nb12 = src1->nb[2];
++    const size_t  nb1  = dst->nb[1];
++    const size_t  nb2  = dst->nb[2];
++
++    const int64_t dr = (((ne01 + nth - 1) / nth) + 3) & ~3LL;
++    const int64_t r0 = std::min(ne01, dr * ith);
++    const int64_t r1 = std::min(ne01, r0 + dr);
++    if (r0 >= r1) return;
++
++    const bool use_wdata = (src1_cont || src1->type != vec_dot_type);
++    const size_t blk_stride = (size_t)(ne00 >> 5);
++    int64_t ir1 = 0;
++
++    // 1. Batched B=4 fast path for MTP speculative verify & prefill!
++    if (cne1 >= 4) {
++        for (; ir1 + 3 < cne1; ir1 += 4) {
++            const block_q8_0 * xs[4];
++            const float * xsums[4];
++            float * dcols[4];
++            for (int b = 0; b < 4; ++b) {
++                const MmidRowMap rm = rows[ir1 + b];
++                const int64_t i11 = rm.i1 % ne11;
++                const int64_t i12 = rm.i2;
++                const int64_t flat_row = i11 + i12 * ne11;
++                xs[b] = (const block_q8_0 *)((const char *) src1_wdata +
++                        (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++                xsums[b] = src1_q8_sums + flat_row * blk_stride;
++                dcols[b] = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            }
++            float o[4];
++            for (int64_t r = r0; r < r1; ++r) {
++                dot_bp_q8_batch4_avx2(base_slice + r * blk_stride,
++                                      p1_slice ? (p1_slice + r * blk_stride) : nullptr,
++                                      p0_slice ? (p0_slice + r * blk_stride) : nullptr,
++                                      (int)depth, xs, xsums, o, (int)ne00);
++                dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
++            }
++        }
++    }
++
++    // 2. 4-row-unrolled AVX2 GEMV for B=1..3 (decode & batched tail)
++    for (; ir1 < cne1; ++ir1) {
++        const MmidRowMap rm = rows[ir1];
++        const int64_t i11 = rm.i1 % ne11;
++        const int64_t i12 = rm.i2;
++        const int64_t flat_row = i11 + i12 * ne11;
++        const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
++            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
++        const float * xsums = src1_q8_sums + flat_row * blk_stride;
++        float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++
++        int64_t r = r0;
++        if (depth == 4 && p1_slice && p0_slice) {
++            for (; r + 3 < r1; r += 4)
++                dot4_bp4_q8_avx2(base_slice + r * blk_stride, p1_slice + r * blk_stride,
++                                 p0_slice + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++        } else if (depth >= 3 && p1_slice) {
++            for (; r + 3 < r1; r += 4)
++                dot4_bp3_q8_avx2(base_slice + r * blk_stride, p1_slice + r * blk_stride,
++                                 blk_stride, xq, xsums, dcol + r, (int)ne00);
++        } else {
++            for (; r + 3 < r1; r += 4)
++                dot4_bp2_q8_avx2(base_slice + r * blk_stride, blk_stride, xq, xsums, dcol + r, (int)ne00);
++        }
++        for (; r < r1; ++r) {
++            dcol[r] = dot1_bp_q8_avx2(base_slice + r * blk_stride,
++                                      p1_slice ? (p1_slice + r * blk_stride) : nullptr,
++                                      p0_slice ? (p0_slice + r * blk_stride) : nullptr,
++                                      (int)depth, xq, xsums, (int)ne00);
++        }
++    }
++}
++
++static inline void compute_expert_v1_parallel(
 +        const struct ggml_compute_params * params,
 +        struct ggml_tensor * dst,
 +        const struct ggml_tensor * src0,
@@ -836,7 +1444,6 @@ index 0000000..058d4e3
 +        ggml_from_float_t from_float_dst) {
 +    const int ith = params->ith;
 +    const int nth = params->nth;
-+
 +    const int64_t ne00 = src0->ne[0];
 +    const int64_t ne01 = src0->ne[1];
 +    const size_t  nb01 = src0->nb[1];
@@ -847,7 +1454,6 @@ index 0000000..058d4e3
 +    const size_t  nb1  = dst->nb[1];
 +    const size_t  nb2  = dst->nb[2];
 +
-+    // Align per-thread row ranges to multiples of 4 for optimal 4-row unrolled AVX2!
 +    const int64_t dr = (((ne01 + nth - 1) / nth) + 3) & ~3LL;
 +    const int64_t r0 = std::min(ne01, dr * ith);
 +    const int64_t r1 = std::min(ne01, r0 + dr);
@@ -857,7 +1463,6 @@ index 0000000..058d4e3
 +    const size_t q2_row_stride = (size_t)(ne00 >> 6) * sizeof(BlockQ2_S);
 +    const int64_t n_q8_blocks = ne00 >> 5;
 +
-+    // 1. Sign-free Batched B=4 fast path for Q4_0 prefill / speculative verification
 +    if (!is_tier_l && src0->type == GGML_TYPE_Q4_0 && vec_dot_type == GGML_TYPE_Q8_0 &&
 +        dst->type == GGML_TYPE_F32 && cne1 >= 4) {
 +        const uint8_t * wbase = (const uint8_t *) expert_slice_ptr;
@@ -868,8 +1473,7 @@ index 0000000..058d4e3
 +            float * dcols[4];
 +            for (int b = 0; b < 4; ++b) {
 +                const MmidRowMap rm = rows[ir1 + b];
-+                const int64_t i11 = rm.i1 % ne11;
-+                const int64_t i12 = rm.i2;
++                const int64_t i11 = rm.i1 % ne11, i12 = rm.i2;
 +                const int64_t flat_row = i11 + i12 * ne11;
 +                xs[b] = (const block_q8_0 *)((const char *) src1_wdata +
 +                        (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
@@ -882,12 +1486,9 @@ index 0000000..058d4e3
 +                dcols[0][r] = o[0]; dcols[1][r] = o[1]; dcols[2][r] = o[2]; dcols[3][r] = o[3];
 +            }
 +        }
-+        // Tail <4 tokens using sign-free 4-row-unrolled Q4_0 GEMV!
 +        for (; ir1 < cne1; ++ir1) {
 +            const MmidRowMap rm = rows[ir1];
-+            const int64_t i11 = rm.i1 % ne11;
-+            const int64_t i12 = rm.i2;
-+            const int64_t flat_row = i11 + i12 * ne11;
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2, flat_row = i11 + i12 * ne11;
 +            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * n_q8_blocks;
@@ -899,14 +1500,11 @@ index 0000000..058d4e3
 +        return;
 +    }
 +
-+    // 2. Sign-free 4-row-unrolled AVX2 Q4_0 GEMV (for B=1..3 decode!)
 +    if (!is_tier_l && src0->type == GGML_TYPE_Q4_0 && vec_dot_type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F32) {
 +        const uint8_t * wbase = (const uint8_t *) expert_slice_ptr;
 +        for (int64_t ir1 = 0; ir1 < cne1; ++ir1) {
 +            const MmidRowMap rm = rows[ir1];
-+            const int64_t i11 = rm.i1 % ne11;
-+            const int64_t i12 = rm.i2;
-+            const int64_t flat_row = i11 + i12 * ne11;
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2, flat_row = i11 + i12 * ne11;
 +            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * n_q8_blocks;
@@ -918,40 +1516,28 @@ index 0000000..058d4e3
 +        return;
 +    }
 +
-+    // 3. Fast 4-row-unrolled AVX2 Q2_S GEMV (for HOBBIT cold-tail misses!)
 +    if (is_tier_l && dst->type == GGML_TYPE_F32) {
 +        const uint8_t * wbase = (const uint8_t *) expert_slice_ptr;
 +        for (int64_t ir1 = 0; ir1 < cne1; ++ir1) {
 +            const MmidRowMap rm = rows[ir1];
-+            const int64_t i11 = rm.i1 % ne11;
-+            const int64_t i12 = rm.i2;
-+            const int64_t flat_row = i11 + i12 * ne11;
++            const int64_t i11 = rm.i1 % ne11, i12 = rm.i2, flat_row = i11 + i12 * ne11;
 +            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * n_q8_blocks;
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
 +            int64_t r = r0;
-+            for (; r + 3 < r1; r += 4) {
-+                dot4_q2_s_ggml_q8_0_avx2(wbase + r * q2_row_stride, q2_row_stride, xq, xsums, dcol + r, (int) ne00);
-+            }
-+            for (; r < r1; ++r) {
-+                dcol[r] = dot_q2_s_ggml_q8_0_avx2((const BlockQ2_S *)(wbase + r * q2_row_stride), xq, xsums, (int) ne00);
-+            }
++            for (; r + 3 < r1; r += 4) dot4_q2_s_ggml_q8_0_avx2(wbase + r * q2_row_stride, q2_row_stride, xq, xsums, dcol + r, (int) ne00);
++            for (; r < r1; ++r) dcol[r] = dot_q2_s_ggml_q8_0_avx2((const BlockQ2_S *)(wbase + r * q2_row_stride), xq, xsums, (int) ne00);
 +        }
 +        return;
 +    }
 +
-+    // 4. Universal fallback for ANY GGML quantization type (Q4_K, IQ4_XS, Q3_K, Q5_K, Q6_K, Q8_0, MXFP4, BF16 dst...)
 +    float tmp[16];
 +    for (int64_t ir1 = 0; ir1 < cne1; ++ir1) {
 +        const MmidRowMap rm = rows[ir1];
-+        const int64_t i11 = rm.i1 % ne11;
-+        const int64_t i12 = rm.i2;
-+        const int64_t flat_row = i11 + i12 * ne11;
-+        const char * scol = (const char *) src1_wdata +
-+            (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12));
++        const int64_t i11 = rm.i1 % ne11, i12 = rm.i2, flat_row = i11 + i12 * ne11;
++        const char * scol = (const char *) src1_wdata + (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12));
 +        char * dcol = (char *) dst->data + rm.i1 * nb1 + i12 * nb2;
-+
 +        if (!is_tier_l) {
 +            const char * wbase = (const char *) expert_slice_ptr;
 +            for (int64_t rr = r0; rr < r1; rr += 16) {
@@ -985,7 +1571,6 @@ index 0000000..058d4e3
 +        const struct ggml_tensor * src0 = op->src[0];
 +        const struct ggml_tensor * src1 = op->src[1];
 +        const struct ggml_tensor * ids  = op->src[2];
-+
 +        const enum ggml_type vec_dot_type = ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
 +        size_t ws = 0;
 +        if (src1->type != vec_dot_type) {
@@ -1046,7 +1631,7 @@ index 0000000..058d4e3
 +        };
 +        SharedCtrl * ctrl = (SharedCtrl *) wp;
 +
-+        // 1. Parallel quantize src1 -> vec_dot_type
++        // 1. Parallel quantize src1 -> Q8_0 + precompute per-block Q8 sums
 +        if (src1->type != vec_dot_type) {
 +            const int64_t ne10 = src1->ne[0];
 +            const int64_t ne11 = src1->ne[1];
@@ -1074,7 +1659,7 @@ index 0000000..058d4e3
 +            }
 +        }
 +
-+        // 2. Thread 0 groups rows & picks PATH A (decode/warm-cache) vs PATH B (sequential prefill)
++        // 2. Thread 0 groups rows & picks PATH A (decode/spec-verify/warm-cache) vs PATH B (sequential prefill)
 +        if (ith == 0) {
 +            memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
 +            int n_unique = 0;
@@ -1104,12 +1689,14 @@ index 0000000..058d4e3
 +                rt.ensure_cache_initialized();
 +                rt.finish_active_layer();
 +                if (role_ == ROLE_DOWN) {
-+                    // Check if all needed down slices were stashed during GATE_UP -> 0 bytes NVMe I/O!
 +                    bool all_stashed = true;
 +                    for (int e = 0; e < n_as; ++e) {
-+                        if (matrix_row_counts[e] > 0 && rt.get_prefill_down(layer_, (uint32_t) e) == nullptr) {
-+                            all_stashed = false;
-+                            break;
++                        if (matrix_row_counts[e] == 0) continue;
++                        if (rt.is_v2()) {
++                            const void *a, *b, *c;
++                            if (!rt.get_prefill_down_v2(layer_, (uint32_t)e, &a, &b, &c)) { all_stashed = false; break; }
++                        } else {
++                            if (!rt.get_prefill_down_v1(layer_, (uint32_t)e)) { all_stashed = false; break; }
 +                        }
 +                    }
 +                    ctrl->use_down_stash = all_stashed;
@@ -1121,8 +1708,10 @@ index 0000000..058d4e3
 +
 +        ggml_barrier(params->threadpool);
 +
++        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 8);
++
 +        // ====================================================================
-+        // PATH A: DECODE & MEDIUM PROMPTS (<= 56 unique experts)
++        // PATH A: DECODE, MTP SPECULATIVE VERIFY (M=1..8), & MEDIUM PROMPTS
 +        // ====================================================================
 +        if (!ctrl->is_prefill_stream) {
 +            auto & exps = rt.active_exps();
@@ -1130,40 +1719,51 @@ index 0000000..058d4e3
 +            uint8_t done_flags[64];
 +            memset(done_flags, 0, std::min<size_t>(n_exps, 64));
 +
-+            auto t_comp_start = std::chrono::steady_clock::now();
-+            double comp_accum_ms = 0.0;
++            const size_t blk_off_v2 = rt.is_v2() ? rt.role_block_offset_v2(role_) : 0;
 +
-+            // Step A1: Compute ALL ready experts (RAM HITS + finished prefetches) concurrently with DMA!
-+            for (size_t idx = 0; idx < n_exps; ++idx) {
-+                if (!exps[idx].ready) continue;
-+                done_flags[idx] = 1;
-+                const int32_t e = exps[idx].expert_id;
++            auto run_one = [&](const StrataRuntime::ActiveExpert & ae) {
++                const int32_t e = ae.expert_id;
 +                const int64_t cne1 = matrix_row_counts[e];
-+                if (cne1 == 0) continue;
++                if (cne1 == 0) return;
 +                const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+
-+                if (exps[idx].skipped) {
++                if (ae.skipped) {
 +                    if (ith == 0) {
 +                        for (int64_t r = 0; r < cne1; ++r)
 +                            memset((char *) dst->data + rows[r].i1 * dst->nb[1] + rows[r].i2 * dst->nb[2],
 +                                   0, dst->ne[0] * dst->nb[0]);
 +                    }
-+                    continue;
++                    return;
 +                }
++                if (rt.is_v2()) {
++                    const BlockBase2 * bptr  = (const BlockBase2 *)ae.base_ptr + blk_off_v2;
++                    const uint32_t   * p1ptr = ae.p1_ptr ? ((const uint32_t *)ae.p1_ptr + blk_off_v2) : nullptr;
++                    const uint32_t   * p0ptr = ae.p0_ptr ? ((const uint32_t *)ae.p0_ptr + blk_off_v2) : nullptr;
++                    compute_expert_v2_parallel(
++                        params, dst, src0, src1, bptr, p1ptr, p0ptr, ae.run_depth,
++                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                } else {
++                    const uint8_t * slice = (const uint8_t *)ae.buf + rt.role_offset_v1(role_, ae.is_tier_l);
++                    compute_expert_v1_parallel(
++                        params, dst, src0, src1, slice, ae.is_tier_l,
++                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
++                }
++            };
 +
-+                const uint8_t * slice = (const uint8_t *) exps[idx].buf + rt.role_offset(role_, exps[idx].is_tier_l);
-+                compute_expert_slice_parallel(
-+                    params, dst, src0, src1, slice, exps[idx].is_tier_l,
-+                    rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
-+                    vec_dot_type, vec_dot, from_float_dst);
++            auto t_comp_start = std::chrono::steady_clock::now();
++            double comp_accum_ms = 0.0;
++
++            for (size_t idx = 0; idx < n_exps; ++idx) {
++                if (!exps[idx].ready) continue;
++                done_flags[idx] = 1;
++                run_one(exps[idx]);
 +            }
 +
 +            ggml_barrier(params->threadpool);
-+            if (ith == 0 && n_tokens == 1) {
++            if (ith == 0 && is_decode_like) {
 +                comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
 +            }
 +
-+            // Step A2: Batch-reap ready CQEs -> 1 barrier per batch instead of 2 per expert!
 +            while (true) {
 +                if (ith == 0) {
 +                    int32_t cnt = 0;
@@ -1173,9 +1773,7 @@ index 0000000..058d4e3
 +                        for (size_t idx = 0; idx < n_exps; ++idx) {
 +                            if (!done_flags[idx]) {
 +                                any_left = true;
-+                                if (exps[idx].ready && cnt < 64) {
-+                                    ctrl->batch_idxs[cnt++] = (int32_t) idx;
-+                                }
++                                if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[cnt++] = (int32_t) idx;
 +                            }
 +                        }
 +                        if (cnt > 0 || !any_left) break;
@@ -1192,26 +1790,15 @@ index 0000000..058d4e3
 +                for (int32_t bi = 0; bi < bcnt; ++bi) {
 +                    int32_t idx = ctrl->batch_idxs[bi];
 +                    done_flags[idx] = 1;
-+                    const int32_t e = exps[idx].expert_id;
-+                    const int64_t cne1 = matrix_row_counts[e];
-+                    if (cne1 > 0 && !exps[idx].skipped) {
-+                        const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+                        const uint8_t * slice = (const uint8_t *) exps[idx].buf + rt.role_offset(role_, exps[idx].is_tier_l);
-+                        compute_expert_slice_parallel(
-+                            params, dst, src0, src1, slice, exps[idx].is_tier_l,
-+                            rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
-+                            vec_dot_type, vec_dot, from_float_dst);
-+                    }
++                    run_one(exps[idx]);
 +                }
 +                ggml_barrier(params->threadpool);
-+                if (ith == 0 && n_tokens == 1) {
++                if (ith == 0 && is_decode_like) {
 +                    comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
 +                }
 +            }
 +
-+            if (ith == 0 && n_tokens == 1) {
-+                rt.add_moe_compute_ms(comp_accum_ms);
-+            }
++            if (ith == 0 && is_decode_like) rt.add_moe_compute_ms(comp_accum_ms);
 +
 +            if (role_ == ROLE_DOWN) {
 +                ggml_barrier(params->threadpool);
@@ -1222,113 +1809,156 @@ index 0000000..058d4e3
 +        }
 +
 +        // ====================================================================
-+        // PATH B: ZERO-REREAD LAYER-STREAMING SEQUENTIAL PREFILL!
++        // PATH B: ZERO-REREAD LAYER-STREAMING SEQUENTIAL PREFILL (v1 & v2!)
 +        // ====================================================================
-+        // Fast path for ROLE_DOWN: ALL down_proj weights were stashed in RAM during GATE_UP -> 0 bytes NVMe I/O!
 +        if (ctrl->use_down_stash) {
 +            for (int e = 0; e < n_as; ++e) {
 +                int64_t cne1 = matrix_row_counts[e];
 +                if (cne1 == 0) continue;
-+                const uint8_t * dptr = rt.get_prefill_down(layer_, (uint32_t) e);
 +                const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+                compute_expert_slice_parallel(
-+                    params, dst, src0, src1, dptr, false,
-+                    rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
-+                    vec_dot_type, vec_dot, from_float_dst);
++                if (rt.is_v2()) {
++                    const void *b = nullptr, *p1 = nullptr, *p0 = nullptr;
++                    rt.get_prefill_down_v2(layer_, (uint32_t)e, &b, &p1, &p0);
++                    compute_expert_v2_parallel(
++                        params, dst, src0, src1, (const BlockBase2 *)b, (const uint32_t *)p1, (const uint32_t *)p0,
++                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                } else {
++                    const uint8_t * dptr = rt.get_prefill_down_v1(layer_, (uint32_t)e);
++                    compute_expert_v1_parallel(
++                        params, dst, src0, src1, dptr, false,
++                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
++                }
 +            }
 +            ggml_barrier(params->threadpool);
-+            if (ith == 0 && layer_ == (int) rt.header().n_layers - 1) {
-+                // Free temporary 136 MiB prefill down-stash physical pages immediately after prefill!
-+                rt.release_prefill_down_pages();
-+            }
++            if (ith == 0 && layer_ == (int)rt.header().n_layers - 1) rt.release_prefill_down_pages();
 +            return true;
 +        }
 +
-+        // First compute any active experts ALREADY resident in StrataCache (0 bytes NVMe I/O!)
-+        const size_t rec_bytes = (size_t) rt.header().tier_h_record_bytes;
-+        const size_t roff      = rt.role_offset(role_, false);
-+        const size_t down_off  = rt.role_offset(ROLE_DOWN, false);
++        const size_t rec_bytes  = (size_t)rt.header().tier_h_record_bytes;
++        const size_t v2_base_b  = rt.is_v2() ? (size_t)v2_base_bytes(rt.header()) : 0;
++        const size_t v2_plane_b = rt.is_v2() ? (size_t)v2_plane_bytes(rt.header()) : 0;
++        const size_t blk_off_v2 = rt.is_v2() ? rt.role_block_offset_v2(role_) : 0;
++        const size_t dn_off_v2  = rt.is_v2() ? rt.role_block_offset_v2(ROLE_DOWN) : 0;
++        const size_t roff_v1    = rt.is_v2() ? 0 : rt.role_offset_v1(role_, false);
++        const size_t down_v1    = rt.is_v2() ? 0 : rt.role_offset_v1(ROLE_DOWN, false);
 +
++        // 1. Compute any active experts ALREADY resident at full b=4 in RAM cache (0 bytes NVMe I/O!)
 +        uint8_t expert_done[512];
 +        memset(expert_done, 0, std::min<int>(n_as, 512));
 +        for (int e = 0; e < n_as && e < 512; ++e) {
 +            int64_t cne1 = matrix_row_counts[e];
 +            if (cne1 == 0) continue;
-+            const void * cptr = rt.cache().peek_cached_tier_h((uint32_t) layer_, (uint32_t) e);
-+            if (!cptr) continue;
-+            expert_done[e] = 1;
-+            if (ith == 0 && role_ != ROLE_DOWN) {
-+                rt.stash_prefill_down((uint32_t) e, (const uint8_t *) cptr + down_off);
-+                rt.cache().observe((uint32_t) layer_, (uint32_t) e, 0.25f * std::min<float>(6.0f, (float) cne1));
-+            }
 +            const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+            compute_expert_slice_parallel(
-+                params, dst, src0, src1, (const uint8_t *) cptr + roff, false,
-+                rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
-+                vec_dot_type, vec_dot, from_float_dst);
++            if (rt.is_v2()) {
++                const void *cb = nullptr, *cp1 = nullptr, *cp0 = nullptr;
++                if (!rt.bp_cache().peek_full_b4((uint32_t)layer_, (uint32_t)e, &cb, &cp1, &cp0)) continue;
++                expert_done[e] = 1;
++                if (ith == 0 && role_ != ROLE_DOWN) {
++                    rt.stash_prefill_down_v2((uint32_t)e,
++                                             (const BlockBase2 *)cb + dn_off_v2,
++                                             (const uint32_t *)cp1  + dn_off_v2,
++                                             (const uint32_t *)cp0  + dn_off_v2);
++                    rt.bp_cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                }
++                compute_expert_v2_parallel(
++                    params, dst, src0, src1,
++                    (const BlockBase2 *)cb + blk_off_v2,
++                    (const uint32_t *)cp1  + blk_off_v2,
++                    (const uint32_t *)cp0  + blk_off_v2,
++                    4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++            } else {
++                const void * cptr = rt.cache().peek_cached_tier_h((uint32_t)layer_, (uint32_t)e);
++                if (!cptr) continue;
++                expert_done[e] = 1;
++                if (ith == 0 && role_ != ROLE_DOWN) {
++                    rt.stash_prefill_down_v1((uint32_t)e, (const uint8_t *)cptr + down_v1);
++                    rt.cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                }
++                compute_expert_v1_parallel(
++                    params, dst, src0, src1, (const uint8_t *)cptr + roff_v1, false,
++                    rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                    vec_dot_type, vec_dot, from_float_dst);
++            }
 +        }
 +        ggml_barrier(params->threadpool);
 +
-+        // Sequential 4-expert (12.8 MiB) ping-pong streaming for uncached experts (+ prefill-to-cache warming!)
++        // 2. Sequential 4-disk-slot (12.8 MiB) ping-pong streaming (CLIQ0001 aware via slot_to_expert!)
 +        const uint32_t C = StrataRuntime::PREFILL_CHUNK_EXPS;
 +        const uint32_t n_chunks = (hdr_n_experts() + C - 1) / C;
 +
 +        uint32_t active_chunks[128];
 +        size_t n_active_chunks = 0;
 +        for (uint32_t ch = 0; ch < n_chunks && n_active_chunks < 128; ++ch) {
-+            uint32_t e0 = ch * C;
-+            uint32_t cnt = std::min(C, hdr_n_experts() - e0);
++            uint32_t d0 = ch * C;
++            uint32_t cnt = std::min(C, hdr_n_experts() - d0);
 +            bool used = false;
 +            for (uint32_t j = 0; j < cnt; ++j) {
-+                if (matrix_row_counts[e0 + j] > 0 && !expert_done[e0 + j]) { used = true; break; }
++                uint32_t e = rt.slot_to_expert((uint32_t)layer_, d0 + j);
++                if (e < (uint32_t)n_as && matrix_row_counts[e] > 0 && !expert_done[e]) { used = true; break; }
 +            }
 +            if (used) active_chunks[n_active_chunks++] = ch;
 +        }
 +        if (n_active_chunks == 0) return true;
 +
 +        if (ith == 0) {
-+            uint32_t e0 = active_chunks[0] * C;
-+            uint32_t cnt = std::min(C, hdr_n_experts() - e0);
-+            rt.kick_prefill_chunk((uint32_t) layer_, e0, cnt, 0);
++            uint32_t d0 = active_chunks[0] * C;
++            rt.kick_prefill_chunk((uint32_t)layer_, d0, std::min(C, hdr_n_experts() - d0), 0);
 +        }
 +
 +        for (size_t ci = 0; ci < n_active_chunks; ++ci) {
 +            int cur_ping = (int)(ci & 1);
-+            uint32_t ch = active_chunks[ci];
-+            uint32_t e0 = ch * C;
-+            uint32_t cnt = std::min(C, hdr_n_experts() - e0);
++            uint32_t ch  = active_chunks[ci];
++            uint32_t d0  = ch * C;
++            uint32_t cnt = std::min(C, hdr_n_experts() - d0);
 +
 +            if (ith == 0) {
 +                rt.wait_prefill_chunk();
 +                if (ci + 1 < n_active_chunks) {
-+                    uint32_t nch = active_chunks[ci + 1];
-+                    uint32_t ne0 = nch * C;
-+                    uint32_t ncnt = std::min(C, hdr_n_experts() - ne0);
-+                    rt.kick_prefill_chunk((uint32_t) layer_, ne0, ncnt, cur_ping ^ 1);
++                    uint32_t nd0 = active_chunks[ci + 1] * C;
++                    rt.kick_prefill_chunk((uint32_t)layer_, nd0, std::min(C, hdr_n_experts() - nd0), cur_ping ^ 1);
 +                }
 +            }
 +            ggml_barrier(params->threadpool);
 +
-+            const uint8_t * base = (const uint8_t *) rt.prefill_buf(cur_ping);
++            const uint8_t * base = (const uint8_t *)rt.prefill_buf(cur_ping);
 +            for (uint32_t j = 0; j < cnt; ++j) {
-+                uint32_t e = e0 + j;
++                uint32_t e = rt.slot_to_expert((uint32_t)layer_, d0 + j);
++                if (e >= (uint32_t)n_as) continue;
 +                int64_t cne1 = matrix_row_counts[e];
 +                if (cne1 == 0 || expert_done[e]) continue;
++                const uint8_t * rec = base + j * rec_bytes;
++                const MmidRowMap * rows = matrix_rows + (size_t)e * (n_ids * n_tokens);
 +
-+                // Stash down_proj slice + zero-I/O pre-warm StrataCache with hot prompt experts!
-+                if (ith == 0 && role_ != ROLE_DOWN) {
-+                    rt.stash_prefill_down(e, base + j * rec_bytes + down_off);
-+                    rt.cache().observe((uint32_t) layer_, e, 0.25f * std::min<float>(6.0f, (float) cne1));
-+                    if (cne1 >= 2 || !rt.cache().is_full()) {
-+                        rt.cache().admit_from_buffer((uint32_t) layer_, e, base + j * rec_bytes, rec_bytes);
++                if (rt.is_v2()) {
++                    const BlockBase2 * bptr  = (const BlockBase2 *)rec;
++                    const uint32_t   * p1ptr = (const uint32_t *)(rec + v2_base_b);
++                    const uint32_t   * p0ptr = (const uint32_t *)(rec + v2_base_b + v2_plane_b);
++                    if (ith == 0 && role_ != ROLE_DOWN) {
++                        rt.stash_prefill_down_v2(e, bptr + dn_off_v2, p1ptr + dn_off_v2, p0ptr + dn_off_v2);
++                        rt.bp_cache().observe((uint32_t)layer_, e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                        if (cne1 >= 2 || !rt.bp_cache().base_is_full()) {
++                            rt.bp_cache().admit_from_prefill_buffers((uint32_t)layer_, e, bptr, p1ptr, p0ptr,
++                                                                     /*want_suffix=*/(cne1 >= 2 || rt.cfg().mode == StrataModeCfg::EXACT));
++                        }
 +                    }
++                    compute_expert_v2_parallel(
++                        params, dst, src0, src1,
++                        bptr + blk_off_v2, p1ptr + blk_off_v2, p0ptr + blk_off_v2,
++                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont, vec_dot_type);
++                } else {
++                    if (ith == 0 && role_ != ROLE_DOWN) {
++                        rt.stash_prefill_down_v1(e, rec + down_v1);
++                        rt.cache().observe((uint32_t)layer_, e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                        if (cne1 >= 2 || !rt.cache().is_full()) {
++                            rt.cache().admit_from_buffer((uint32_t)layer_, e, rec, rec_bytes);
++                        }
++                    }
++                    compute_expert_v1_parallel(
++                        params, dst, src0, src1, rec + roff_v1, false,
++                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        vec_dot_type, vec_dot, from_float_dst);
 +                }
-+
-+                const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
-+                compute_expert_slice_parallel(
-+                    params, dst, src0, src1, base + j * rec_bytes + roff, false,
-+                    rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
-+                    vec_dot_type, vec_dot, from_float_dst);
 +            }
 +            ggml_barrier(params->threadpool);
 +        }
@@ -1338,7 +1968,6 @@ index 0000000..058d4e3
 +
 +private:
 +    uint32_t hdr_n_experts() const { return StrataRuntime::instance().header().n_experts; }
-+
 +    int        layer_;
 +    StrataRole role_;
 +};
@@ -1463,40 +2092,61 @@ index 0000000..058d4e3
 +    if (!rt.enabled() || !tensor || !tensor->name[0]) return;
 +
 +    if (strncmp(tensor->name, "ffn_moe_weights_norm-", 21) == 0) {
-+        if (tensor->type == GGML_TYPE_F32 && tensor->ne[1] == 1 && tensor->data) {
++        if (tensor->type == GGML_TYPE_F32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
 +            int layer = atoi(tensor->name + 21);
-+            rt.record_layer_probs(layer, (const float *) tensor->data, (int) tensor->ne[0]);
++            rt.record_layer_probs(layer, (const float *) tensor->data, (int) tensor->ne[0], (int) tensor->ne[1]);
 +        }
 +        return;
 +    }
 +
 +    if (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) {
-+        if (tensor->type == GGML_TYPE_I32 && tensor->ne[1] == 1 && tensor->data) {
++        if (tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 8 && tensor->data) {
 +            int layer = atoi(tensor->name + 17);
 +            const struct ggml_tensor * logits = tensor->src[0];
 +            if (logits && logits->op == GGML_OP_ARGSORT) logits = logits->src[0];
 +            const float * ldata = (logits && logits->type == GGML_TYPE_F32) ? (const float *) logits->data : nullptr;
-+            int n_exp = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
++            size_t l_nb1 = logits ? logits->nb[1] : 0;
++            int n_exp  = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
 +            int n_used = std::min<int>((int) tensor->ne[0], (int) rt.header().top_k);
-+            rt.prefetch_layer_decode(layer, (const int32_t *) tensor->data, ldata, n_used, n_exp);
++            rt.prefetch_layer_decode(layer, (const int32_t *) tensor->data, tensor->nb[1],
++                                     ldata, l_nb1, n_used, n_exp, (int) tensor->ne[1]);
 +        }
 +        return;
 +    }
 +}
 +
++bool  ggml_backend_cpu_stratamoe_missstop_enabled(void) { return StrataRuntime::instance().missstop_enabled(); }
++float ggml_backend_cpu_stratamoe_get_miss_rate(void)    { return StrataRuntime::instance().ewma_miss_rate(); }
++void  ggml_backend_cpu_stratamoe_set_survival(const float * probs, int n_tokens) {
++    StrataRuntime::instance().set_survival(probs, n_tokens);
++}
++void  ggml_backend_cpu_stratamoe_record_spec_stats(int n_drafted, int n_stopped_early) {
++    StrataRuntime::instance().record_spec_stats(n_drafted, n_stopped_early);
++}
++
++bool  ggml_backend_cpu_stratamoe_bitaudit_enabled(void) { return StrataRuntime::instance().bitaudit_enabled(); }
++float ggml_backend_cpu_stratamoe_bitaudit_tau(void)     { return StrataRuntime::instance().bitaudit_tau(); }
++void  ggml_backend_cpu_stratamoe_begin_batch(bool force_exact4) {
++    StrataRuntime::instance().begin_batch(force_exact4);
++}
++bool  ggml_backend_cpu_stratamoe_batch_used_sub4(void) { return StrataRuntime::instance().batch_used_sub4(); }
++void  ggml_backend_cpu_stratamoe_record_audit(bool rolled_back) {
++    StrataRuntime::instance().record_audit(rolled_back);
++}
++
 +} // extern "C"
 diff --git a/ggml/src/ggml-cpu/stratamoe.h b/ggml/src/ggml-cpu/stratamoe.h
 new file mode 100644
-index 0000000..f5cc9b4
+index 0000000..7d7ca8e
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,41 @@
 +#pragma once
-+// StrataMoE Storage-Native Tiered MoE Backend for ggml-cpu
-+// Provides CPU_STRATAMOE extra buffer type for streaming 20B-35B+ sparse MoE models
-+// from NVMe SSD via O_DIRECT + io_uring with scan-resistant RAM caching, HOBBIT
-+// mixed-precision cold-tail tiering, parallel shared-MLP overlap, and an elastic
-+// OS memory governor.
++// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
++// Supports both .stmoe v1 (Q4_0 + Q2_S shadow) and .stmoe v2 (progressive 3-plane
++// exact-lossless MSB-Q4_0 + Dual-Pool Suffix-First Gated-CRF cache + io_uring READV),
++// parallel shared-MLP overlap (M=1..8), MissStop confidence gating, BitAudit logit-margin
++// exactness rollback, co-activation clique ordering, and an Elastic OS Memory Governor.
 +
 +#include "ggml-backend.h"
 +#include "ggml.h"
@@ -1505,25 +2155,157 @@ index 0000000..f5cc9b4
 +extern "C" {
 +#endif
 +
-+// Returns the CPU_STRATAMOE extra buffer type if STRATAMOE_PACK env var is set, else NULL.
-+ggml_backend_buffer_type_t ggml_backend_cpu_stratamoe_buffer_type(void);
++#if defined(__GNUC__)
++#define STRATAMOE_EXPORT __attribute__((visibility("default")))
++#else
++#define STRATAMOE_EXPORT
++#endif
 +
-+// Returns true if StrataMoE is active for this process.
-+bool ggml_backend_cpu_stratamoe_is_enabled(void);
++// Core ggml-cpu extra buffer type registration & post-op prefetch hook
++STRATAMOE_EXPORT ggml_backend_buffer_type_t ggml_backend_cpu_stratamoe_buffer_type(void);
++STRATAMOE_EXPORT bool ggml_backend_cpu_stratamoe_is_enabled(void);
++STRATAMOE_EXPORT void ggml_backend_cpu_stratamoe_on_tensor_done(const struct ggml_tensor * tensor);
 +
-+// Optional post-op hook invoked from ggml_compute_forward on thread 0 when router top-k or
-+// normalized router weights finish computing (enables Gemma 4 parallel shared-MLP overlap
-+// and exact probability-gated HOBBIT / Turbo decisions).
-+void ggml_backend_cpu_stratamoe_on_tensor_done(const struct ggml_tensor * tensor);
++// MissStop speculative drafting hooks (called from common/speculative.cpp)
++STRATAMOE_EXPORT bool  ggml_backend_cpu_stratamoe_missstop_enabled(void);
++STRATAMOE_EXPORT float ggml_backend_cpu_stratamoe_get_miss_rate(void);
++STRATAMOE_EXPORT void  ggml_backend_cpu_stratamoe_set_survival(const float * probs, int n_tokens);
++STRATAMOE_EXPORT void  ggml_backend_cpu_stratamoe_record_spec_stats(int n_drafted, int n_stopped_early);
++
++// BitAudit logit-margin exactness rollback hooks (called from src/llama-context.cpp)
++STRATAMOE_EXPORT bool  ggml_backend_cpu_stratamoe_bitaudit_enabled(void);
++STRATAMOE_EXPORT float ggml_backend_cpu_stratamoe_bitaudit_tau(void);
++STRATAMOE_EXPORT void  ggml_backend_cpu_stratamoe_begin_batch(bool force_exact4);
++STRATAMOE_EXPORT bool  ggml_backend_cpu_stratamoe_batch_used_sub4(void);
++STRATAMOE_EXPORT void  ggml_backend_cpu_stratamoe_record_audit(bool rolled_back);
 +
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index eaa7e7f..0cf90a9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -26,6 +26,30 @@
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
++#ifdef __linux__
++#include <dlfcn.h>
++#endif
++
++// StrataMoE BitAudit runtime hooks (resolved lazily via dlsym so non-StrataMoE builds link cleanly)
++namespace {
++struct StrataAuditHooks {
++    bool  (*enabled)(void)      = nullptr;
++    float (*tau)(void)          = nullptr;
++    void  (*begin_batch)(bool)  = nullptr;
++    bool  (*used_sub4)(void)    = nullptr;
++    void  (*record_audit)(bool) = nullptr;
++    StrataAuditHooks() {
++#ifdef __linux__
++        enabled      = (bool  (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_bitaudit_enabled");
++        tau          = (float (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_bitaudit_tau");
++        begin_batch  = (void  (*)(bool)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_begin_batch");
++        used_sub4    = (bool  (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_batch_used_sub4");
++        record_audit = (void  (*)(bool)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_record_audit");
++#endif
++    }
++    static const StrataAuditHooks & get() { static StrataAuditHooks h; return h; }
++};
++} // namespace
+ 
+ //
+ // llama_context
+@@ -3001,6 +3025,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     const int64_t n_vocab = vocab.n_tokens();
+ 
++    // StrataMoE BitAudit: track pre-batch KV positions so uncertain margins can cleanly roll back to exact b=4
++    thread_local bool in_bitaudit_retry = false;
++    const auto & sa = StrataAuditHooks::get();
++    const bool audit_active = !in_bitaudit_retry &&
++                              model.hparams.n_expert > 0 &&
++                              !cparams.embeddings &&
++                              !batch_inp.tokens.empty() &&
++                              batch_inp.tokens.size() <= 8 &&
++                              sa.enabled && sa.enabled();
++    std::vector<std::pair<llama_seq_id, llama_pos>> audit_prev_pos;
++    if (audit_active) {
++        for (const auto & tok : batch_inp.tokens) {
++            for (auto sid : tok.seq_ids) {
++                bool found = false;
++                for (const auto & kv : audit_prev_pos) if (kv.first == sid) { found = true; break; }
++                if (!found) audit_prev_pos.emplace_back(sid, memory->seq_pos_max(sid));
++            }
++            if (tok.seq_ids.empty() && audit_prev_pos.empty()) {
++                audit_prev_pos.emplace_back(0, memory->seq_pos_max(0));
++            }
++        }
++        if (sa.begin_batch) sa.begin_batch(false);
++    }
++
+     // when computing embeddings, all tokens are output
+     const bool output_all   = cparams.embeddings;
+     // non-causal attention needs the whole sequence in one ubatch
+@@ -3488,6 +3536,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // wait for the computation to finish (automatically done when obtaining the model output)
+     //synchronize();
+ 
++    // StrataMoE BitAudit: check top-1 vs top-2 logit margin; roll back & upgrade to lossless b=4 if z_(1)-z_(2) < tau
++    if (audit_active && sa.used_sub4 && sa.used_sub4()) {
++        synchronize();
++        float min_margin = 1e30f;
++        bool checked_any = false;
++        for (int32_t ti = 0; ti < (int32_t) batch_inp.tokens.size(); ++ti) {
++            if (!output_all && !batch_inp.tokens[ti].output) continue;
++            const float * lg = get_logits_ith(ti);
++            if (!lg) continue;
++            checked_any = true;
++            float z1 = -1e30f, z2 = -1e30f;
++            for (int64_t v = 0; v < n_vocab; ++v) {
++                const float x = lg[v];
++                if (x > z1) { z2 = z1; z1 = x; }
++                else if (x > z2) { z2 = x; }
++            }
++            if (z1 - z2 < min_margin) min_margin = z1 - z2;
++        }
++        if (checked_any) {
++            const float tau = sa.tau ? sa.tau() : 1.20f;
++            if (min_margin < tau) {
++                for (const auto & kv : audit_prev_pos) {
++                    memory->seq_rm(kv.first, kv.second + 1, -1);
++                }
++                if (sa.record_audit) sa.record_audit(true);
++                if (sa.begin_batch)  sa.begin_batch(true);
++                in_bitaudit_retry = true;
++                const int rc_retry = decode(batch_inp);
++                in_bitaudit_retry = false;
++                if (sa.begin_batch) sa.begin_batch(false);
++                return rc_retry;
++            }
++            if (sa.record_audit) sa.record_audit(false);
++        }
++    }
++
+     return 0;
+ }
+ 
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..ea0d4c0 100644
+index 43d001b..e4663b2 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -1886,6 +1886,12 @@ bool llama_model_loader::load_all_data(
+@@ -14,6 +14,9 @@
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
++#ifdef __linux__
++#include <fcntl.h>
++#endif
+ 
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+@@ -1886,6 +1889,12 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -1536,6 +2318,33 @@ index 43d001b..ea0d4c0 100644
          const bool from_mapping = use_mmap || lazy.has(cur);
  
          if (from_mapping) {
+@@ -2018,6 +2027,12 @@ bool llama_model_loader::load_all_data(
+                     }
+                 }
+             }
++#ifdef __linux__
++            // StrataMoE: immediately release Spine file pages from OS page cache during -lm none load
++            if (getenv("STRATAMOE_PACK")) {
++                posix_fadvise(file->file_id(), (off_t) weight->offs, (off_t) n_size, POSIX_FADV_DONTNEED);
++            }
++#endif
+         }
+ 
+         size_done += n_size;
+@@ -2059,6 +2074,13 @@ bool llama_model_loader::load_all_data(
+                 }
+             }
+         }
++#ifdef __linux__
++        else if (getenv("STRATAMOE_PACK")) {
++            for (const auto & file : files) {
++                posix_fadvise(file->file_id(), 0, 0, POSIX_FADV_DONTNEED);
++            }
++        }
++#endif
+         if (progress_callback) {
+             // Even though the model is done loading, we still honor
+             // cancellation since we need to free allocations.
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 2ad84fe..28d19f6 100644
 --- a/src/llama-model.cpp

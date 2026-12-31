@@ -7,6 +7,7 @@
 //  - Adjacent-Record Read Coalescing (merges contiguous disk slots into single 6-12 MiB reads @ 3.13 GB/s!)
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -22,8 +24,11 @@ namespace stratamoe {
 struct IoRequest {
     uint64_t file_offset;
     uint32_t length;
-    void*    dst_buf;     // Must be 4 KiB aligned
+    void*    dst_buf;     // Must be 4 KiB aligned (used when iov_cnt <= 1)
     uint64_t tag;         // Caller-supplied completion tag
+    uint8_t  iov_cnt = 0; // 0 or 1 -> IORING_OP_READ; 2..3 -> scatter-gather IORING_OP_READV
+    void*    iov_bufs[3] = {nullptr, nullptr, nullptr};
+    uint32_t iov_lens[3] = {0, 0, 0};
 };
 
 struct IoCompletion {
@@ -63,7 +68,7 @@ public:
     int fd() const { return fd_; }
     uint32_t inflight() const { return inflight_; }
 
-    // Queue a single 4 KiB-aligned O_DIRECT read (does not enter kernel until submit())
+    // Queue a single 4 KiB-aligned O_DIRECT read or scatter-gather readv (does not enter kernel until submit())
     bool enqueue_read(const IoRequest& req) {
         uint32_t tail = *sq_tail_;
         uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
@@ -71,12 +76,23 @@ public:
         uint32_t idx = tail & (*sq_mask_);
         struct io_uring_sqe* sqe = &sqes_[idx];
         memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READ;
         sqe->fd = fd_;
         sqe->off = req.file_offset;
-        sqe->addr = (uint64_t)(uintptr_t)req.dst_buf;
-        sqe->len = req.length;
         sqe->user_data = req.tag;
+        if (req.iov_cnt >= 2 && req.iov_cnt <= 3) {
+            struct iovec* iovs = iov_ring_[idx].data();
+            for (uint8_t k = 0; k < req.iov_cnt; ++k) {
+                iovs[k].iov_base = req.iov_bufs[k];
+                iovs[k].iov_len  = req.iov_lens[k];
+            }
+            sqe->opcode = IORING_OP_READV;
+            sqe->addr   = (uint64_t)(uintptr_t)iovs;
+            sqe->len    = req.iov_cnt;
+        } else {
+            sqe->opcode = IORING_OP_READ;
+            sqe->addr   = (uint64_t)(uintptr_t)req.dst_buf;
+            sqe->len    = req.length;
+        }
         sq_array_[idx] = idx;
         __atomic_store_n(sq_tail_, tail + 1, __ATOMIC_RELEASE);
         pending_submit_++;
@@ -190,6 +206,7 @@ private:
         cq_tail_  = (uint32_t*)((char*)cq_ptr_ + p.cq_off.tail);
         cq_mask_  = (uint32_t*)((char*)cq_ptr_ + p.cq_off.ring_mask);
         cqes_     = (struct io_uring_cqe*)((char*)cq_ptr_ + p.cq_off.cqes);
+        iov_ring_.assign(sq_entries_, {});
         return true;
     }
 
@@ -199,6 +216,7 @@ private:
     void* sq_ptr_ = nullptr; size_t sq_map_sz_ = 0;
     void* cq_ptr_ = nullptr; size_t cq_map_sz_ = 0;
     struct io_uring_sqe* sqes_ = nullptr; size_t sqes_sz_ = 0;
+    std::vector<std::array<struct iovec, 3>> iov_ring_;
 
     uint32_t* sq_head_ = nullptr;
     uint32_t* sq_tail_ = nullptr;

@@ -8,9 +8,10 @@
 
 namespace stratamoe {
 
-static constexpr uint32_t STMOE_MAGIC = 0x454F4D53; // "SMOE"
-static constexpr uint32_t STMOE_VERSION = 1;
-static constexpr uint64_t STMOE_ALIGN = 4096ULL;    // Mandatory 4 KiB alignment for O_DIRECT
+static constexpr uint32_t STMOE_MAGIC      = 0x454F4D53; // "SMOE"
+static constexpr uint32_t STMOE_VERSION    = 1;
+static constexpr uint32_t STMOE_VERSION_V2 = 2;          // Progressive 3-plane exact-lossless MSB-Q4_0
+static constexpr uint64_t STMOE_ALIGN      = 4096ULL;    // Mandatory 4 KiB alignment for O_DIRECT
 
 inline constexpr uint64_t align_up(uint64_t v, uint64_t a = STMOE_ALIGN) {
     return (v + a - 1ULL) & ~(a - 1ULL);
@@ -100,14 +101,41 @@ struct SpineTensorDesc {
 static constexpr uint32_t FLAG_HAS_Q2_SHADOW       = 1u << 0;
 static constexpr uint32_t FLAG_PARALLEL_SHARED_MLP = 1u << 1;
 static constexpr uint32_t FLAG_K_EQ_V_GLOBAL       = 1u << 2;
+static constexpr uint32_t FLAG_BITPLANE_V2         = 1u << 3; // Progressive 3-plane [Base(2b) | P1(1b) | P0(1b)]
+static constexpr uint32_t FLAG_CLIQUE_ORDERED      = 1u << 4; // lba_map_ uses co-activation clique disk ordering
 
-// Helper to compute exact byte offset of an expert on disk
+inline bool is_v2_bitplane(const StmoeHeader& h) {
+    return (h.version >= STMOE_VERSION_V2) && ((h.flags & FLAG_BITPLANE_V2) != 0);
+}
+
+// v2 bitplane geometry helpers (stored inside existing header slots for 100% 4 KiB ABI compatibility):
+//   tier_h_gate_up_bytes = n_blocks_gu   (number of 32-weight blocks in gate_up)
+//   tier_h_down_bytes    = n_blocks_down (number of 32-weight blocks in down)
+//   tier_l_gate_up_bytes = base_bytes    (align_up((gu+down)*10, 4096))
+//   tier_l_down_bytes    = plane_bytes   (align_up((gu+down)*4,  4096))
+//   tier_h_record_bytes  = base_bytes + 2 * plane_bytes
+inline uint64_t v2_n_blocks_gu(const StmoeHeader& h)   { return h.tier_h_gate_up_bytes; }
+inline uint64_t v2_n_blocks_down(const StmoeHeader& h) { return h.tier_h_down_bytes; }
+inline uint64_t v2_base_bytes(const StmoeHeader& h)    { return h.tier_l_gate_up_bytes; }
+inline uint64_t v2_plane_bytes(const StmoeHeader& h)   { return h.tier_l_down_bytes; }
+
+inline uint64_t v2_base_offset(const StmoeHeader& h, uint32_t layer, uint32_t disk_slot) {
+    return h.tier_h_offset + ((uint64_t)layer * h.n_experts + disk_slot) * h.tier_h_record_bytes;
+}
+inline uint64_t v2_p1_offset(const StmoeHeader& h, uint32_t layer, uint32_t disk_slot) {
+    return v2_base_offset(h, layer, disk_slot) + v2_base_bytes(h);
+}
+inline uint64_t v2_p0_offset(const StmoeHeader& h, uint32_t layer, uint32_t disk_slot) {
+    return v2_base_offset(h, layer, disk_slot) + v2_base_bytes(h) + v2_plane_bytes(h);
+}
+
+// Helper to compute exact byte offset of an expert on disk (v1 & v2 base)
 inline uint64_t expert_disk_offset(const StmoeHeader& h,
                                    uint32_t layer,
                                    uint32_t disk_slot,
                                    bool use_tier_l) {
     uint64_t idx = (uint64_t)layer * h.n_experts + disk_slot;
-    if (use_tier_l) {
+    if (use_tier_l && !is_v2_bitplane(h)) {
         return h.tier_l_offset + idx * h.tier_l_record_bytes;
     }
     return h.tier_h_offset + idx * h.tier_h_record_bytes;

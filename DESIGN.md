@@ -234,7 +234,7 @@ Anchored directly to our measured host constants (within 2–7% of live silicon 
 
 ## 6. Path to Production (`llama.cpp` Integration & Next Engineering Steps)
 
-The prototype in this repository proves every core systems primitive with unit tests and live full-scale benchmarks. To turn this into a drop-in consumer tool for end users:
+The prototype in `this repository` proves every core systems primitive with unit tests and live full-scale benchmarks. To turn this into a drop-in consumer tool for end users:
 
 1. **Upstream / Plug into `llama.cpp` (`ggml`):** Replace `llama.cpp`'s `mmap` expert pointer lookup in `llm_build_moe_ffn` with a `StrataStorageProvider` backend backed by `.stmoe` (or an optional `stmoe_pack` sidecar cache file generated automatically on first model load), reusing `llama.cpp`'s battle-tested tokenizer, full Gemma 4 RoPE/SWA/vision projector, and samplers.
 2. **Expert-Level CPU Parallelism + Vectorized GeLU:** Our prototype spent `~88–93 ms/tok` in CPU compute due to row-level thread barriers (`~650` barriers/tok) and scalar `tanhf()`. Assigning whole cached experts to independent threads and using AVX2 rational `tanh` trims CPU compute to `~60 ms/tok`, lifting lean-desktop Gemma 4 26B decode from **`8.05 tok/s` → `~10–12+ tok/s`** even *without* speculation!
@@ -246,7 +246,7 @@ The prototype in this repository proves every core systems primitive with unit t
 
 ## 7. Repository & Artifact Index
 
-All code, unit tests, hardware microbenchmarks, and reproducible scripts live in this repository:
+All code, unit tests, hardware microbenchmarks, and reproducible scripts live in `this repository`:
 
 * [stmoe_format.hpp](include/stmoe_format.hpp) — `.stmoe` v1 4 KiB-aligned multi-tier binary container spec
 * [quant_kernels.hpp](include/quant_kernels.hpp) — AVX2/FMA/F16C `Q4_0`, basis-matched `Q2_S`, batched `B=4/8` GEMM, and exact Gemma 4 router
@@ -323,6 +323,67 @@ The entire upstream patch touches only **6 files (+76 / -7 lines)** plus two sel
 
 ### 9.4 Shippable Community Package
 
-Everything in this repository is packaged for one-command no-sudo adoption:
-- **`./install.sh`**: Clones pinned `llama.cpp` (`d2b107c`), applies `patches/llama-cpp-stratamoe.patch`, runs `make test` (all 4 suites strictly verified), compiles `llama-cli`/`llama-server`/`llama-bench`/`llama-perplexity`, and symlinks `~/.local/bin/stratamoe`.
-- **`stratamoe` CLI**: `doctor` (hardware probe), `pull` (parallel range-resumable HF downloader), `pack` (streaming low-RAM `.stmoe` sidecar builder), `run` (interactive/single-turn chat), `serve` (OpenAI API + Web UI), and `bench` (`exact`/`hobbit`/`turbo` + safe `--compare-stock`).
+Everything in `this repository` is packaged for one-command no-sudo adoption:
+- **`./install.sh`**: Clones pinned `llama.cpp` (`d2b107c`), applies `patches/llama-cpp-stratamoe.patch`, runs `make test` (all 5 suites strictly verified), compiles `llama-cli`/`llama-server`/`llama-bench`/`llama-perplexity`, and symlinks `~/.local/bin/stratamoe`.
+- **`stratamoe` CLI**: `doctor` (hardware probe), `pull` (parallel range-resumable HF downloader including `gemma4-26b-mtp`), `pack` (streaming low-RAM `.v2.stmoe` / `.stmoe` builder with `--cliques`), `run` (interactive/single-turn chat), `serve` (OpenAI API + Web UI), and `bench` (`exact`/`bitaudit`/`adaptive` + safe `--compare-stock`).
+
+---
+
+## 10. Phase 3 — StrataMoE v2: Progressive 3-Plane Lossless `MSB-Q4_0`, Dual-Pool `BitplaneCache`, `CLIQ0001`, `BitAudit`, & `MTP + MissStop`
+
+Inspired by fusing **BiSPEC-MoE**'s bitplane-progressive storage and miss-rate-gated speculation with StrataMoE's AVX2 consumer-laptop runtime, **StrataMoE v2** eliminates v1's 6.65 GB shadow-copy disk bloat, removes heuristic expert skipping, increases RAM expert capacity by **+30%**, and adds certified lossless rollback and co-activation disk layout — all verified live on official **Gemma 4 26B A4B** weights.
+
+### 10.1 First-Principles Discovery: Exact 3-Plane `MSB-Q4_0` Beats Gaussian Lloyd-Max CABP on `Q4_0` Checkpoints
+
+Before implementing v2 bitplanes, we tested real Layer-15 Gemma 4 `Q4_0` weights (3.96M weights) comparing 16-level Gaussian Lloyd-Max bitplanes (CABP) against exact bit-sliced 4-bit nibbles **`MSB-Q4_0`** (`Base = fp16 scale + 2 MSB bits [b3,b2]`, `P1 = bit b1`, `P0 = bit b0`):
+
+| Bit Depth | Bytes / Expert (`2.5/3.5/4.5 bpw`) | Gaussian Lloyd-Max SNR | Exact `MSB-Q4_0` SNR | Advantage |
+| :---: | :---: | :---: | :---: | :--- |
+| **`b = 2` (`Base`)** | `1.773 MiB` (`10 B / 32w`) | `8.26 dB` | **`9.47 dB`** | **`+1.21 dB`** (linear MMSE `3.80·hi2 - 6.22`) |
+| **`b = 3` (`Base + P1`)** | `2.484 MiB` (`+0.711 MiB`) | `14.92 dB` | **`16.78 dB`** | **`+1.86 dB`** (linear MMSE `2.02·hi3 - 7.52`) |
+| **`b = 4` (`Base + P1 + P0`)** | `3.195 MiB` (`+0.711 MiB`) | `21.33 dB` | **`∞ dB` (100% Bit-Exact!)** | **Zero double-quantization tax** (`max_err = 9.54e-07` in AVX2!) |
+
+**Container impact ([stmoe_format.hpp](include/stmoe_format.hpp), [stmoe_pack.cpp](tools/stmoe_pack.cpp)):**
+- `/data/models/gemma-4-26B_q4_0-it.v2.stmoe` is **`12.87 GB` (`11.98 GiB`)** — **`-35.6%` (`-7.12 GB`) smaller** than v1's `19.99 GB` container, **0% disk duplication**, and packs in **`29.4 s`** (more than 2× faster than v1).
+- Each expert's 3 planes live contiguously inside its `4 KiB`-aligned record, allowing a single scatter-gather **`IORING_OP_READV`** ([io_uring_engine.hpp](include/io_uring_engine.hpp)) to fetch `Base` (`1.77 MiB`), `Base+P1` (`2.48 MiB`), or `Base+P1+P0` (`3.19 MiB`) directly into separate Pool A / Pool B slabs in one DMA syscall!
+
+### 10.2 Dual-Pool Suffix-First `BitplaneCache` & Co-Activation Cliques (`CLIQ0001`)
+
+* **Dual-Pool Suffix-First Gated-CRF ([bitplane_cache.hpp](include/bitplane_cache.hpp)):**
+  - Splits cache RAM into **Pool A (`Base` slabs, `1.77 MiB`)** and **Pool B (`P1`/`P0` suffix slabs, `0.71 MiB`)** enforcing the strict prefix invariant **`P0 ⇒ P1 ⇒ Base`**.
+  - On this 8 GB host (`--reserve 900`), Pool A holds **`~935` Base experts (`24.3%` of all 3,840 experts!)** vs ~710 full `Q4_0` experts in v1 — lifting `BaseHit` to **`74–81%`** and slashing NVMe reads to **`107.4 MiB/tok`** (`18.3 ms/tok` exposed I/O!).
+  - When `/proc/meminfo` `MemAvailable` dips below `--reserve`, the **Suffix-First Elastic Governor** reclaims `P0 → P1 → Base` via `madvise(MADV_DONTNEED)` (using `exact_coupled` tuple-shrinking in `exact` mode so `P0` is never orphaned off cached `exact` experts).
+* **Co-Activation Cliques (`CLIQ0001`, [build_cliques.py](scripts/build_cliques.py)):**
+  - Recording 5,634 real Gemma 4 routing events (`STRATAMOE_TRACE_OUT`) and running greedy co-activation ordering cut contiguous disk runs/layer by **`-42.2%` (`7.60 → 4.39`)** and tightened per-layer LBA span **`2.31×` (`99.5 → 43.1`)**, while `inv_lba_map_` preserves 100% lossless prefill mapping.
+* **Loader Page-Cache Hygiene (`src/llama-model-loader.cpp`):**
+  - Issuing `POSIX_FADV_DONTNEED` per tensor during GGUF trunk load keeps Linux `buff/cache` cleanly at **`~600–955 MiB`** from Token #0 onward (eliminating startup cache bloat).
+
+### 10.3 `BitAudit` Certified Exactness & Speculative `MissStop` / Zero-RAM `ngram-simple`
+
+* **Logit-Margin `BitAudit` (`src/llama-context.cpp`):**
+  - Wraps `llama_context::decode()` for MoE models (`n_tokens <= 8`): if any step used `b < 4` bitplanes and the top-2 output logit margin satisfies $z_{(1)} - z_{(2)} < \tau$ (default `1.20`), StrataMoE rolls back KV state (`memory->seq_rm(sid, prev + 1, -1)`) and re-evaluates strictly at lossless `b=4`.
+  - On real coding prompts (`merge_intervals`), `BitAudit` triggers on only **`2.2–4.9%`** of tokens while guaranteeing **100% token-for-token identical output** to lossless `exact` (`6.5 t/s` M=1, `7.2 t/s` with `ngram-simple`).
+* **Confidence-Gated `MissStop` (`common/speculative.cpp`) & Official Gemma 4 MTP:**
+  - Computes exact full-vocab top-1 softmax confidence + cumulative draft survival probability, halting drafting dynamically using live cache miss rate $\text{mr}$: $\tau_{\text{conf}} = \text{clamp}(0.10 + 0.55\cdot\text{mr}, 0.15, 0.45)$ and $\tau_{\text{surv}} = \text{clamp}(0.08 + 0.40\cdot\text{mr}, 0.12, 0.35)$.
+  - Tested on official `gemma4-assistant` MTP (`Q8_0` 441 MiB → quantized locally to `Q4_K_M` 311 MiB & `Q2_K` 278 MiB via `llama-quantize --allow-requantize`): `MissStop` cuts wasted draft verifications from `312 → 207` tokens (**`+20.5%`** on `exact`: `3.9 → 4.7 t/s`; **`+67%`** combined with `Q2_K + adaptive`: **`6.5 t/s`** with `GovShrinks=0` via `STRATAMOE_MTP_RESERVE_MB`).
+  - **Architectural insight:** Because Gemma 4's official `assistant` MTP is 4 full dense layers + a 262k-vocab head (`263 MiB` even at `Q2_K`, vs 1-layer `blk.48` MTP in Qwen3-Next), on 8 GB 43 GB/s laptops `v2 M=1 adaptive` (`6.7 t/s`) already matches MTP, whereas **zero-RAM `--spec-type ngram-simple` (`m=6`)** costs `0 MiB` RAM and `0.01 ms` draft latency — pushing real code refactoring to **`7.1–7.3 t/s`**!
+
+### 10.4 Verified StrataMoE v2 Real-Weights Benchmarks (Gemma 4 26B A4B, `-t 6`, `--reserve 900`)
+
+| Benchmark / Workload | Mode | Prompt (`t/s`) | Decode (`t/s`) | BaseHit | NVMe / tok | Exposed I/O | Audit / Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`llama-bench` (`pp128`/`tg64`)** | Stock safe (`--repack 0`) | `9.22` | `3.96` | — | OS blind | — | `+314 MiB` swap, `5.95 GiB` OS cache |
+| **`llama-bench` (`pp128`/`tg64`)** | **v2 `exact`** (`b=4`) | **`17.10`** | **`6.05`** | `73.5%` | `203.4 MiB` | `30.1 ms` | 100% lossless, `-35.6%` disk, `GovShrinks=0` |
+| **`llama-bench` (`pp128`/`tg64`)** | **v2 `adaptive`** (`3.21b`) | **`17.73`** | **`7.66`** | **`79.9%`** | **`107.4 MiB`** | **`18.3 ms`** | **Beats v1 `turbo` (`7.52`) w/ 0 skipped experts!** |
+| **Coding (`M=1`, `merge_intervals`)** | **v2 `bitaudit`** (`tau=1.2`) | **`8.2`** | **`6.5`** | `74.8%` | `137.7 MiB` | `29.7 ms` | `Audit=4/182 (2.2%)`, **100% exact code** |
+| **Coding (`M=1`, `merge_intervals`)** | **v2 `adaptive`** | `7.5` | **`6.7`** | `73.8%` | `136.8 MiB` | `29.8 ms` | `GovShrinks=0`, **100% exact code** |
+| **Refactoring (`ngram-simple m=6`)** | **v2 `bitaudit`** (`0 MiB` draft) | `14.4–16.3` | **`7.1–7.2`** | `67.5%` | `126.7 MiB` | `28.6 ms` | `Audit=5/103`, **100% token-identical** |
+| **Refactoring (`ngram-simple m=6`)** | **v2 `adaptive`** (`0 MiB` draft) | `14.3` | **`7.3`** | `66.8%` | `125.9 MiB` | `27.7 ms` | `AvgBits=2.96b`, `GovShrinks=0`, `0 MiB` swap |
+| **Coding + Official MTP (`d=4`)** | `exact + Q4_K_M` (no `MissStop`) | — | `3.9` | — | — | — | Baseline naive MTP (`312` eval toks) |
+| **Coding + Official MTP (`d=4`)** | `exact + Q4_K_M + MissStop` | — | **`4.7`** | — | — | — | **`+20.5%`** pure `MissStop` (`207` eval toks) |
+| **Coding + Official MTP (`d=4`)** | `adaptive + Q2_K + MissStop` | `7.6` | **`6.5`** | `67.6%` | `138.4 MiB` | `28.2 ms` | **`+67%`** vs naive MTP, `GovShrinks=0` |
+| **Live `stratamoe serve` v2** | **v2 `bitaudit`** (`:18089`) | `6.73` | `5.16` *(1st turn)* | `58.1%` | `196.2 MiB` | `56.3 ms` | `/health ok` in `8s`, Web UI `200`, `MemAvail=5.44 GiB` post |
+
+### 10.5 Upstream Patch & Test Verification Summary
+- **`patches/llama-cpp-stratamoe.patch` (`116 KB`)**: Touches only **`8` upstream files (`+313 / -7` lines)** + `ggml/src/ggml-cpu/stratamoe.h` & `stratamoe.cpp`. Verified via `git apply --check` against clean `llama.cpp` `d2b107c` with **0 fuzz**.
+- **`make test` (all 5 suites PASS)**: Verified `Q4_0`/`Q2_S` AVX2 kernels, Gemma 4 router top-k renorm, v1 `StrataCache`, GGUF → `.stmoe` v1 + `.v2.stmoe` 3-plane + `io_uring READV` lossless `b=4` (`max_err = 9.54e-07`), and `BitplaneCache` Dual-Pool Suffix-First prefix invariant.

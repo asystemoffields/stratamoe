@@ -9,6 +9,7 @@
 //  - --sidecar mode: omits redundant Zone 0 Spine (used directly alongside original .gguf in llama.cpp!)
 //  - Live progress output + integrity verification
 
+#include "../include/bitplane_kernels.hpp"
 #include "../include/quant_kernels.hpp"
 #include "../include/stmoe_format.hpp"
 
@@ -247,7 +248,8 @@ static bool is_routed_expert_tensor(const std::string& name, uint32_t& out_layer
 // Mode 1: High-Speed Single-Pass GGUF v3 -> .stmoe v1 Repacker
 // ============================================================================
 static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path,
-                         bool build_q2, bool sidecar, int n_threads) {
+                         bool build_q2, bool sidecar, bool v2_bitplane,
+                         const std::string& cliques_path, int n_threads) {
     auto t0 = std::chrono::steady_clock::now();
     int ifd = ::open(in_path.c_str(), O_RDONLY);
     if (ifd < 0) { perror("open input gguf"); return 1; }
@@ -333,22 +335,43 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
         : ((refL.gate->nbytes + refL.up->nbytes) / hdr.n_experts);
     uint64_t dn_exp_bytes = refL.down->nbytes / hdr.n_experts;
 
-    hdr.tier_h_gate_up_bytes = gu_exp_bytes;
-    hdr.tier_h_down_bytes    = dn_exp_bytes;
-    hdr.tier_h_record_bytes  = align_up(gu_exp_bytes + dn_exp_bytes, STMOE_ALIGN);
+    bool use_v2 = v2_bitplane && (refL.down->ttype == (uint32_t)QuantType::Q4_0);
+    bool can_q2 = false;
+    uint64_t v2_gu_blks = 0, v2_dn_blks = 0, v2_base_b = 0, v2_plane_b = 0;
 
-    // Build Tier-L Q2_S shadow tier automatically when Tier-H is Q4_0 and dims are multiple of 64!
-    bool can_q2 = build_q2 &&
-                  (refL.down->ttype == (uint32_t)QuantType::Q4_0) &&
-                  (hdr.hidden_size % 64 == 0) &&
-                  (hdr.moe_inter_size % 64 == 0);
-    if (can_q2) {
-        uint64_t gu_elems = (gu_exp_bytes / 18) * 32;
-        uint64_t dn_elems = (dn_exp_bytes / 18) * 32;
-        hdr.tier_l_gate_up_bytes = (gu_elems / 64) * sizeof(BlockQ2_S);
-        hdr.tier_l_down_bytes    = (dn_elems / 64) * sizeof(BlockQ2_S);
-        hdr.tier_l_record_bytes  = align_up(hdr.tier_l_gate_up_bytes + hdr.tier_l_down_bytes, STMOE_ALIGN);
-        hdr.flags |= FLAG_HAS_Q2_SHADOW;
+    if (use_v2) {
+        hdr.version = STMOE_VERSION_V2;
+        hdr.flags |= FLAG_BITPLANE_V2;
+        v2_gu_blks = gu_exp_bytes / sizeof(BlockQ4_0);
+        v2_dn_blks = dn_exp_bytes / sizeof(BlockQ4_0);
+        uint64_t tot_blks = v2_gu_blks + v2_dn_blks;
+        v2_base_b  = align_up(tot_blks * sizeof(BlockBase2), STMOE_ALIGN);
+        v2_plane_b = align_up(tot_blks * sizeof(uint32_t), STMOE_ALIGN);
+
+        hdr.tier_h_gate_up_bytes = v2_gu_blks;
+        hdr.tier_h_down_bytes    = v2_dn_blks;
+        hdr.tier_l_gate_up_bytes = v2_base_b;
+        hdr.tier_l_down_bytes    = v2_plane_b;
+        hdr.tier_h_record_bytes  = v2_base_b + 2 * v2_plane_b;
+        hdr.tier_l_record_bytes  = 0;
+    } else {
+        hdr.tier_h_gate_up_bytes = gu_exp_bytes;
+        hdr.tier_h_down_bytes    = dn_exp_bytes;
+        hdr.tier_h_record_bytes  = align_up(gu_exp_bytes + dn_exp_bytes, STMOE_ALIGN);
+
+        // Build Tier-L Q2_S shadow tier automatically when Tier-H is Q4_0 and dims are multiple of 64!
+        can_q2 = build_q2 &&
+                 (refL.down->ttype == (uint32_t)QuantType::Q4_0) &&
+                 (hdr.hidden_size % 64 == 0) &&
+                 (hdr.moe_inter_size % 64 == 0);
+        if (can_q2) {
+            uint64_t gu_elems = (gu_exp_bytes / 18) * 32;
+            uint64_t dn_elems = (dn_exp_bytes / 18) * 32;
+            hdr.tier_l_gate_up_bytes = (gu_elems / 64) * sizeof(BlockQ2_S);
+            hdr.tier_l_down_bytes    = (dn_elems / 64) * sizeof(BlockQ2_S);
+            hdr.tier_l_record_bytes  = align_up(hdr.tier_l_gate_up_bytes + hdr.tier_l_down_bytes, STMOE_ALIGN);
+            hdr.flags |= FLAG_HAS_Q2_SHADOW;
+        }
     }
 
     // Build Spine index (empty in --sidecar mode to save 1.5 GiB disk!)
@@ -389,19 +412,50 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     hdr.tier_l_total_bytes = can_q2 ? (total_exps * hdr.tier_l_record_bytes) : 0;
 
     uint64_t final_size = hdr.tier_l_offset + hdr.tier_l_total_bytes;
-    printf("[stmoe_pack] Packing %s -> %s (%s)\n",
-           in_path.c_str(), out_path.c_str(), sidecar ? "sidecar" : "standalone");
-    printf("  Arch=%s | Layers=%u | Experts=%u (top-%u) | Tier-H=%.3f MiB/exp (%.2f GiB) | Tier-L=%s (%.2f GiB)\n",
-           arch.c_str(), hdr.n_layers, hdr.n_experts, hdr.top_k,
-           hdr.tier_h_record_bytes / 1048576.0, hdr.tier_h_total_bytes / 1073741824.0,
-           can_q2 ? "Q2_S 2.5bpw" : "disabled", hdr.tier_l_total_bytes / 1073741824.0);
+
+    // Optional Co-Activation Clique ordering (CLIQ0001 binary file: magic[8], n_layers, n_experts, u16 lba_map[])
+    std::vector<uint16_t> lba_map((size_t)total_exps);
+    for (uint32_t L = 0; L < hdr.n_layers; ++L)
+        for (uint32_t e = 0; e < hdr.n_experts; ++e)
+            lba_map[L * hdr.n_experts + e] = (uint16_t)e;
+    bool custom_cliques = false;
+    if (!cliques_path.empty()) {
+        FILE* cf = fopen(cliques_path.c_str(), "rb");
+        if (!cf) { perror("open cliques"); ::close(ifd); return 1; }
+        char cmagic[8]; uint32_t cl = 0, ce = 0;
+        bool ok = (fread(cmagic, 1, 8, cf) == 8 && memcmp(cmagic, "CLIQ0001", 8) == 0 &&
+                   fread(&cl, 4, 1, cf) == 1 && fread(&ce, 4, 1, cf) == 1 &&
+                   cl == hdr.n_layers && ce == hdr.n_experts &&
+                   fread(lba_map.data(), sizeof(uint16_t), lba_map.size(), cf) == lba_map.size());
+        fclose(cf);
+        if (!ok) { fprintf(stderr, "Error: invalid cliques file %s\n", cliques_path.c_str()); ::close(ifd); return 1; }
+        hdr.flags |= FLAG_CLIQUE_ORDERED;
+        custom_cliques = true;
+    }
+
+    printf("[stmoe_pack] Packing %s -> %s (%s, %s%s)\n",
+           in_path.c_str(), out_path.c_str(),
+           sidecar ? "sidecar" : "standalone",
+           use_v2 ? "v2 3-plane MSB-Q4_0" : "v1",
+           custom_cliques ? " + CLIQ0001" : "");
+    if (use_v2) {
+        printf("  Arch=%s | Layers=%u | Experts=%u (top-%u) | Base2=%.3f MiB + P1=%.3f MiB + P0=%.3f MiB = %.3f MiB/exp (Total %.2f GiB, 0%% dup!)\n",
+               arch.c_str(), hdr.n_layers, hdr.n_experts, hdr.top_k,
+               v2_base_b / 1048576.0, v2_plane_b / 1048576.0, v2_plane_b / 1048576.0,
+               hdr.tier_h_record_bytes / 1048576.0, hdr.tier_h_total_bytes / 1073741824.0);
+    } else {
+        printf("  Arch=%s | Layers=%u | Experts=%u (top-%u) | Tier-H=%.3f MiB/exp (%.2f GiB) | Tier-L=%s (%.2f GiB)\n",
+               arch.c_str(), hdr.n_layers, hdr.n_experts, hdr.top_k,
+               hdr.tier_h_record_bytes / 1048576.0, hdr.tier_h_total_bytes / 1073741824.0,
+               can_q2 ? "Q2_S 2.5bpw" : "disabled", hdr.tier_l_total_bytes / 1073741824.0);
+    }
     fflush(stdout);
 
     int ofd = ::open(out_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (ofd < 0) { perror("open output stmoe"); ::close(ifd); return 1; }
     if (ftruncate(ofd, (off_t)final_size) != 0) { perror("ftruncate"); ::close(ofd); ::close(ifd); return 1; }
 
-    // 1. Write 4 KiB Header + Spine Index + Identity LBA map
+    // 1. Write 4 KiB Header + Spine Index + LBA map
     uint8_t hdr_page[STMOE_ALIGN];
     memset(hdr_page, 0, sizeof(hdr_page));
     memcpy(hdr_page, &hdr, sizeof(hdr));
@@ -409,10 +463,6 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     if (!sdescs.empty()) {
         if (!pwrite_all(ofd, sdescs.data(), sdescs.size() * sizeof(SpineTensorDesc), hdr.spine_index_offset)) return 1;
     }
-    std::vector<uint16_t> lba_map((size_t)total_exps);
-    for (uint32_t L = 0; L < hdr.n_layers; ++L)
-        for (uint32_t e = 0; e < hdr.n_experts; ++e)
-            lba_map[L * hdr.n_experts + e] = (uint16_t)e;
     if (!pwrite_all(ofd, lba_map.data(), hdr.lba_map_bytes, hdr.lba_map_offset)) return 1;
 
     // 2. Write Zone 0 Spine (if not --sidecar)
@@ -466,7 +516,7 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
             if (!pread_all(ifd, buf_dn_batch.data(), (size_t)cnt * dn_exp_bytes,
                            gm.data_offset + lr.down->rel_offset + (uint64_t)e0 * dn_exp_bytes)) return 1;
 
-            // Fuse + parallel Q4_0 -> Q2_S requantize across n_threads!
+            // Fuse + parallel transpose (v2 MSB-Q4_0 bitplanes OR v1 Q4_0 + Q2_S) across n_threads!
             int nt = std::max(1, std::min<int>(n_threads, (int)cnt));
             std::vector<std::thread> workers;
             for (int t = 0; t < nt; ++t) {
@@ -475,30 +525,55 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                         uint8_t* dst_h = out_h_batch.data() + j * hdr.tier_h_record_bytes;
                         const uint8_t* src_gu = buf_gu_batch.data() + j * gu_exp_bytes;
                         const uint8_t* src_dn = buf_dn_batch.data() + j * dn_exp_bytes;
-                        memcpy(dst_h, src_gu, (size_t)gu_exp_bytes);
-                        memcpy(dst_h + gu_exp_bytes, src_dn, (size_t)dn_exp_bytes);
-                        size_t pad_h = (size_t)(hdr.tier_h_record_bytes - gu_exp_bytes - dn_exp_bytes);
-                        if (pad_h > 0) memset(dst_h + gu_exp_bytes + dn_exp_bytes, 0, pad_h);
+                        if (use_v2) {
+                            memset(dst_h, 0, (size_t)hdr.tier_h_record_bytes);
+                            BlockBase2* bptr = (BlockBase2*)dst_h;
+                            uint32_t*   p1   = (uint32_t*)(dst_h + v2_base_b);
+                            uint32_t*   p0   = (uint32_t*)(dst_h + v2_base_b + v2_plane_b);
+                            q4_0_to_bitplane_v2((const BlockQ4_0*)src_gu, bptr, p1, p0, (size_t)v2_gu_blks);
+                            q4_0_to_bitplane_v2((const BlockQ4_0*)src_dn,
+                                                bptr + v2_gu_blks, p1 + v2_gu_blks, p0 + v2_gu_blks,
+                                                (size_t)v2_dn_blks);
+                        } else {
+                            memcpy(dst_h, src_gu, (size_t)gu_exp_bytes);
+                            memcpy(dst_h + gu_exp_bytes, src_dn, (size_t)dn_exp_bytes);
+                            size_t pad_h = (size_t)(hdr.tier_h_record_bytes - gu_exp_bytes - dn_exp_bytes);
+                            if (pad_h > 0) memset(dst_h + gu_exp_bytes + dn_exp_bytes, 0, pad_h);
 
-                        if (can_q2) {
-                            uint8_t* dst_l = out_l_batch.data() + j * hdr.tier_l_record_bytes;
-                            requantize_q4_0_to_q2_s((const BlockQ4_0*)src_gu, (BlockQ2_S*)dst_l, (size_t)gu_elems);
-                            requantize_q4_0_to_q2_s((const BlockQ4_0*)src_dn,
-                                                    (BlockQ2_S*)(dst_l + hdr.tier_l_gate_up_bytes), (size_t)dn_elems);
-                            size_t pad_l = (size_t)(hdr.tier_l_record_bytes - hdr.tier_l_gate_up_bytes - hdr.tier_l_down_bytes);
-                            if (pad_l > 0) memset(dst_l + hdr.tier_l_gate_up_bytes + hdr.tier_l_down_bytes, 0, pad_l);
+                            if (can_q2) {
+                                uint8_t* dst_l = out_l_batch.data() + j * hdr.tier_l_record_bytes;
+                                requantize_q4_0_to_q2_s((const BlockQ4_0*)src_gu, (BlockQ2_S*)dst_l, (size_t)gu_elems);
+                                requantize_q4_0_to_q2_s((const BlockQ4_0*)src_dn,
+                                                        (BlockQ2_S*)(dst_l + hdr.tier_l_gate_up_bytes), (size_t)dn_elems);
+                                size_t pad_l = (size_t)(hdr.tier_l_record_bytes - hdr.tier_l_gate_up_bytes - hdr.tier_l_down_bytes);
+                                if (pad_l > 0) memset(dst_l + hdr.tier_l_gate_up_bytes + hdr.tier_l_down_bytes, 0, pad_l);
+                            }
                         }
                     }
                 });
             }
             for (auto& w : workers) w.join();
 
-            // Write contiguous Tier-H and Tier-L batches directly to disk
-            uint64_t off_h = expert_disk_offset(hdr, L, e0, false);
-            if (!pwrite_all(ofd, out_h_batch.data(), (size_t)cnt * hdr.tier_h_record_bytes, off_h)) return 1;
-            if (can_q2) {
-                uint64_t off_l = expert_disk_offset(hdr, L, e0, true);
-                if (!pwrite_all(ofd, out_l_batch.data(), (size_t)cnt * hdr.tier_l_record_bytes, off_l)) return 1;
+            // Write experts to their disk slots (contiguous burst when identity, per-slot when clique-ordered!)
+            if (!custom_cliques) {
+                uint64_t off_h = expert_disk_offset(hdr, L, e0, false);
+                if (!pwrite_all(ofd, out_h_batch.data(), (size_t)cnt * hdr.tier_h_record_bytes, off_h)) return 1;
+                if (can_q2) {
+                    uint64_t off_l = expert_disk_offset(hdr, L, e0, true);
+                    if (!pwrite_all(ofd, out_l_batch.data(), (size_t)cnt * hdr.tier_l_record_bytes, off_l)) return 1;
+                }
+            } else {
+                for (uint32_t j = 0; j < cnt; ++j) {
+                    uint16_t dslot = lba_map[L * hdr.n_experts + (e0 + j)];
+                    uint64_t off_h = expert_disk_offset(hdr, L, dslot, false);
+                    if (!pwrite_all(ofd, out_h_batch.data() + j * hdr.tier_h_record_bytes,
+                                    (size_t)hdr.tier_h_record_bytes, off_h)) return 1;
+                    if (can_q2) {
+                        uint64_t off_l = expert_disk_offset(hdr, L, dslot, true);
+                        if (!pwrite_all(ofd, out_l_batch.data() + j * hdr.tier_l_record_bytes,
+                                        (size_t)hdr.tier_l_record_bytes, off_l)) return 1;
+                    }
+                }
             }
         }
 
@@ -698,7 +773,7 @@ static int cmd_gen_gemma4_26b(const std::string& out_path, bool build_q2, uint32
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage:\n"
-                        "  %s pack <input.gguf> <output.stmoe> [--no-q2] [--sidecar] [--threads N]\n"
+                        "  %s pack <input.gguf> <output.stmoe> [--v2] [--no-q2] [--sidecar] [--cliques FILE] [--threads N]\n"
                         "  %s gen-gemma4-26b <output.stmoe> [--no-q2] [--layers N]\n",
                 argv[0], argv[0]);
         return 1;
@@ -706,15 +781,19 @@ int main(int argc, char** argv) {
     std::string mode = argv[1];
     bool build_q2 = true;
     bool sidecar = false;
+    bool v2_bitplane = false;
+    std::string cliques_path;
     uint32_t layers = 30;
     int threads = (int)std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--no-q2") == 0) build_q2 = false;
         else if (strcmp(argv[i], "--sidecar") == 0) sidecar = true;
+        else if (strcmp(argv[i], "--v2") == 0) v2_bitplane = true;
+        else if (strcmp(argv[i], "--cliques") == 0 && i + 1 < argc) cliques_path = argv[++i];
         else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layers = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
-    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, threads);
+    if (mode == "pack" && argc >= 4) return cmd_pack_gguf(argv[2], argv[3], build_q2, sidecar, v2_bitplane, cliques_path, threads);
     if (mode == "gen-gemma4-26b" && argc >= 3) return cmd_gen_gemma4_26b(argv[2], build_q2, layers);
     fprintf(stderr, "Invalid arguments\n");
     return 1;
