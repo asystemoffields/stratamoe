@@ -294,10 +294,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..7a95c23
+index 0000000..0ebdfc2
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2222 @@
+@@ -0,0 +1,2319 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -678,21 +678,36 @@ index 0000000..7a95c23
 +            abort();
 +        }
 +
-+        // Reusable 1-layer down_proj stash (capped <= 320 MiB) -> 0 bytes NVMe I/O on ROLE_DOWN!
++        // Reusable 1-layer down_proj + up_proj stashes (lazy anonymous mmap, madvise-freed after prefill)
++        // -> 0 bytes NVMe re-read on ROLE_UP and ROLE_DOWN during large prefill!
 +        if (is_v2_) {
 +            v2_dn_base_sz_  = max_dn_base_bytes_;
 +            v2_dn_plane_sz_ = max_dn_plane_bytes_;
 +            v2_dn_rec_sz_   = v2_dn_base_sz_ + 2 * v2_dn_plane_sz_;
 +            prefill_down_bytes_ = (size_t) hdr_.n_experts * v2_dn_rec_sz_;
++
++            if (has_separate_up_) {
++                v2_up_base_sz_  = max_up_base_bytes_;
++                v2_up_plane_sz_ = max_up_plane_bytes_;
++                v2_up_rec_sz_   = v2_up_base_sz_ + 2 * v2_up_plane_sz_;
++                prefill_up_bytes_ = (size_t) hdr_.n_experts * v2_up_rec_sz_;
++            }
 +        } else {
 +            prefill_down_bytes_ = (size_t) hdr_.n_experts * (size_t) hdr_.tier_h_down_bytes;
 +        }
-+        if (prefill_down_bytes_ > 0 && prefill_down_bytes_ <= 320ULL * 1048576ULL) {
++        if (prefill_down_bytes_ > 0 && prefill_down_bytes_ <= 768ULL * 1048576ULL) {
 +            prefill_down_buf_ = (uint8_t *) mmap(nullptr, prefill_down_bytes_, PROT_READ | PROT_WRITE,
 +                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +            if (prefill_down_buf_ == MAP_FAILED) prefill_down_buf_ = nullptr;
 +        }
 +        prefill_down_valid_.assign(hdr_.n_experts, 0);
++
++        if (prefill_up_bytes_ > 0 && prefill_up_bytes_ <= 512ULL * 1048576ULL) {
++            prefill_up_buf_ = (uint8_t *) mmap(nullptr, prefill_up_bytes_, PROT_READ | PROT_WRITE,
++                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++            if (prefill_up_buf_ == MAP_FAILED) prefill_up_buf_ = nullptr;
++        }
++        prefill_up_valid_.assign(hdr_.n_experts, 0);
 +
 +        layer_probs_.assign(hdr_.n_layers, {});
 +        cache_ready_ = true;
@@ -816,6 +831,7 @@ index 0000000..7a95c23
 +
 +    void start_layer_decode(int layer, const int32_t * ids, const float * probs_opt, int n_used, int n_tokens) {
 +        ensure_cache_initialized();
++        if (prefill_down_layer_ >= 0) release_prefill_down_pages();
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
@@ -1120,16 +1136,29 @@ index 0000000..7a95c23
 +        return inv_lba_map_[(size_t)layer * hdr_.n_experts + dslot];
 +    }
 +
-+    // Prefill down-stash API (v1 + v2 + v3 -> 0 bytes NVMe I/O on ROLE_DOWN during large prefill!)
++    // Prefill up/down-stash API (v1 + v2 + v3 -> 0 bytes NVMe re-read on ROLE_UP & ROLE_DOWN!)
 +    void begin_prefill_down_stash(int layer) {
 +        if (prefill_down_layer_ == layer) return; // Keep valid entries across separate ROLE_GATE + ROLE_UP!
 +        prefill_down_layer_ = layer;
 +        std::fill(prefill_down_valid_.begin(), prefill_down_valid_.end(), 0);
++        std::fill(prefill_up_valid_.begin(), prefill_up_valid_.end(), 0);
 +    }
 +    void stash_prefill_down_v1(uint32_t e, const uint8_t * down_src) {
 +        if (!prefill_down_buf_ || e >= hdr_.n_experts) return;
 +        memcpy(prefill_down_buf_ + (size_t)e * hdr_.tier_h_down_bytes, down_src, (size_t)hdr_.tier_h_down_bytes);
 +        prefill_down_valid_[e] = 1;
++    }
++    void stash_prefill_up_v2(int layer, uint32_t e, const void * base_up, const void * p1_up, const void * p0_up) {
++        if (!prefill_up_buf_ || e >= hdr_.n_experts || prefill_up_valid_[e]) return;
++        const RoleLayout * rl = role_layout(layer, ROLE_UP);
++        if (!rl) return;
++        size_t ub = role_base_bytes_of(*rl);
++        size_t up = role_plane_bytes_of(*rl);
++        uint8_t * dst = prefill_up_buf_ + (size_t)e * v2_up_rec_sz_;
++        if (base_up && ub > 0) memcpy(dst, base_up, ub);
++        if (p1_up && up > 0)   memcpy(dst + v2_up_base_sz_, p1_up, up);
++        if (p0_up && up > 0)   memcpy(dst + v2_up_base_sz_ + v2_up_plane_sz_, p0_up, up);
++        prefill_up_valid_[e] = 1;
 +    }
 +    void stash_prefill_down_v2(int layer, uint32_t e, const void * base_dn, const void * p1_dn, const void * p0_dn) {
 +        if (!prefill_down_buf_ || e >= hdr_.n_experts || prefill_down_valid_[e]) return;
@@ -1149,6 +1178,17 @@ index 0000000..7a95c23
 +        }
 +        return nullptr;
 +    }
++    bool get_prefill_up_v2(int layer, uint32_t e,
++                           const void ** out_base, const void ** out_p1, const void ** out_p0) const {
++        if (prefill_up_buf_ && prefill_down_layer_ == layer && e < hdr_.n_experts && prefill_up_valid_[e]) {
++            const uint8_t * p = prefill_up_buf_ + (size_t)e * v2_up_rec_sz_;
++            *out_base = p;
++            *out_p1   = (v2_up_plane_sz_ > 0) ? (p + v2_up_base_sz_) : nullptr;
++            *out_p0   = (v2_up_plane_sz_ > 0) ? (p + v2_up_base_sz_ + v2_up_plane_sz_) : nullptr;
++            return true;
++        }
++        return false;
++    }
 +    bool get_prefill_down_v2(int layer, uint32_t e,
 +                             const void ** out_base, const void ** out_p1, const void ** out_p0) const {
 +        if (prefill_down_buf_ && prefill_down_layer_ == layer && e < hdr_.n_experts && prefill_down_valid_[e]) {
@@ -1163,22 +1203,41 @@ index 0000000..7a95c23
 +    void release_prefill_down_pages() {
 +        prefill_down_layer_ = -1;
 +        if (prefill_down_buf_) madvise(prefill_down_buf_, prefill_down_bytes_, MADV_DONTNEED);
++        if (prefill_up_buf_)   madvise(prefill_up_buf_,   prefill_up_bytes_,   MADV_DONTNEED);
 +    }
 +
 +    void * prefill_buf(int idx) const { return prefill_ping_[idx & 1]; }
-+    void kick_prefill_chunk(uint32_t layer, uint32_t dslot_start, uint32_t count, int ping_idx) {
-+        uint64_t off = is_v2_ ? layer_base_offset(layer_descs_[layer], dslot_start)
-+                              : expert_disk_offset(hdr_, layer, dslot_start, false);
++    int kick_prefill_batch(uint32_t layer, const uint32_t * dslots, uint32_t count, int ping_idx) {
++        if (count == 0) return 0;
 +        uint32_t rec = is_v2_ ? layer_descs_[layer].record_bytes : (uint32_t)hdr_.tier_h_record_bytes;
-+        uint32_t len = count * rec;
-+        io_.enqueue_read({off, len, prefill_ping_[ping_idx & 1], (uint64_t)(ping_idx & 1), 1, {}, {}});
++        uint8_t * dst_base = (uint8_t *)prefill_ping_[ping_idx & 1];
++        int n_ios = 0;
++        uint32_t i = 0;
++        while (i < count) {
++            uint32_t run_start = i;
++            uint32_t d0 = dslots[i];
++            while (i + 1 < count && dslots[i + 1] == dslots[i] + 1) ++i;
++            uint32_t run_cnt = (i - run_start) + 1;
++            uint64_t off = is_v2_ ? layer_base_offset(layer_descs_[layer], d0)
++                                  : expert_disk_offset(hdr_, layer, d0, false);
++            uint32_t len = run_cnt * rec;
++            io_.enqueue_read({off, len, dst_base + (size_t)run_start * rec, (uint64_t)(ping_idx & 1), 1, {}, {}});
++            stat_prefill_bytes_ += len;
++            n_ios++;
++            ++i;
++        }
 +        io_.submit(0);
-+        stat_prefill_bytes_ += len;
++        return n_ios;
 +    }
-+    void wait_prefill_chunk() {
++    void wait_prefill_batch(int n_ios) {
++        if (n_ios <= 0) return;
 +        auto t0 = std::chrono::steady_clock::now();
-+        cq_tmp_.clear();
-+        io_.wait_and_reap(1, cq_tmp_);
++        int reaped = 0;
++        while (reaped < n_ios) {
++            cq_tmp_.clear();
++            int got = io_.wait_and_reap(n_ios - reaped, cq_tmp_);
++            reaped += std::max(got, (int)cq_tmp_.size());
++        }
 +        stat_prefill_io_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 +    }
 +
@@ -1260,6 +1319,7 @@ index 0000000..7a95c23
 +        if (prefill_ping_[0]) free(prefill_ping_[0]);
 +        if (prefill_ping_[1]) free(prefill_ping_[1]);
 +        if (prefill_down_buf_) munmap(prefill_down_buf_, prefill_down_bytes_);
++        if (prefill_up_buf_)   munmap(prefill_up_buf_,   prefill_up_bytes_);
 +    }
 +
 +private:
@@ -1322,6 +1382,8 @@ index 0000000..7a95c23
 +            any_bitplanes_   = false;
 +            max_base_bytes_ = max_plane_bytes_ = max_record_bytes_ = 0;
 +            max_dn_base_bytes_ = max_dn_plane_bytes_ = 0;
++            max_up_base_bytes_ = max_up_plane_bytes_ = 0;
++            has_separate_up_   = false;
 +            for (uint32_t L = 0; L < hdr_.n_layers; ++L) {
 +                const auto & ld = layer_descs_[L];
 +                if (!ld.has_moe) continue;
@@ -1334,6 +1396,11 @@ index 0000000..7a95c23
 +                max_record_bytes_ = std::max<uint64_t>(max_record_bytes_, ld.record_bytes);
 +                max_dn_base_bytes_  = std::max<size_t>(max_dn_base_bytes_,  role_base_bytes_of(ld.roles[2]));
 +                max_dn_plane_bytes_ = std::max<size_t>(max_dn_plane_bytes_, role_plane_bytes_of(ld.roles[2]));
++                if (!ld.is_fused_gu && ld.roles[1].n_blocks > 0) {
++                    has_separate_up_ = true;
++                    max_up_base_bytes_  = std::max<size_t>(max_up_base_bytes_,  role_base_bytes_of(ld.roles[1]));
++                    max_up_plane_bytes_ = std::max<size_t>(max_up_plane_bytes_, role_plane_bytes_of(ld.roles[1]));
++                }
 +            }
 +            if (first_moe_layer_ < 0) first_moe_layer_ = 0;
 +            if (last_moe_layer_  < 0) last_moe_layer_  = (int)hdr_.n_layers - 1;
@@ -1439,6 +1506,8 @@ index 0000000..7a95c23
 +    uint32_t n_moe_layers_ = 0, prefill_chunk_exps_ = PREFILL_CHUNK_EXPS;
 +    uint64_t max_base_bytes_ = 0, max_plane_bytes_ = 0, max_record_bytes_ = 0;
 +    size_t   max_dn_base_bytes_ = 0, max_dn_plane_bytes_ = 0;
++    size_t   max_up_base_bytes_ = 0, max_up_plane_bytes_ = 0;
++    bool     has_separate_up_   = false;
 +    DirectIoEngine io_;
 +    StrataCache cache_;
 +    BitplaneCache bp_cache_;
@@ -1468,8 +1537,12 @@ index 0000000..7a95c23
 +    uint8_t * prefill_down_buf_ = nullptr;
 +    size_t    prefill_down_bytes_ = 0;
 +    size_t    v2_dn_base_sz_ = 0, v2_dn_plane_sz_ = 0, v2_dn_rec_sz_ = 0;
++    uint8_t * prefill_up_buf_ = nullptr;
++    size_t    prefill_up_bytes_ = 0;
++    size_t    v2_up_base_sz_ = 0, v2_up_plane_sz_ = 0, v2_up_rec_sz_ = 0;
 +    int       prefill_down_layer_ = -1;
 +    std::vector<uint8_t> prefill_down_valid_;
++    std::vector<uint8_t> prefill_up_valid_;
 +
 +    // Telemetry
 +    uint64_t token_step_ = 0, decode_batches_ = 0;
@@ -2049,6 +2122,15 @@ index 0000000..7a95c23
 +                        }
 +                    }
 +                    ctrl->use_down_stash = all_stashed;
++                } else if (role_ == ROLE_UP && rt.is_v2()) {
++                    bool all_stashed = true;
++                    for (int e = 0; e < n_as; ++e) {
++                        if (matrix_row_counts[e] == 0) continue;
++                        const void *a, *b, *c;
++                        if (!rt.get_prefill_up_v2(layer_, (uint32_t)e, &a, &b, &c)) { all_stashed = false; break; }
++                    }
++                    ctrl->use_down_stash = all_stashed;
++                    if (!all_stashed) rt.begin_prefill_down_stash(layer_);
 +                } else {
 +                    rt.begin_prefill_down_stash(layer_);
 +                }
@@ -2162,10 +2244,11 @@ index 0000000..7a95c23
 +        }
 +
 +        // ====================================================================
-+        // PATH B: ZERO-REREAD LAYER-STREAMING SEQUENTIAL PREFILL (v1, v2, v3!)
++        // PATH B: ZERO-REREAD SPARSE-COALESCED PREFILL STREAMING (v1, v2, v3!)
 +        // ====================================================================
 +        const LayerExpertDesc * ld_cur = rt.is_v2() ? rt.layer_desc(layer_) : nullptr;
 +        const RoleLayout      * rl_cur = rt.is_v2() ? rt.role_layout(layer_, role_) : nullptr;
++        const RoleLayout      * rl_up  = (rt.is_v2() && ld_cur && !ld_cur->is_fused_gu) ? rt.role_layout(layer_, ROLE_UP) : nullptr;
 +        const RoleLayout      * rl_dn  = rt.is_v2() ? rt.role_layout(layer_, ROLE_DOWN) : nullptr;
 +
 +        if (ctrl->use_down_stash) {
@@ -2175,7 +2258,8 @@ index 0000000..7a95c23
 +                const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
 +                if (rt.is_v2() && rl_cur) {
 +                    const void *b = nullptr, *p1 = nullptr, *p0 = nullptr;
-+                    rt.get_prefill_down_v2(layer_, (uint32_t)e, &b, &p1, &p0);
++                    if (role_ == ROLE_UP) rt.get_prefill_up_v2(layer_, (uint32_t)e, &b, &p1, &p0);
++                    else                  rt.get_prefill_down_v2(layer_, (uint32_t)e, &b, &p1, &p0);
 +                    compute_expert_v2_parallel(
 +                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
 +                        b, p1, p0, 4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
@@ -2189,7 +2273,7 @@ index 0000000..7a95c23
 +                }
 +            }
 +            ggml_barrier(params->threadpool);
-+            if (ith == 0 && layer_ == rt.last_moe_layer()) rt.release_prefill_down_pages();
++            if (ith == 0 && role_ == ROLE_DOWN && layer_ == rt.last_moe_layer()) rt.release_prefill_down_pages();
 +            return true;
 +        }
 +
@@ -2211,11 +2295,19 @@ index 0000000..7a95c23
 +                const void *cb = nullptr, *cp1 = nullptr, *cp0 = nullptr;
 +                if (!rt.bp_cache().peek_full_b4((uint32_t)layer_, (uint32_t)e, &cb, &cp1, &cp0, has_bp)) continue;
 +                expert_done[e] = 1;
-+                if (ith == 0 && role_ != ROLE_DOWN && rl_dn) {
-+                    rt.stash_prefill_down_v2(layer_, (uint32_t)e,
-+                                             (const uint8_t *)cb + rl_dn->base_off,
-+                                             (cp1 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_dn->p1_off) : nullptr,
-+                                             (cp0 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_dn->p0_off) : nullptr);
++                if (ith == 0 && role_ != ROLE_DOWN) {
++                    if (role_ == ROLE_GATE && rl_up) {
++                        rt.stash_prefill_up_v2(layer_, (uint32_t)e,
++                                               (const uint8_t *)cb + rl_up->base_off,
++                                               (cp1 && rl_up->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_up->p1_off) : nullptr,
++                                               (cp0 && rl_up->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_up->p0_off) : nullptr);
++                    }
++                    if (rl_dn) {
++                        rt.stash_prefill_down_v2(layer_, (uint32_t)e,
++                                                 (const uint8_t *)cb + rl_dn->base_off,
++                                                 (cp1 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_dn->p1_off) : nullptr,
++                                                 (cp0 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_dn->p0_off) : nullptr);
++                    }
 +                    rt.bp_cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
 +                }
 +                compute_expert_v2_parallel(
@@ -2241,47 +2333,45 @@ index 0000000..7a95c23
 +        }
 +        ggml_barrier(params->threadpool);
 +
-+        // 2. Sequential ping-pong streaming (CLIQ0001 aware via slot_to_expert; supports up to 1024+ experts!)
++        // 2. Sparse-coalesced ping-pong streaming (CLIQ0001 aware; reads ONLY active uncached experts!)
 +        const uint32_t C = rt.prefill_chunk_exps();
-+        const uint32_t n_chunks = (hdr_n_experts() + C - 1) / C;
-+
-+        std::vector<uint32_t> active_chunks;
-+        active_chunks.reserve(n_chunks);
-+        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
-+            uint32_t d0 = ch * C;
-+            uint32_t cnt = std::min(C, hdr_n_experts() - d0);
-+            bool used = false;
-+            for (uint32_t j = 0; j < cnt; ++j) {
-+                uint32_t e = rt.slot_to_expert((uint32_t)layer_, d0 + j);
-+                if (e < (uint32_t)n_as && matrix_row_counts[e] > 0 && !expert_done[e]) { used = true; break; }
++        std::vector<uint32_t> active_slots;
++        active_slots.reserve(hdr_n_experts());
++        for (uint32_t d = 0; d < hdr_n_experts(); ++d) {
++            uint32_t e = rt.slot_to_expert((uint32_t)layer_, d);
++            if (e < (uint32_t)n_as && matrix_row_counts[e] > 0 && !expert_done[e]) {
++                active_slots.push_back(d);
 +            }
-+            if (used) active_chunks.push_back(ch);
 +        }
-+        if (active_chunks.empty()) return true;
++        if (active_slots.empty()) return true;
++
++        const size_t n_batches = (active_slots.size() + C - 1) / C;
++        int pending_ios[2] = {0, 0};
 +
 +        if (ith == 0) {
-+            uint32_t d0 = active_chunks[0] * C;
-+            rt.kick_prefill_chunk((uint32_t)layer_, d0, std::min(C, hdr_n_experts() - d0), 0);
++            uint32_t cnt0 = (uint32_t)std::min<size_t>(C, active_slots.size());
++            pending_ios[0] = rt.kick_prefill_batch((uint32_t)layer_, active_slots.data(), cnt0, 0);
 +        }
 +
-+        for (size_t ci = 0; ci < active_chunks.size(); ++ci) {
-+            int cur_ping = (int)(ci & 1);
-+            uint32_t ch  = active_chunks[ci];
-+            uint32_t d0  = ch * C;
-+            uint32_t cnt = std::min(C, hdr_n_experts() - d0);
++        for (size_t bi = 0; bi < n_batches; ++bi) {
++            int cur_ping = (int)(bi & 1);
++            size_t b_off = bi * C;
++            uint32_t cnt = (uint32_t)std::min<size_t>(C, active_slots.size() - b_off);
 +
 +            if (ith == 0) {
-+                rt.wait_prefill_chunk();
-+                if (ci + 1 < active_chunks.size()) {
-+                    uint32_t nd0 = active_chunks[ci + 1] * C;
-+                    rt.kick_prefill_chunk((uint32_t)layer_, nd0, std::min(C, hdr_n_experts() - nd0), cur_ping ^ 1);
++                rt.wait_prefill_batch(pending_ios[cur_ping]);
++                pending_ios[cur_ping] = 0;
++                if (bi + 1 < n_batches) {
++                    size_t nb_off = (bi + 1) * C;
++                    uint32_t ncnt = (uint32_t)std::min<size_t>(C, active_slots.size() - nb_off);
++                    pending_ios[cur_ping ^ 1] = rt.kick_prefill_batch((uint32_t)layer_, active_slots.data() + nb_off, ncnt, cur_ping ^ 1);
 +                }
 +            }
 +            ggml_barrier(params->threadpool);
 +
 +            const uint8_t * base = (const uint8_t *)rt.prefill_buf(cur_ping);
 +            for (uint32_t j = 0; j < cnt; ++j) {
-+                uint32_t e = rt.slot_to_expert((uint32_t)layer_, d0 + j);
++                uint32_t e = rt.slot_to_expert((uint32_t)layer_, active_slots[b_off + j]);
 +                if (e >= (uint32_t)n_as) continue;
 +                int64_t cne1 = matrix_row_counts[e];
 +                if (cne1 == 0 || expert_done[e]) continue;
@@ -2293,6 +2383,12 @@ index 0000000..7a95c23
 +                    const uint8_t * p1ptr = has_bp ? (rec + v2_base_b) : nullptr;
 +                    const uint8_t * p0ptr = has_bp ? (rec + v2_base_b + v2_p1_b) : nullptr;
 +                    if (ith == 0 && role_ != ROLE_DOWN) {
++                        if (role_ == ROLE_GATE && rl_up) {
++                            rt.stash_prefill_up_v2(layer_, e,
++                                                   bptr + rl_up->base_off,
++                                                   (p1ptr && rl_up->encoding != (uint8_t)PlaneEncoding::RAW) ? (p1ptr + rl_up->p1_off) : nullptr,
++                                                   (p0ptr && rl_up->encoding != (uint8_t)PlaneEncoding::RAW) ? (p0ptr + rl_up->p0_off) : nullptr);
++                        }
 +                        if (rl_dn) {
 +                            rt.stash_prefill_down_v2(layer_, e,
 +                                                     bptr + rl_dn->base_off,
@@ -2331,6 +2427,7 @@ index 0000000..7a95c23
 +            ggml_barrier(params->threadpool);
 +        }
 +
++        if (ith == 0 && role_ == ROLE_DOWN && layer_ == rt.last_moe_layer()) rt.release_prefill_down_pages();
 +        return true;
 +    }
 +
@@ -2568,7 +2665,7 @@ index 0000000..7d7ca8e
 +}
 +#endif
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index eaa7e7f..0cf90a9 100644
+index eaa7e7f..786d852 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -26,6 +26,30 @@
@@ -2602,19 +2699,33 @@ index eaa7e7f..0cf90a9 100644
  
  //
  // llama_context
-@@ -3001,6 +3025,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3001,6 +3025,44 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      const int64_t n_vocab = vocab.n_tokens();
  
-+    // StrataMoE BitAudit: track pre-batch KV positions so uncertain margins can cleanly roll back to exact b=4
++    // StrataMoE BitAudit: track pre-batch KV positions so uncertain margins can cleanly roll back to exact b=4.
++    // Hybrid/recurrent SSM models (e.g. Gated DeltaNet / Mamba) cannot rewind recurrent state via seq_rm,
++    // so BitAudit automatically yields to adaptive bitplanes on recurrent architectures.
 +    thread_local bool in_bitaudit_retry = false;
 +    const auto & sa = StrataAuditHooks::get();
++    bool has_recr_layers = false;
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (hparams.is_recr(il)) { has_recr_layers = true; break; }
++    }
 +    const bool audit_active = !in_bitaudit_retry &&
++                              !has_recr_layers &&
 +                              model.hparams.n_expert > 0 &&
 +                              !cparams.embeddings &&
 +                              !batch_inp.tokens.empty() &&
 +                              batch_inp.tokens.size() <= 8 &&
 +                              sa.enabled && sa.enabled();
++    if (has_recr_layers && sa.enabled && sa.enabled()) {
++        static bool warned_recr = false;
++        if (!warned_recr) {
++            warned_recr = true;
++            LLAMA_LOG_INFO("[StrataMoE] Hybrid/recurrent memory detected: BitAudit KV-rollback skipped (running adaptive bitplanes; use --preset exact for lossless b=4)\n");
++        }
++    }
 +    std::vector<std::pair<llama_seq_id, llama_pos>> audit_prev_pos;
 +    if (audit_active) {
 +        for (const auto & tok : batch_inp.tokens) {
@@ -2633,7 +2744,7 @@ index eaa7e7f..0cf90a9 100644
      // when computing embeddings, all tokens are output
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
-@@ -3488,6 +3536,42 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3488,6 +3550,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // wait for the computation to finish (automatically done when obtaining the model output)
      //synchronize();
  
@@ -2658,16 +2769,21 @@ index eaa7e7f..0cf90a9 100644
 +        if (checked_any) {
 +            const float tau = sa.tau ? sa.tau() : 1.20f;
 +            if (min_margin < tau) {
++                bool rm_ok = true;
 +                for (const auto & kv : audit_prev_pos) {
-+                    memory->seq_rm(kv.first, kv.second + 1, -1);
++                    if (!memory->seq_rm(kv.first, kv.second + 1, -1)) {
++                        rm_ok = false;
++                    }
 +                }
-+                if (sa.record_audit) sa.record_audit(true);
-+                if (sa.begin_batch)  sa.begin_batch(true);
-+                in_bitaudit_retry = true;
-+                const int rc_retry = decode(batch_inp);
-+                in_bitaudit_retry = false;
-+                if (sa.begin_batch) sa.begin_batch(false);
-+                return rc_retry;
++                if (rm_ok) {
++                    if (sa.record_audit) sa.record_audit(true);
++                    if (sa.begin_batch)  sa.begin_batch(true);
++                    in_bitaudit_retry = true;
++                    const int rc_retry = decode(batch_inp);
++                    in_bitaudit_retry = false;
++                    if (sa.begin_batch) sa.begin_batch(false);
++                    return rc_retry;
++                }
 +            }
 +            if (sa.record_audit) sa.record_audit(false);
 +        }
