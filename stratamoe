@@ -320,6 +320,8 @@ def launch_llama(binary_name: str, args, extra_args: list):
         ]
     if binary_name == "llama-server":
         cmd += ["--host", args.host, "--port", str(args.port)]
+        if not any(a in ("-np", "--parallel") for a in extra_args):
+            cmd += ["-np", "1"]
         print(f"[stratamoe] Starting OpenAI API + Web Chat UI at http://{args.host}:{args.port}")
     elif binary_name == "llama-cli":
         if args.prompt is not None:
