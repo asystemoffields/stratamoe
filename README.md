@@ -10,6 +10,7 @@ Every bundle below was packed, booted, and live-benchmarked on an **8 GB RAM lap
 
 | Model | Params (Active) | License | Bundle Size (`.spine.gguf` + `.v2.stmoe`) | Live 8 GB Laptop Speed (`pp128` / `tg64`) | One-Command Pull |
 |---|---:|---|---:|---|---|
+| **Kvark-Sparkle-2.2-35B-A3B** *(v4 PLE + `MTP-3`!)* | **`56.4B / 3.0B`** | `Apache-2.0` | **`36.62 GB`** (`2.94` + `31.17 GiB`, `Q4_K`/`Q5_K`/`Q6_K` 3-plane + `10.73 GiB` PLE) | **`15.04` / `4.70 t/s`** (**`4.6 t/s` coding w/ `--spec mtp` (+24.3%)**, `0.28 ms/tok` PLE!) | `stratamoe pull Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE` |
 | **Qwen4-35B-A3B** *(v4 NVMe PLE!)* | **`55.5B / 3.0B`** | `Apache-2.0` | **`32.90 GB`** (`3.03` + `27.60 GiB`, `10.73 GiB` PLE offloaded!) | **`15.31` / `3.75 t/s`** (`2.84` exact, **`0.35 ms/tok`** PLE!) | `stratamoe pull Asystemoffields/Qwen4-35B-A3B-StrataMoE` |
 | **Qwen3.6-35B-A3B** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`, 100% 3-plane) | **`18.94` / `8.51 t/s`** (**`5.97` exact!** `82.6%` hit!) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
 | **Qwen3-Coder-Next 80B-A3B** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`, 100% 3-plane) | **`8.96` / `4.40 t/s`** (`2.96` exact) | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
@@ -100,7 +101,7 @@ stratamoe doctor
 
 # 3. Pull any pre-packed zero-duplication StrataMoE bundle from Hugging Face (1x size, 0s pack wait!)
 stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE --dir /data/models
-# Or Qwen4-35B-A3B (v4 PLE), Qwen3-Coder-Next-80B, Gemma 4 26B, GLM-4.7-Flash, DeepSeek-Coder-V2-Lite, DeepSeek-V2-Lite-Chat
+# Or Kvark-Sparkle-2.2-35B-A3B (v4 PLE + built-in MTP-3!), Qwen4-35B-A3B, Qwen3-Coder-Next-80B, Gemma 4 26B, GLM-4.7-Flash, DeepSeek-Coder-V2-Lite, DeepSeek-V2-Lite-Chat
 # Or pull any upstream GGUF (alias, `org/repo:file.gguf` incl. multi-shard auto-pull, or URL):
 #   stratamoe pull kvark-sparkle-2.2 | qwen4-35b | qwen3.6-35b | qwen3-coder-next | gemma4-26b | glm-4.7-flash | deepseek-coder-v2-lite | gpt-oss-20b | olmoe-7b
 
