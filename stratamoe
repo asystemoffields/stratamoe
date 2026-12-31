@@ -565,14 +565,20 @@ def launch_llama(binary_name: str, args, extra_args: list):
                            audit_tau=args.audit_tau, missstop=not args.no_missstop,
                            ple_cache_mb=args.ple_cache_mb)
 
+    agent_mode = bool(getattr(args, "agent", False))
+    mem = read_meminfo()
+    total_ram_mib = mem.get("MemTotal", 8192)
+    ctx_val = args.ctx if args.ctx is not None else ((32768 if total_ram_mib >= 11000 else 16384) if agent_mode else 8192)
+
     cmd = [
         str(bin_path),
         "-m", str(gguf_path),
         "-t", str(threads),
-        "-c", str(args.ctx),
+        "-c", str(ctx_val),
         "-ctk", "q8_0", "-ctv", "q8_0",
         "--load-mode", "none",
     ]
+    spec_choice = args.spec
     if args.mtp:
         mtp_path = Path(args.mtp).resolve()
         if not mtp_path.exists():
@@ -586,19 +592,19 @@ def launch_llama(binary_name: str, args, extra_args: list):
             "--spec-draft-n-max", str(draft_n),
             "--spec-draft-p-min", "0.0",
         ]
-    elif args.spec == "ngram":
+    elif spec_choice == "ngram":
         cmd += [
             "--spec-type", "ngram-simple",
             "--spec-ngram-simple-size-n", "4",
             "--spec-ngram-simple-size-m", "6",
         ]
-    elif args.spec == "ngram-strict":
+    elif spec_choice == "ngram-strict":
         cmd += [
             "--spec-type", "ngram-simple",
             "--spec-ngram-simple-size-n", "5",
             "--spec-ngram-simple-size-m", "6",
         ]
-    elif args.spec == "mtp":
+    elif spec_choice == "mtp":
         draft_n = args.draft_max if args.draft_max is not None else 3
         cmd += [
             "--spec-type", "draft-mtp",
@@ -609,7 +615,29 @@ def launch_llama(binary_name: str, args, extra_args: list):
         cmd += ["--host", args.host, "--port", str(args.port)]
         if not any(a in ("-np", "--parallel") for a in extra_args):
             cmd += ["-np", "1"]
-        print(f"[stratamoe] Starting OpenAI API + Web Chat UI at http://{args.host}:{args.port}")
+        if agent_mode:
+            cache_ram = "512" if total_ram_mib >= 11000 else "0"
+            ctx_cp    = "4"   if total_ram_mib >= 11000 else "2"
+            agent_defaults = [
+                ("--jinja", []),
+                ("--cache-ram", [cache_ram]),
+                ("--ctx-checkpoints", [ctx_cp]),
+                ("--reasoning-format", ["deepseek"]),
+                ("--reasoning-budget", ["512"]),
+                ("--temp", ["0.6"]),
+                ("--top-p", ["0.95"]),
+                ("--top-k", ["20"]),
+            ]
+            for flag, vals in agent_defaults:
+                if flag not in extra_args:
+                    cmd += [flag] + vals
+            base_url = f"http://{args.host}:{args.port}"
+            print(f"[stratamoe] Starting Agentic API Server (OpenAI + Anthropic /v1/messages) at {base_url}")
+            print(f"  Profile     : ctx={ctx_val}, spec={spec_choice}, cache-ram={cache_ram} MiB, jinja=on, reasoning-budget=512")
+            print(f"  StrataCode  : stratamoe code --url {base_url}")
+            print(f"  Claude Code : ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN=stratamoe claude --model {gguf_path.stem}")
+        else:
+            print(f"[stratamoe] Starting OpenAI API + Web Chat UI at http://{args.host}:{args.port}")
     elif binary_name == "llama-cli":
         if args.prompt is not None:
             cmd += ["-p", args.prompt, "--single-turn"]
@@ -676,7 +704,7 @@ def add_common_runtime_args(p):
     p.add_argument("--cache", default="auto", help="Hot-expert RAM cache in MiB or 'auto' (default: auto)")
     p.add_argument("--ple-cache-mb", type=int, default=64, help="Bounded 4 KiB page cache in MiB for v4 offloaded PLE/Engram tables (default: 64)")
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
-    p.add_argument("--ctx", type=int, default=8192, help="Context window tokens (default: 8192)")
+    p.add_argument("--ctx", type=int, default=None, help="Context window tokens (default: 8192, or 16384/32768 with --agent)")
     p.add_argument("-t", "--threads", type=int, default=None, help="CPU threads (default: physical core count)")
     p.add_argument("--mtp", default=None, help="Path to external MTP drafter .gguf (enables draft-mtp + MissStop)")
     p.add_argument("--spec", choices=["none", "ngram", "ngram-strict", "mtp"], default="none",
@@ -721,10 +749,14 @@ def main():
     p_run.add_argument("-p", "--prompt", default=None, help="Single prompt (omit for interactive chat)")
     p_run.add_argument("-n", "--n-predict", type=int, default=None, help="Max tokens to generate")
 
-    p_srv = sub.add_parser("serve", help="Launch OpenAI-compatible API + Web Chat UI server")
+    p_srv = sub.add_parser("serve", help="Launch OpenAI + Anthropic /v1/messages API & Web Chat UI server")
     add_common_runtime_args(p_srv)
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8080, help="Port (default: 8080)")
+    p_srv.add_argument("--agent", action="store_true",
+                       help="Tune server for Claude Code / StrataCode coding-agent loops (16K-32K ctx, jinja, bounded cache-ram, reasoning-budget)")
+
+    sub.add_parser("code", add_help=False, help="Launch StrataCode local Claude-Code-style coding agent harness")
 
     p_bench = sub.add_parser("bench", help="Benchmark exact / hobbit / turbo (+ optional stock mmap baseline)")
     p_bench.add_argument("model", help="Path to MoE .gguf model")
@@ -737,6 +769,12 @@ def main():
     p_bench.add_argument("-n", "--tg", type=int, default=64, help="Decode tokens (default: 64)")
     p_bench.add_argument("-r", "--reps", type=int, default=2, help="Repetitions (default: 2)")
     p_bench.add_argument("--compare-stock", action="store_true", help="Also run stock mmap llama-bench baseline")
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "code":
+        code_script = ROOT_DIR / "scripts" / "strata_code.py"
+        if not code_script.exists():
+            sys.exit(f"[stratamoe] Missing {code_script}")
+        os.execv(sys.executable, [sys.executable, str(code_script)] + sys.argv[2:])
 
     args, extra = parser.parse_known_args()
     if args.cmd == "doctor":

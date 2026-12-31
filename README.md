@@ -115,8 +115,14 @@ stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive
 stratamoe run /data/models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf --preset adaptive --spec ngram
 # (Or `--spec ngram-strict` for n=5,m=6 mixed chat/code, or `--spec mtp` for models with built-in MTP heads!)
 
-# 7. Launch an OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive --port 8080
+# 7. Launch an OpenAI + Anthropic `/v1/messages` API + Web Chat UI server at http://127.0.0.1:8080
+stratamoe serve /data/models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf --preset adaptive --agent --port 8080
+
+# 7b. Launch StrataCode — built-in Claude-Code-style local terminal coding agent!
+#     (Auto-starts server if needed, loads CLAUDE.md/AGENTS.md, 6 tools, diff previews, /undo, 2-stage /compact!)
+stratamoe code --workspace /path/to/your/repo
+# Or point official Claude Code directly at your local StrataMoE `--agent` server:
+#   ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=stratamoe claude --model qwen3.6-35b
 
 # 8. Convert ANY MoE GGUF into a 0%-duplication `.spine.gguf` + `.v2.stmoe` bundle (reclaim half your SSD!)
 stratamoe pack /data/models/my-moe.gguf --spine
@@ -155,7 +161,8 @@ stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
 
 | Path | Purpose |
 | :--- | :--- |
-| [stratamoe](stratamoe) | Zero-dependency Python 3 CLI (`doctor`, `pull`, `pack`, `run`, `serve`, `bench`) |
+| [stratamoe](stratamoe) | Zero-dependency Python 3 CLI (`doctor`, `pull`, `pack`, `run`, `serve`, `code`, `bench`) |
+| [scripts/strata_code.py](scripts/strata_code.py) | StrataCode — zero-dependency Claude-Code-style local terminal agent (6 tools, `CLAUDE.md` memory, diff + `/undo`, 2-stage `/compact`, live KV cache bar) |
 | [install.sh](install.sh) | One-command no-sudo installer (pins `llama.cpp` `d2b107c`, applies patch, verifies all 7 unit tests) |
 | [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`stratamoe.h` + `stratamoe.cpp` v4 + `llama-model-loader` + `BitAudit`, 0-fuzz apply) |
 | [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1/v2/v3/v4 universal container (`MSB-Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`MXFP4` + `RAW` + `CLIQ0001` + Zone 3 PLE/Engram) |
