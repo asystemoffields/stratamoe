@@ -1,0 +1,54 @@
+=== ADDENDUM VERIFICATION CASES ===
+
+CASE A: strata-hobbit WITHOUT prefetch (1400 MiB, realistic) — isolates HOBBIT vs Prefetch!
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1088 ms (1.27 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=realistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=0, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (30 bench tokens, last_tok=0):
+    Throughput      : 5.53 tok/s (180.7 ms/tok)
+    Breakdown       : Compute=88.5 ms/tok | Exposed I/O Stall=65.1 ms/tok
+    Cache & I/O     : HitRate=51.8% (438/438 slots) | Reads/tok=36.2 Q4 + 79.4 Q2 (0.0 skipped) | 256.2 MiB/tok
+    OS Mem Safety   : MemAvail 3847 -> 2421 MiB | OS Cached +4 MiB | SwapUsed 696 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=14.4/L | Middle(10-19)=13.8/L | Deep(25-29)=15.4/L
+
+CASE B: strata-turbo WITHOUT prefetch (2000 MiB, realistic) — peak non-spec on lean 8 GB!
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1096 ms (1.26 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-turbo (profile=realistic, cache=626 slots [1998 MiB / 16.3% of 3840], prefetch=0, hobbit=1, turbo=1) ===
+  RESULT [strata-turbo] (30 bench tokens, last_tok=0):
+    Throughput      : 8.05 tok/s (124.3 ms/tok)
+    Breakdown       : Compute=83.6 ms/tok | Exposed I/O Stall=26.5 ms/tok
+    Cache & I/O     : HitRate=66.8% (626/626 slots) | Reads/tok=24.0 Q4 + 35.3 Q2 (20.4 skipped) | 139.0 MiB/tok
+    OS Mem Safety   : MemAvail 3841 -> 1813 MiB | OS Cached +0 MiB | SwapUsed 696 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=21.2/L | Middle(10-19)=20.4/L | Deep(25-29)=21.6/L
+
+CASE C: strata-spec-hobbit (2000 MiB, specialized) — peak speculative on lean 8 GB!
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1084 ms (1.28 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-spec-hobbit (B=4 verify, K=3 MTP drafts [153 MiB reserved], profile=specialized, alpha=0.82 -> E[tok]=3.04/step, cache=576 slots) ===
+  RESULT [strata-spec-hobbit] (12 verify steps, B=4):
+    Verify Step Time: 299.7 ms/step (MTP draft=6.5 ms, exposed I/O=59.0 ms)
+    Effective Speed : 10.16 tok/s (at alpha=0.82 -> 3.04 emitted tok/step)
+    Expert Union    : 16.2 unique exps/layer (vs 32 naive -> 1.98x amortization!) | Cache Hit=65.5%
+    NVMe Traffic    : 93.3 Q4 + 74.1 Q2 misses/step -> 141.0 MiB per emitted token!
+    OS Mem Safety   : MemAvail 3828 -> 1937 MiB | OS Cached +0 MiB | SwapUsed 696 MiB
+
+CASE D: LIVE MEMORY GOVERNOR PRESSURE TEST (cache-mb=2000, os-reserve-mb=3000 -> forces dynamic shrink via MADV_DONTNEED!)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1080 ms (1.28 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=realistic, cache=626 slots [1998 MiB / 16.3% of 3840], prefetch=0, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (20 bench tokens, last_tok=0):
+    Throughput      : 4.20 tok/s (237.8 ms/tok)
+    Breakdown       : Compute=87.1 ms/tok | Exposed I/O Stall=114.6 ms/tok
+    Cache & I/O     : HitRate=34.1% (252/252 slots) | Reads/tok=50.0 Q4 + 108.0 Q2 (0.0 skipped) | 351.3 MiB/tok
+    OS Mem Safety   : MemAvail 3826 -> 3016 MiB | OS Cached +0 MiB | SwapUsed 696 MiB | GovShrinks=2
+    Emergent Quotas : Shallow(0-4)=8.0/L | Middle(10-19)=8.0/L | Deep(25-29)=8.8/L
+
+CASE E: Prefill B=256 (Layer-Streaming Sequential O_DIRECT, 25.5 MiB staging RAM)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1088 ms (1.27 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: prefill (Layer-Streaming Sequential O_DIRECT, B=256 prompt tokens, 0 extra cache RAM!) ===
+  RESULT [prefill B=256] (All 30 layers, 12.85 GB streamed sequentially):
+    TTFT / Total    : 10.60 s -> 24.2 prompt tok/s (CPU AVX2 MoE + sequential NVMe!)
+    Exposed I/O Wait: 1.27 s (out of 10.60 s total -> 88% I/O hidden behind compute!)
+    OS Mem Safety   : MemAvail 3835 -> 3844 MiB | OS Cached +0 MiB | Staging RAM=25.5 MiB

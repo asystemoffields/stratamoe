@@ -1,0 +1,25 @@
+# Build outputs
+bin/
+build/
+.venv/
+.test_tmp/
+bench/bench_hw
+bench/bench_extra
+*.o
+*.so
+*.so.*
+
+# Vendored upstream source (cloned by install.sh + patched via patches/)
+third_party/
+
+# Model weights & sidecars
+*.gguf
+*.gguf.part
+*.stmoe
+*.stmoe.tmp
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+*.swp

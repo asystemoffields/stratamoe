@@ -1,0 +1,200 @@
+========================================================================
+StrataMoE Full-Scale Gemma 4 26B A4B Live Hardware Benchmark Suite
+Date: 2026-12-30T17:59:55-05:00
+Host: Linux Ragandboneshop 7.0.0-56-generic #56-Ubuntu SMP PREEMPT_DYNAMIC Mon Dec  7 15:38:14 UTC 2026 x86_64 GNU/Linux
+========================================================================
+-rw-r--r-- 1 alex alex 20G Dec 30 17:58 /data/.stratamoe_bench_tmp/gemma4_26b_a4b_full.stmoe
+
+------------------------------------------------------------------------
+CASE: 1. Baseline: mmap MADV_NORMAL (llama.cpp default style)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1071 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: baseline-mmap (mmap MADV_NORMAL on full 11.97 GiB Tier-H arena, profile=realistic) ===
+  RESULT [baseline-mmap] (12 tokens, last_tok=0):
+    Throughput   : 1.96 tok/s (509.9 ms/tok)
+    OS Mem Impact: MemAvail 2666 -> 3659 MiB | OS Cached 2154 -> 3571 MiB (+1417 MiB!) | SwapUsed 104 -> 1460 MiB
+
+------------------------------------------------------------------------
+CASE: 2. Baseline: Uncached O_DIRECT GGUF split-read layout
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1072 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: direct-gguf-split (Uncached O_DIRECT, 2 non-contiguous reads/expert) ===
+  RESULT [direct-gguf-split] (10 tokens):
+    Throughput   : 1.76 tok/s (568.9 ms/tok | I/O=473.6 ms, Compute=95.3 ms)
+    OS Mem Impact: OS Cached +44 MiB | SwapUsed 1448 MiB
+
+------------------------------------------------------------------------
+CASE: 3. StrataMoE Stage 1: Contiguous .stmoe + io_uring O_DIRECT + Parallel MLP Overlap (No Cache)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1077 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-io (profile=realistic, cache=0 slots [0 MiB / 0.0% of 3840], prefetch=0, hobbit=0, turbo=0) ===
+  RESULT [strata-io] (12 bench tokens, last_tok=0):
+    Throughput      : 2.75 tok/s (363.3 ms/tok)
+    Breakdown       : Compute=94.9 ms/tok | Exposed I/O Stall=182.8 ms/tok
+    Cache & I/O     : HitRate=0.0% (0/0 slots) | Reads/tok=240.0 Q4 + 0.0 Q2 (0.0 skipped) | 765.9 MiB/tok
+    OS Mem Safety   : MemAvail 3612 -> 3585 MiB | OS Cached +8 MiB | SwapUsed 1445 MiB | GovShrinks=0
+
+------------------------------------------------------------------------
+CASE: 4. StrataMoE Stage 2: + Global Non-Uniform StrataCache (1400 MiB) + Memory Governor
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1069 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-cache (profile=realistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=0, hobbit=0, turbo=0) ===
+  RESULT [strata-cache] (30 bench tokens, last_tok=0):
+    Throughput      : 5.04 tok/s (198.4 ms/tok)
+    Breakdown       : Compute=93.7 ms/tok | Exposed I/O Stall=65.3 ms/tok
+    Cache & I/O     : HitRate=53.2% (438/438 slots) | Reads/tok=112.3 Q4 + 0.0 Q2 (0.0 skipped) | 358.5 MiB/tok
+    OS Mem Safety   : MemAvail 3601 -> 2200 MiB | OS Cached +12 MiB | SwapUsed 1441 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=14.8/L | Middle(10-19)=13.4/L | Deep(25-29)=15.0/L
+
+------------------------------------------------------------------------
+CASE: 5. StrataMoE Stage 3: + Cross-Layer Lookahead Prefetch (Self-Tuning Precision Guard)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1058 ms (1.31 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-prefetch (profile=realistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=1, hobbit=0, turbo=0) ===
+  RESULT [strata-prefetch] (30 bench tokens, last_tok=0):
+    Throughput      : 5.00 tok/s (199.9 ms/tok)
+    Breakdown       : Compute=104.2 ms/tok | Exposed I/O Stall=54.4 ms/tok
+    Cache & I/O     : HitRate=52.5% (438/438 slots) | Reads/tok=119.1 Q4 + 0.0 Q2 (0.0 skipped) | 380.0 MiB/tok
+    Prefetch Guard  : 401 hits / 551 issued (72.8% precision)
+    OS Mem Safety   : MemAvail 3611 -> 2039 MiB | OS Cached +113 MiB | SwapUsed 1329 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=15.0/L | Middle(10-19)=14.2/L | Deep(25-29)=14.8/L
+
+------------------------------------------------------------------------
+CASE: 6. StrataMoE Stage 4: + HOBBIT Mixed-Precision Cold Tail (Q4_0 Hot + Q2_S Cold Tail)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1068 ms (1.30 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=realistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=1, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (30 bench tokens, last_tok=0):
+    Throughput      : 6.29 tok/s (159.1 ms/tok)
+    Breakdown       : Compute=89.1 ms/tok | Exposed I/O Stall=39.0 ms/tok
+    Cache & I/O     : HitRate=51.5% (438/438 slots) | Reads/tok=45.0 Q4 + 78.8 Q2 (0.0 skipped) | 283.2 MiB/tok
+    Prefetch Guard  : 553 hits / 771 issued (71.7% precision)
+    OS Mem Safety   : MemAvail 3450 -> 2441 MiB | OS Cached +84 MiB | SwapUsed 732 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=14.6/L | Middle(10-19)=14.0/L | Deep(25-29)=13.8/L
+
+------------------------------------------------------------------------
+CASE: 7. StrataMoE Stage 5: + Conservative Beta-Tail Skip (Turbo Mode)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1060 ms (1.31 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-turbo (profile=realistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=1, hobbit=1, turbo=1) ===
+  RESULT [strata-turbo] (30 bench tokens, last_tok=0):
+    Throughput      : 7.34 tok/s (136.3 ms/tok)
+    Breakdown       : Compute=87.2 ms/tok | Exposed I/O Stall=23.6 ms/tok
+    Cache & I/O     : HitRate=53.0% (438/438 slots) | Reads/tok=43.9 Q4 + 49.7 Q2 (26.6 skipped) | 228.2 MiB/tok
+    Prefetch Guard  : 522 hits / 739 issued (70.6% precision)
+    OS Mem Safety   : MemAvail 3879 -> 2424 MiB | OS Cached +2 MiB | SwapUsed 731 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=14.6/L | Middle(10-19)=14.3/L | Deep(25-29)=13.8/L
+
+------------------------------------------------------------------------
+CASE: 8. StrataMoE Stage 6a: + Speculative B=4 Batched Verify (Lossless Exact Q4_0, 153 MiB MTP)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1069 ms (1.30 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-spec-exact (B=4 verify, K=3 MTP drafts [153 MiB reserved], profile=realistic, alpha=0.75 -> E[tok]=2.73/step, cache=388 slots) ===
+  RESULT [strata-spec-exact] (12 verify steps, B=4):
+    Verify Step Time: 498.9 ms/step (MTP draft=6.6 ms, exposed I/O=167.2 ms)
+    Effective Speed : 5.48 tok/s (at alpha=0.75 -> 2.73 emitted tok/step)
+    Expert Union    : 18.1 unique exps/layer (vs 32 naive -> 1.76x amortization!) | Cache Hit=40.5%
+    NVMe Traffic    : 323.9 Q4 + 0.0 Q2 misses/step -> 378.1 MiB per emitted token!
+    OS Mem Safety   : MemAvail 3871 -> 2600 MiB | OS Cached +0 MiB | SwapUsed 730 MiB
+
+------------------------------------------------------------------------
+CASE: 9. StrataMoE Stage 6b: + Speculative B=4 Batched Verify + HOBBIT Cold Tail (153 MiB MTP)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1071 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-spec-hobbit (B=4 verify, K=3 MTP drafts [153 MiB reserved], profile=realistic, alpha=0.75 -> E[tok]=2.73/step, cache=388 slots) ===
+  RESULT [strata-spec-hobbit] (12 verify steps, B=4):
+    Verify Step Time: 426.9 ms/step (MTP draft=6.6 ms, exposed I/O=132.0 ms)
+    Effective Speed : 6.41 tok/s (at alpha=0.75 -> 2.73 emitted tok/step)
+    Expert Union    : 18.1 unique exps/layer (vs 32 naive -> 1.76x amortization!) | Cache Hit=40.9%
+    NVMe Traffic    : 164.6 Q4 + 157.3 Q2 misses/step -> 294.1 MiB per emitted token!
+    OS Mem Safety   : MemAvail 3880 -> 2603 MiB | OS Cached +0 MiB | SwapUsed 730 MiB
+
+------------------------------------------------------------------------
+CASE: 10. Sensitivity: Pessimistic routing (weak Zipf 0.85) — HOBBIT decode
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1076 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=pessimistic, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=1, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (25 bench tokens, last_tok=0):
+    Throughput      : 5.46 tok/s (183.2 ms/tok)
+    Breakdown       : Compute=88.0 ms/tok | Exposed I/O Stall=61.5 ms/tok
+    Cache & I/O     : HitRate=44.6% (438/438 slots) | Reads/tok=46.2 Q4 + 88.2 Q2 (0.0 skipped) | 303.9 MiB/tok
+    Prefetch Guard  : 62 hits / 100 issued (62.0% precision)
+    OS Mem Safety   : MemAvail 3903 -> 2435 MiB | OS Cached +4 MiB | SwapUsed 711 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=17.0/L | Middle(10-19)=13.5/L | Deep(25-29)=15.2/L
+
+------------------------------------------------------------------------
+CASE: 11. Sensitivity: Pessimistic routing (weak Zipf 0.85) — Spec-HOBBIT B=4
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1066 ms (1.30 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-spec-hobbit (B=4 verify, K=3 MTP drafts [153 MiB reserved], profile=pessimistic, alpha=0.65 -> E[tok]=2.35/step, cache=388 slots) ===
+  RESULT [strata-spec-hobbit] (12 verify steps, B=4):
+    Verify Step Time: 523.6 ms/step (MTP draft=6.8 ms, exposed I/O=191.5 ms)
+    Effective Speed : 4.48 tok/s (at alpha=0.65 -> 2.35 emitted tok/step)
+    Expert Union    : 21.6 unique exps/layer (vs 32 naive -> 1.48x amortization!) | Cache Hit=33.8%
+    NVMe Traffic    : 183.1 Q4 + 246.4 Q2 misses/step -> 435.1 MiB per emitted token!
+    OS Mem Safety   : MemAvail 3873 -> 2579 MiB | OS Cached +1 MiB | SwapUsed 711 MiB
+
+------------------------------------------------------------------------
+CASE: 12. Sensitivity: Specialized coding/domain (Zipf 1.30) — HOBBIT decode
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1071 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=specialized, cache=438 slots [1398 MiB / 11.4% of 3840], prefetch=1, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (25 bench tokens, last_tok=0):
+    Throughput      : 6.91 tok/s (144.8 ms/tok)
+    Breakdown       : Compute=88.6 ms/tok | Exposed I/O Stall=28.8 ms/tok
+    Cache & I/O     : HitRate=56.1% (438/438 slots) | Reads/tok=36.5 Q4 + 73.2 Q2 (0.0 skipped) | 246.2 MiB/tok
+    Prefetch Guard  : 472 hits / 579 issued (81.5% precision)
+    OS Mem Safety   : MemAvail 3897 -> 2459 MiB | OS Cached +0 MiB | SwapUsed 711 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=14.6/L | Middle(10-19)=15.3/L | Deep(25-29)=14.8/L
+
+------------------------------------------------------------------------
+CASE: 13. Sensitivity: Specialized coding/domain (Zipf 1.30) — Spec-HOBBIT B=4
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1070 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-spec-hobbit (B=4 verify, K=3 MTP drafts [153 MiB reserved], profile=specialized, alpha=0.82 -> E[tok]=3.04/step, cache=388 slots) ===
+  RESULT [strata-spec-hobbit] (12 verify steps, B=4):
+    Verify Step Time: 371.2 ms/step (MTP draft=6.7 ms, exposed I/O=94.0 ms)
+    Effective Speed : 8.20 tok/s (at alpha=0.82 -> 3.04 emitted tok/step)
+    Expert Union    : 16.2 unique exps/layer (vs 32 naive -> 1.98x amortization!) | Cache Hit=45.2%
+    NVMe Traffic    : 154.9 Q4 + 110.4 Q2 misses/step -> 226.8 MiB per emitted token!
+    OS Mem Safety   : MemAvail 3871 -> 2572 MiB | OS Cached +0 MiB | SwapUsed 710 MiB
+
+------------------------------------------------------------------------
+CASE: 14. Cache Sweep: 700 MiB cache (simulates 4 GB RAM laptop!)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1068 ms (1.30 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=realistic, cache=219 slots [699 MiB / 5.7% of 3840], prefetch=1, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (25 bench tokens, last_tok=0):
+    Throughput      : 4.87 tok/s (205.2 ms/tok)
+    Breakdown       : Compute=90.4 ms/tok | Exposed I/O Stall=73.6 ms/tok
+    Cache & I/O     : HitRate=31.7% (219/219 slots) | Reads/tok=67.6 Q4 + 107.0 Q2 (0.0 skipped) | 405.6 MiB/tok
+    Prefetch Guard  : 840 hits / 1106 issued (75.9% precision)
+    OS Mem Safety   : MemAvail 3866 -> 3129 MiB | OS Cached +0 MiB | SwapUsed 710 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=7.4/L | Middle(10-19)=6.8/L | Deep(25-29)=7.2/L
+
+------------------------------------------------------------------------
+CASE: 15. Cache Sweep: 2000 MiB cache (8 GB laptop with lighter desktop)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1071 ms (1.29 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: strata-hobbit (profile=realistic, cache=626 slots [1998 MiB / 16.3% of 3840], prefetch=1, hobbit=1, turbo=0) ===
+  RESULT [strata-hobbit] (25 bench tokens, last_tok=0):
+    Throughput      : 7.63 tok/s (131.0 ms/tok)
+    Breakdown       : Compute=90.2 ms/tok | Exposed I/O Stall=19.0 ms/tok
+    Cache & I/O     : HitRate=66.4% (626/626 slots) | Reads/tok=33.0 Q4 + 54.1 Q2 (0.0 skipped) | 201.4 MiB/tok
+    Prefetch Guard  : 319 hits / 481 issued (66.3% precision)
+    OS Mem Safety   : MemAvail 3889 -> 1847 MiB | OS Cached +0 MiB | SwapUsed 710 MiB | GovShrinks=0
+    Emergent Quotas : Shallow(0-4)=22.0/L | Middle(10-19)=20.7/L | Deep(25-29)=19.8/L
+
+------------------------------------------------------------------------
+CASE: 16. Prefill: Layer-Streaming Sequential O_DIRECT (B=128 prompt tokens, 25.5 MiB staging RAM)
+Loaded Gemma-4-26B-A4B-QAT-Q4_0-ExactGeo: Spine=1320.3 MiB in 1063 ms (1.30 GB/s seq O_DIRECT) | Tier-H=11.97 GiB | Tier-L=6.65 GiB
+
+=== MODE: prefill (Layer-Streaming Sequential O_DIRECT, B=128 prompt tokens, 0 extra cache RAM!) ===
+  RESULT [prefill B=128] (All 30 layers, 12.85 GB streamed sequentially):
+    TTFT / Total    : 6.41 s -> 20.0 prompt tok/s (CPU AVX2 MoE + sequential NVMe!)
+    Exposed I/O Wait: 0.86 s (out of 6.41 s total -> 87% I/O hidden behind compute!)
+    OS Mem Safety   : MemAvail 3872 -> 3857 MiB | OS Cached +0 MiB | Staging RAM=25.5 MiB
+
+========================================================================
+Benchmark suite complete! Saved full results to ./bench/benchmark_results.txt
+========================================================================
