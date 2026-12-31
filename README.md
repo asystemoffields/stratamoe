@@ -1,8 +1,16 @@
 # StrataMoE
 
-**Run 25B–35B+ Sparse Mixture-of-Experts LLMs painlessly on 8 GB consumer laptops — up to 7.66 tok/s with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
+**Run 25B–80B+ Sparse Mixture-of-Experts LLMs painlessly on 8 GB consumer laptops — up to `7.66 tok/s` (26B) and `4.40 tok/s` (80B!) with 0% disk duplication, 0 skipped experts, and zero OS page-cache bloat.**
 
-StrataMoE v2 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
+StrataMoE v3 is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`). It replaces kernel `mmap` page-fault thrashing with a bitplane-progressive, storage-native tiered engine built for commodity NVMe SSDs and 8 GiB laptops:
+
+### Pre-Packed Zero-Duplication Bundles on Hugging Face (1× Size, 0s Pack Wait)
+
+| Model | Params (Active) | License | Bundle Size (`.spine.gguf` + `.v2.stmoe`) | Live 8 GB Laptop Speed (`GovShrinks=0`) | One-Command Pull |
+|---|---:|---|---:|---|---|
+| **Gemma 4 26B-A4B-it** | `25.2B / 3.8B` | `Apache-2.0` | **`14.46 GB`** (`1.48` + `11.98 GiB`, `CLIQ0001`) | **`7.66 t/s`** `tg64`, **`17.73 t/s`** `pp128` | `stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE` |
+| **Qwen3-Coder-Next 80B-A3B** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`, 0% dup!) | **`4.40 t/s`** `tg64` (`2.96` exact), **`8.96 t/s`** `pp128` | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
+| **GLM-4.7-Flash 30B-A3B** | `29.9B / 3.0B` | `MIT` | **`18.31 GB`** (`1.44` + `15.62 GiB`, 0% dup!) | **`3.30 t/s`** `tg64`, **`11.84 t/s`** `pp128` | `stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE` |
 
 - **Universal Multi-GGUF 3-Plane Lossless Bitplane Container (`.stmoe` v2/v3, 0% Disk Duplication):** Slices routed MoE experts into `4 KiB`-aligned progressive bitplanes directly from standard GGUFs (including **mixed per-layer/per-role quants**, **dense leading/alternating layers**, and **multi-shard split GGUFs `*-00001-of-0000N.gguf`**):
   - **`Q4_0` (`MSB-Q4_0`, `2.5/3.5/4.5 bpw`):** `9.47 dB` (`b=2`) → `16.78 dB` (`b=3`) → **`∞ dB` lossless (`b=4`)** — Gemma 4 26B QAT (`-35.6%` smaller than v1: `19.99 GB → 12.87 GB`, packed in `29.4 s`).
