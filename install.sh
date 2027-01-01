@@ -2,15 +2,91 @@
 # StrataMoE One-Command Installer (Linux x86_64, no sudo required)
 # Builds stmoe_pack + StrataMoE-powered llama.cpp (llama-cli, llama-server, llama-bench, llama-perplexity)
 # and installs `stratamoe` into ~/.local/bin/stratamoe.
+#
+# Usage:
+#   ./install.sh              # CPU-only build (8 GB+ laptops, zero dGPU)
+#   ./install.sh --cuda       # 3-Tier GPU+RAM+NVMe hybrid (NVIDIA CUDA Spine + CPU_STRATAMOE experts)
+#   ./install.sh --vulkan     # 3-Tier GPU+RAM+NVMe hybrid (Vulkan Spine for NVIDIA/AMD/Intel + CPU_STRATAMOE)
+#   ./install.sh --rocm       # 3-Tier GPU+RAM+NVMe hybrid (AMD ROCm/HIP Spine + CPU_STRATAMOE)
+#   ./install.sh --clean ...  # Wipe CMake build directory before configuring
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LCPP="$ROOT/third_party/llama.cpp"
+BUILD_DIR="$ROOT/build/llama-stratamoe"
 CORES="$(nproc --all 2>/dev/null || echo 4)"
 BUILD_JOBS="$(( CORES > 2 ? CORES / 2 : 1 ))"
 
+GPU_BACKEND="cpu"
+CLEAN_BUILD=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cpu)    GPU_BACKEND="cpu" ;;
+    --cuda)   GPU_BACKEND="cuda" ;;
+    --vulkan) GPU_BACKEND="vulkan" ;;
+    --rocm|--hip) GPU_BACKEND="rocm" ;;
+    --clean)  CLEAN_BUILD=1 ;;
+    -h|--help)
+      echo "Usage: ./install.sh [--cpu | --cuda | --vulkan | --rocm] [--clean]"
+      echo "  --cpu     CPU-only build (default; ideal for 8 GB+ laptops without dGPU)"
+      echo "  --cuda    Enable NVIDIA CUDA for 3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe"
+      echo "  --vulkan  Enable Vulkan for 3-tier GPU hybrid (NVIDIA / AMD / Intel)"
+      echo "  --rocm    Enable AMD ROCm/HIP for 3-tier GPU hybrid"
+      echo "  --clean   Remove build/llama-stratamoe before configuring"
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$1' (run ./install.sh --help)"
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+CMAKE_GPU_ARGS=(
+  -DGGML_CUDA=OFF
+  -DGGML_VULKAN=OFF
+  -DGGML_HIP=OFF
+)
+BACKEND_LABEL="CPU_STRATAMOE + CPU_REPACK"
+
+case "$GPU_BACKEND" in
+  cuda)
+    if ! command -v nvcc >/dev/null 2>&1; then
+      if [ -x /usr/local/cuda/bin/nvcc ]; then
+        export PATH="/usr/local/cuda/bin:$PATH"
+      else
+        echo "Error: --cuda requested but 'nvcc' was not found in PATH or /usr/local/cuda/bin."
+        echo "Install the NVIDIA CUDA toolkit (or try './install.sh --vulkan' for driver-only GPU offload)."
+        exit 1
+      fi
+    fi
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=ON -DGGML_VULKAN=OFF -DGGML_HIP=OFF)
+    BACKEND_LABEL="CUDA (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
+    ;;
+  vulkan)
+    if ! command -v glslc >/dev/null 2>&1; then
+      echo "Error: --vulkan requested but 'glslc' (shaderc) was not found in PATH."
+      echo "Install Vulkan dev tools (e.g. libvulkan-dev + glslc / vulkan-tools) and re-run."
+      exit 1
+    fi
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_HIP=OFF)
+    BACKEND_LABEL="Vulkan (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
+    ;;
+  rocm)
+    if ! command -v hipcc >/dev/null 2>&1; then
+      echo "Error: --rocm requested but 'hipcc' was not found in PATH."
+      echo "Install ROCm/HIP dev tools (or try './install.sh --vulkan') and re-run."
+      exit 1
+    fi
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=ON)
+    BACKEND_LABEL="ROCm/HIP (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
+    ;;
+esac
+
 echo "================================================================"
-echo "StrataMoE Installer (root=$ROOT, jobs=$BUILD_JOBS)"
+echo "StrataMoE Installer (root=$ROOT, backend=$GPU_BACKEND, jobs=$BUILD_JOBS)"
 echo "================================================================"
 
 # 1. Check compiler & git
@@ -48,15 +124,31 @@ echo ">>> Building stmoe_pack & running unit tests..."
 make -C "$ROOT" test
 
 # 5. Build StrataMoE-powered llama.cpp
-echo ">>> Building StrataMoE-powered llama.cpp (CPU_STRATAMOE + CPU_REPACK)..."
-cmake -S "$LCPP" -B "$ROOT/build/llama-stratamoe" -G Ninja \
+if [ "$CLEAN_BUILD" -eq 1 ] && [ -d "$BUILD_DIR" ]; then
+  echo ">>> Cleaning $BUILD_DIR ..."
+  rm -rf "$BUILD_DIR"
+elif [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
+  PREV_BACKEND="cpu"
+  if grep -q "^GGML_CUDA:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="cuda"
+  elif grep -q "^GGML_VULKAN:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="vulkan"
+  elif grep -q "^GGML_HIP:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="rocm"
+  fi
+  if [ "$PREV_BACKEND" != "$GPU_BACKEND" ]; then
+    echo ">>> Backend changed ($PREV_BACKEND -> $GPU_BACKEND); resetting $BUILD_DIR ..."
+    rm -rf "$BUILD_DIR"
+  fi
+fi
+
+echo ">>> Building StrataMoE-powered llama.cpp ($BACKEND_LABEL)..."
+cmake -S "$LCPP" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_NATIVE=ON \
+  "${CMAKE_GPU_ARGS[@]}" \
   -DLLAMA_BUILD_TESTS=OFF \
   -DLLAMA_BUILD_EXAMPLES=OFF \
   -DLLAMA_BUILD_TOOLS=ON \
   -DLLAMA_OPENSSL=OFF
-cmake --build "$ROOT/build/llama-stratamoe" \
+cmake --build "$BUILD_DIR" \
   --target llama-cli llama-server llama-bench llama-perplexity \
   -j "$BUILD_JOBS"
 
@@ -67,12 +159,18 @@ ln -sf "$ROOT/stratamoe" "$HOME/.local/bin/stratamoe"
 
 echo ""
 echo "================================================================"
-echo "StrataMoE installed successfully!"
+echo "StrataMoE installed successfully! (backend: $GPU_BACKEND)"
 echo "  CLI: $HOME/.local/bin/stratamoe"
 echo ""
 echo "Quick start:"
 echo "  stratamoe doctor"
-echo "  stratamoe pull gemma4-26b --dir /data/models"
-echo "  stratamoe run  /data/models/gemma-4-26B_q4_0-it.gguf"
-echo "  stratamoe serve /data/models/gemma-4-26B_q4_0-it.gguf --port 8080"
+echo "  stratamoe pull gemma4-26b --dir ./models"
+if [ "$GPU_BACKEND" != "cpu" ]; then
+  echo "  # 3-Tier GPU Hybrid (Spine + KV in VRAM, hot experts in RAM, cold tail on NVMe):"
+  echo "  stratamoe run   ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto"
+  echo "  stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto --port 8080"
+else
+  echo "  stratamoe run   ./models/gemma-4-26B_q4_0-it.spine.gguf"
+  echo "  stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf --port 8080"
+fi
 echo "================================================================"

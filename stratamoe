@@ -240,9 +240,43 @@ def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: in
     return env
 
 
+def detect_built_gpu_backend() -> str:
+    """Return 'cuda', 'vulkan', 'rocm', or 'cpu' for the currently built llama.cpp binaries."""
+    cache = ROOT_DIR / "build" / "llama-stratamoe" / "CMakeCache.txt"
+    if cache.exists():
+        try:
+            txt = cache.read_text(errors="ignore")
+            if "GGML_CUDA:BOOL=ON" in txt:
+                return "cuda"
+            if "GGML_VULKAN:BOOL=ON" in txt:
+                return "vulkan"
+            if "GGML_HIP:BOOL=ON" in txt:
+                return "rocm"
+        except Exception:
+            pass
+    for name, tag in (("libggml-cuda.so", "cuda"), ("libggml-vulkan.so", "vulkan"), ("libggml-hip.so", "rocm")):
+        if (BIN_STRATA / name).exists():
+            return tag
+    return "cpu"
+
+
+def detect_nvidia_gpus() -> list:
+    """Return list of 'GPU Name (VRAM MiB)' strings if nvidia-smi is available."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        return [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
 def cmd_doctor(_args):
     mem = read_meminfo()
     cores = physical_cores()
+    built_gpu = detect_built_gpu_backend()
+    nv_gpus = detect_nvidia_gpus()
     print("=== StrataMoE Hardware Doctor ===")
     print(f"OS / Kernel   : {platform.system()} {platform.release()} ({platform.machine()})")
     print(f"Physical Cores: {cores} (logical: {os.cpu_count()})")
@@ -261,6 +295,9 @@ def cmd_doctor(_args):
     except Exception:
         pass
     print(f"SIMD Flags    : {', '.join(simd) if simd else 'unknown'}")
+    if nv_gpus:
+        print(f"NVIDIA GPU    : {' | '.join(nv_gpus)}")
+    print(f"Build Backend : {built_gpu.upper()} (CPU_STRATAMOE + CPU_REPACK{' + ' + built_gpu.upper() + ' Spine' if built_gpu != 'cpu' else ''})")
 
     # Check NVMe PCIe speed if present
     try:
@@ -280,12 +317,18 @@ def cmd_doctor(_args):
 
     avail = mem.get("MemAvailable", 0)
     print("\nRecommendation:")
+    if nv_gpus and built_gpu == "cpu":
+        print("  -> NVIDIA GPU detected! Rebuild with `./install.sh --cuda` (or `--vulkan`) to enable")
+        print("     3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe hybrid acceleration.")
+    elif built_gpu != "cpu":
+        print(f"  -> 3-tier {built_gpu.upper()} hybrid ready! Spine + KV offload to VRAM while routed experts stay on CPU_STRATAMOE.")
+        print("  -> Example: stratamoe run <model.spine.gguf> --ngl auto --preset bitaudit")
     if avail >= 3200:
-        print("  -> Ideal for Gemma 4 26B A4B v2 (bitaudit / adaptive / exact) with `--cache auto --reserve 900`")
-        print("  -> Example: stratamoe run /data/models/gemma-4-26B_q4_0-it.gguf --preset bitaudit")
+        print("  -> Ideal for Gemma 4 26B A4B or Qwen3.6-35B (bitaudit / adaptive / exact) with `--cache auto --reserve 900`")
+        print("  -> Example: stratamoe run <model.spine.gguf> --preset bitaudit")
     elif avail >= 2200:
         print("  -> Ready for Gemma 4 26B A4B or Qwen3-30B-A3B; close heavy browser tabs for higher hit rate.")
-        print("  -> Example: stratamoe run <model.gguf> --preset adaptive --reserve 768")
+        print("  -> Example: stratamoe run <model.spine.gguf> --preset adaptive --reserve 768")
     else:
         print("  -> Tight free RAM (<2.2 GiB). Close background apps or use Qwen3-30B-A3B (0.93 GiB Spine).")
 
@@ -569,15 +612,32 @@ def launch_llama(binary_name: str, args, extra_args: list):
     mem = read_meminfo()
     total_ram_mib = mem.get("MemTotal", 8192)
     ctx_val = args.ctx if args.ctx is not None else ((32768 if total_ram_mib >= 11000 else 16384) if agent_mode else 8192)
+    kv_type = getattr(args, "kv_type", "q8_0")
+    ngl_arg = str(getattr(args, "ngl", "auto")).strip().lower()
+    built_gpu = detect_built_gpu_backend()
 
     cmd = [
         str(bin_path),
         "-m", str(gguf_path),
         "-t", str(threads),
         "-c", str(ctx_val),
-        "-ctk", "q8_0", "-ctv", "q8_0",
+        "-ctk", kv_type, "-ctv", kv_type,
         "--load-mode", "none",
     ]
+    if kv_type == "q4_0" and not any(a in ("-fa", "--flash-attn") for a in extra_args):
+        cmd += ["-fa", "on"]
+    if ngl_arg != "auto":
+        try:
+            ngl_int = int(ngl_arg)
+        except ValueError:
+            sys.exit(f"[stratamoe] Invalid --ngl value '{args.ngl}' (use 'auto' or an integer like 0, 20, 99).")
+        if ngl_int > 0 and built_gpu == "cpu":
+            print("[stratamoe] Note: current build is CPU-only; run `./install.sh --cuda` (or `--vulkan`) for 3-tier GPU Spine offload.",
+                  file=sys.stderr)
+        cmd += ["-ngl", str(ngl_int)]
+    elif built_gpu != "cpu":
+        print(f"[stratamoe] 3-Tier {built_gpu.upper()} hybrid active: Spine+KV -> VRAM (-ngl auto), Experts -> CPU_STRATAMOE (RAM+NVMe)",
+              file=sys.stderr)
     spec_choice = args.spec
     if args.mtp:
         mtp_path = Path(args.mtp).resolve()
@@ -671,14 +731,20 @@ def cmd_bench(args):
     all_modes = {"exact": "exact", "bitaudit": "bitaudit", "adaptive": "adaptive", "hobbit": "hobbit", "turbo": "turbo"}
     req = [m.strip() for m in args.presets.split(",") if m.strip()]
     modes = [(m, all_modes[m]) for m in req if m in all_modes] or [("exact", "exact"), ("bitaudit", "bitaudit"), ("adaptive", "adaptive")]
+    kv_type = getattr(args, "kv_type", "q8_0")
+    ngl_arg = str(getattr(args, "ngl", "auto")).strip().lower()
     for label, preset in modes:
-        print(f"\n=== StrataMoE v2 Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB) ===")
+        print(f"\n=== StrataMoE v2 Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB, kv={kv_type}, ngl={ngl_arg}) ===")
         env = build_strata_env(pack_path, preset, args.cache, args.reserve, 0.13, 0.28, True)
         cmd = [
             str(bench_strata), "-m", str(gguf_path),
             "-t", str(threads), "-p", str(args.pp), "-n", str(args.tg),
-            "-r", str(args.reps), "-lm", "none", "-ctk", "q8_0", "-ctv", "q8_0",
+            "-r", str(args.reps), "-lm", "none", "-ctk", kv_type, "-ctv", kv_type,
         ]
+        if kv_type == "q4_0":
+            cmd += ["-fa", "1"]
+        if ngl_arg != "auto":
+            cmd += ["-ngl", ngl_arg]
         subprocess.call(cmd, env=env)
 
     if args.compare_stock and bench_stock.exists():
@@ -705,6 +771,10 @@ def add_common_runtime_args(p):
     p.add_argument("--ple-cache-mb", type=int, default=64, help="Bounded 4 KiB page cache in MiB for v4 offloaded PLE/Engram tables (default: 64)")
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable headroom floor in MiB (default: 900)")
     p.add_argument("--ctx", type=int, default=None, help="Context window tokens (default: 8192, or 16384/32768 with --agent)")
+    p.add_argument("--kv-type", choices=["q8_0", "q4_0", "f16"], default="q8_0",
+                   help="KV cache quantization type (default: q8_0; q4_0 unlocks 128K-256K on 8 GB RAM with -fa on)")
+    p.add_argument("-ngl", "--ngl", "--gpu-layers", dest="ngl", default="auto",
+                   help="GPU offload layers for Spine+KV in 3-tier CUDA/Vulkan/ROCm builds (default: auto; 0 = CPU-only)")
     p.add_argument("-t", "--threads", type=int, default=None, help="CPU threads (default: physical core count)")
     p.add_argument("--mtp", default=None, help="Path to external MTP drafter .gguf (enables draft-mtp + MissStop)")
     p.add_argument("--spec", choices=["none", "ngram", "ngram-strict", "mtp"], default="none",
@@ -763,6 +833,8 @@ def main():
     p_bench.add_argument("--pack", default=None)
     p_bench.add_argument("--cache", default="auto")
     p_bench.add_argument("--reserve", type=int, default=900)
+    p_bench.add_argument("--kv-type", choices=["q8_0", "q4_0", "f16"], default="q8_0")
+    p_bench.add_argument("-ngl", "--ngl", "--gpu-layers", dest="ngl", default="auto")
     p_bench.add_argument("-t", "--threads", type=int, default=None)
     p_bench.add_argument("--presets", default="exact,bitaudit,adaptive", help="Comma-separated presets to benchmark (default: exact,bitaudit,adaptive)")
     p_bench.add_argument("-p", "--pp", type=int, default=128, help="Prompt prefill tokens (default: 128)")

@@ -94,7 +94,11 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 # 1. Clone & install (fetches pinned llama.cpp, applies patch, runs all 7 unit tests, installs ~/.local/bin/stratamoe)
 git clone https://github.com/asystemoffields/stratamoe.git
 cd stratamoe
-./install.sh
+./install.sh              # CPU-only (default; 8 GB+ laptops, zero dGPU)
+# Or enable 3-tier GPU+RAM+NVMe hybrid (offloads Spine + KV to 4 GB+ VRAM, keeps experts in RAM + NVMe):
+#   ./install.sh --cuda   # NVIDIA GPU (requires nvcc)
+#   ./install.sh --vulkan # NVIDIA / AMD / Intel GPU (requires glslc)
+#   ./install.sh --rocm   # AMD ROCm GPU (requires hipcc)
 
 # 2. Check your laptop's RAM, SIMD flags, NVMe drive, and recommended settings
 stratamoe doctor
@@ -140,6 +144,23 @@ stratamoe run /data/models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive \
 
 # 11. Run benchmarks on your hardware (exact / bitaudit / adaptive)
 stratamoe bench /data/models/gemma-4-26B_q4_0-it.spine.gguf
+```
+
+### 3-Tier GPU + RAM + NVMe Hybrid (4–8 GB VRAM Desktops & Laptops)
+
+Have a modest GPU (e.g., **GTX 1650 4 GB**, RTX 3050 6–8 GB, or AMD/Intel GPU) paired with **16 GB+ system RAM**? Build with `./install.sh --cuda` (or `--vulkan` / `--rocm`):
+
+- **Tier 1 — VRAM (`--ngl auto` or `--ngl 99`):** Automatically holds the compact **~1.5–1.6 GB Resident Spine** (embeddings, attention, shared MLPs, routers, `lm_head`) **+ KV cache** — accelerating prompt prefill and taking attention/shared-MLP/lm_head off the CPU.
+- **Tier 2 — System RAM (`CPU_STRATAMOE`):** With Spine + KV offloaded to VRAM, almost all free system RAM goes straight to StrataMoE's dual-pool `BitplaneCache` (automatically pinning nearly the entire active expert working set of 26B–35B MoEs in RAM).
+- **Tier 3 — NVMe SSD (`io_uring` + `O_DIRECT`):** Streams only cold tail bitplanes (or cold experts on 80B+ MoEs) with zero OS page-cache bloat.
+
+Packed `.v2.stmoe` experts and v4 PLE tables route to `CPU_STRATAMOE` automatically — no manual `--cpu-moe` or `--no-host` flags needed:
+
+```bash
+./install.sh --cuda
+stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto --ctx 32768
+# Stretch context to 128K-256K cleanly on 8 GB RAM / 4 GB VRAM with q4_0 KV cache (auto-enables Flash Attention):
+stratamoe serve ./models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf --agent --ctx 131072 --kv-type q4_0
 ```
 
 ### Choosing a Preset

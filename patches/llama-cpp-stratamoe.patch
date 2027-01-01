@@ -362,10 +362,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..99f64a9
+index 0000000..794930d
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2893 @@
+@@ -0,0 +1,2907 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -1242,6 +1242,11 @@ index 0000000..99f64a9
 +        seen_idx_.assign(hdr_.n_experts, -1);
 +        const auto & saved_probs = layer_probs_[layer];
 +
++        // Geometric rank-decay fallback when router ran on a GPU backend (CUDA/Vulkan/ROCm) and
++        // did not invoke the CPU-side ffn_moe_weights callback; ids[] is already sorted by top-k rank.
++        const float rank_decay_r = 0.72f;
++        const float rank_decay_den = (n_used <= 1) ? 1.0f : (1.0f - powf(rank_decay_r, (float) n_used)) / (1.0f - rank_decay_r);
++
 +        for (int t = 0; t < n_tokens; ++t) {
 +            float st = (is_decode_like && t < n_surv_) ? surv_probs_[t] : 1.0f;
 +            if (t == 0) st = 1.0f;
@@ -1250,7 +1255,7 @@ index 0000000..99f64a9
 +                if (e < 0 || e >= (int32_t) hdr_.n_experts) continue;
 +                float p = probs_opt ? probs_opt[t * n_used + k]
 +                        : ((t * n_used + k) < (int)saved_probs.size()) ? saved_probs[t * n_used + k]
-+                        : (1.0f / (float)std::max(1, n_used));
++                        : ((n_used <= 1) ? 1.0f : (powf(rank_decay_r, (float) k) / rank_decay_den));
 +                float en = st * p;
 +                int32_t pos = seen_idx_[e];
 +                if (pos < 0) {
@@ -3195,16 +3200,24 @@ index 0000000..99f64a9
 +    return &buft;
 +}
 +
++static bool strata_tensor_is_host_readable(const struct ggml_tensor * t) {
++    if (!t || !t->data) return false;
++    if (!t->buffer) return true;
++    return ggml_backend_buffer_is_host(t->buffer);
++}
++
 +void ggml_backend_cpu_stratamoe_on_tensor_done(const struct ggml_tensor * tensor) {
 +    auto & rt = StrataRuntime::instance();
 +    if (!rt.enabled() || !tensor || !tensor->name[0]) return;
++    // Hybrid GPU safety: never dereference non-host (VRAM) device pointers from CPU callbacks.
++    if (!strata_tensor_is_host_readable(tensor)) return;
 +
 +    // Router weight telemetry across ALL MoE architectures (Gemma4, Qwen3, Qwen3-Next, OLMoE, GPT-OSS, DeepSeek, Mixtral...)
 +    const char * wlayer = nullptr;
 +    if      (strncmp(tensor->name, "ffn_moe_weights_norm-",    21) == 0) wlayer = tensor->name + 21;
 +    else if (strncmp(tensor->name, "ffn_moe_weights_softmax-", 24) == 0) wlayer = tensor->name + 24;
 +    else if (strncmp(tensor->name, "ffn_moe_weights-",         16) == 0) wlayer = tensor->name + 16;
-+    if (wlayer && tensor->type == GGML_TYPE_F32 && tensor->data) {
++    if (wlayer && tensor->type == GGML_TYPE_F32) {
 +        int layer = atoi(wlayer);
 +        // Handle both [n_used, n_tokens] (2D) and [1, n_used, n_tokens] (3D from build_moe_ffn!)
 +        int n_used = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[1] : (int)tensor->ne[0];
@@ -3221,7 +3234,7 @@ index 0000000..99f64a9
 +    if      (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) player = tensor->name + 17;
 +    else if (strncmp(tensor->name, "ffn_moe_argsort-",  16) == 0) player = tensor->name + 16;
 +    else if (strncmp(tensor->name, "ffn_moe_topk-",     13) == 0) player = tensor->name + 13;
-+    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 12 && tensor->data) {
++    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 12) {
 +        int layer = atoi(player);
 +        const struct ggml_tensor * logits = tensor->src[0];
 +        if (logits && logits->op == GGML_OP_VIEW)    logits = logits->src[0];
@@ -3229,8 +3242,9 @@ index 0000000..99f64a9
 +        if (logits && logits->op == GGML_OP_ADD && strncmp(logits->name, "ffn_moe_probs_biased-", 21) == 0 && logits->src[0]) {
 +            logits = logits->src[0]; // unbiased probabilities (DeepSeek/GLM4 exp_probs_b)
 +        }
-+        const float * ldata = (logits && logits->type == GGML_TYPE_F32) ? (const float *) logits->data : nullptr;
-+        size_t l_nb1 = logits ? logits->nb[1] : 0;
++        const float * ldata = (logits && logits->type == GGML_TYPE_F32 && strata_tensor_is_host_readable(logits))
++                            ? (const float *) logits->data : nullptr;
++        size_t l_nb1 = ldata ? logits->nb[1] : 0;
 +        int n_exp  = logits ? (int) logits->ne[0] : (int) rt.header().n_experts;
 +        int n_used = std::min<int>((int) tensor->ne[0], (int) rt.header().top_k);
 +        rt.prefetch_layer_decode(layer, (const int32_t *) tensor->data, tensor->nb[1],
@@ -3307,7 +3321,7 @@ index 0000000..7d7ca8e
 +}
 +#endif
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index eaa7e7f..786d852 100644
+index eaa7e7f..1d7c038 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -26,6 +26,30 @@
@@ -3386,13 +3400,16 @@ index eaa7e7f..786d852 100644
      // when computing embeddings, all tokens are output
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
-@@ -3488,6 +3550,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3488,6 +3550,50 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // wait for the computation to finish (automatically done when obtaining the model output)
      //synchronize();
  
 +    // StrataMoE BitAudit: check top-1 vs top-2 logit margin; roll back & upgrade to lossless b=4 if z_(1)-z_(2) < tau
-+    if (audit_active && sa.used_sub4 && sa.used_sub4()) {
++    // Synchronize first so async GPU/hybrid backends finish writing sub-4b telemetry and host logits.
++    if (audit_active) {
 +        synchronize();
++    }
++    if (audit_active && sa.used_sub4 && sa.used_sub4()) {
 +        float min_margin = 1e30f;
 +        bool checked_any = false;
 +        for (int32_t ti = 0; ti < (int32_t) batch_inp.tokens.size(); ++ti) {
@@ -3508,7 +3525,7 @@ index 91f806d..1ca1c48 100644
      //
      // inputs
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..6b3b61f 100644
+index 43d001b..5ea1dfa 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -14,6 +14,9 @@
@@ -3521,7 +3538,57 @@ index 43d001b..6b3b61f 100644
  
  static const size_t kiB = 1024;
  static const size_t MiB = 1024*kiB;
-@@ -1886,6 +1889,17 @@ bool llama_model_loader::load_all_data(
+@@ -1392,6 +1395,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+ 
+         ggml_backend_buffer_type_t buft = nullptr;
+ 
++        // StrataMoE: when CPU_STRATAMOE is registered (STRATAMOE_PACK active), route packed MoE
++        // experts and v4 PLE tables directly to CPU_STRATAMOE even when GPU layers (-ngl > 0) or
++        // CUDA/Vulkan host buffers are present, while letting the Spine + KV cache offload to VRAM.
++        auto try_select_stratamoe = [&]() -> ggml_backend_buffer_type_t {
++            if (!buft_list_cpu || (op != GGML_OP_MUL_MAT_ID && op != GGML_OP_GET_ROWS)) {
++                return nullptr;
++            }
++            for (const auto & cur : *buft_list_cpu) {
++                if (cur.second && strcmp(ggml_backend_buft_name(cur.second), "CPU_STRATAMOE") == 0) {
++                    if (weight_buft_supported(hparams, t_meta, scale_meta, op, cur.second, cur.first)) {
++                        return cur.second;
++                    }
++                    break;
++                }
++            }
++            return nullptr;
++        };
++
+         // check overrides
+         if (tensor_buft_overrides) {
+             std::string tensor_name = tn.str();
+@@ -1399,8 +1420,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                 std::regex pattern(overrides->pattern);
+                 if (std::regex_search(tensor_name, pattern)) {
+                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
+-                        // when overriding to a CPU buffer, consider the extra buffer types
+-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
++                        // when overriding to a CPU buffer, consider StrataMoE and extra buffer types
++                        buft = try_select_stratamoe();
++                        if (!buft) {
++                            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
++                        }
+                         if (use_mmap) {
+                             static std::once_flag once;
+                             std::call_once(once, [] {
+@@ -1420,6 +1444,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+             }
+         }
+ 
++        if (!buft) {
++            buft = try_select_stratamoe();
++        }
++
+         if (!buft) {
+             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+             if (!buft) {
+@@ -1886,6 +1914,17 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -3539,7 +3606,7 @@ index 43d001b..6b3b61f 100644
          const bool from_mapping = use_mmap || lazy.has(cur);
  
          if (from_mapping) {
-@@ -2018,6 +2032,12 @@ bool llama_model_loader::load_all_data(
+@@ -2018,6 +2057,12 @@ bool llama_model_loader::load_all_data(
                      }
                  }
              }
@@ -3552,7 +3619,7 @@ index 43d001b..6b3b61f 100644
          }
  
          size_done += n_size;
-@@ -2059,6 +2079,13 @@ bool llama_model_loader::load_all_data(
+@@ -2059,6 +2104,13 @@ bool llama_model_loader::load_all_data(
                  }
              }
          }
