@@ -69,7 +69,9 @@ namespace stratamoe {
 // IEEE-754 FP16 <-> FP32 Conversion (Hardware F16C / NEON / Exact Software)
 // ============================================================================
 inline uint16_t f32_to_f16(float x) {
-#if defined(STRATAMOE_USE_AVX2)
+#if defined(STRATAMOE_USE_AVX2) && defined(_MSC_VER)
+    return (uint16_t)_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT), 0);
+#elif defined(STRATAMOE_USE_AVX2)
     return (uint16_t)_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT);
 #else
     uint32_t bits = 0;
@@ -111,7 +113,9 @@ inline uint16_t f32_to_f16(float x) {
 }
 
 inline float f16_to_f32(uint16_t h) {
-#if defined(STRATAMOE_USE_AVX2)
+#if defined(STRATAMOE_USE_AVX2) && defined(_MSC_VER)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#elif defined(STRATAMOE_USE_AVX2)
     return _cvtsh_ss(h);
 #elif defined(STRATAMOE_USE_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && !defined(_MSC_VER)
     __fp16 fp;

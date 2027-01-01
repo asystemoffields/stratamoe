@@ -32,7 +32,7 @@ jobs:
             llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
             archive: zip
           - name: macos-arm64-metal
-            os: macos-14
+            os: macos-15
             artifact: stratamoe-macos-arm64-metal
             tools_cmake: "-DSTRATAMOE_NATIVE=ON"
             llama_cmake: "-DGGML_NATIVE=OFF -DGGML_METAL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
@@ -73,7 +73,7 @@ jobs:
           cmake --build build/tools --config Release --parallel
           mkdir -p .test_tmp
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            ./build/tools/Release/test_correctness.exe ./build/tools/Release/stmoe_pack.exe .test_tmp
+            ./build/tools/Release/test_correctness.exe 'build\tools\Release\stmoe_pack.exe' .test_tmp
           else
             ./build/tools/test_correctness ./build/tools/stmoe_pack .test_tmp
           fi

@@ -1135,6 +1135,10 @@ static void test_v4_ple_engram_offload(const std::string& pack_bin, const std::s
 int main(int argc, char** argv) {
     std::string pack_bin = (argc > 1) ? argv[1] : "./bin/stmoe_pack";
     std::string tmp_dir  = (argc > 2) ? argv[2] : ".test_tmp";
+#ifdef _WIN32
+    for (char& ch : pack_bin) { if (ch == '/') ch = '\\'; }
+    if (pack_bin.rfind(".\\", 0) == 0) pack_bin = pack_bin.substr(2);
+#endif
     test_q4_and_q2_kernels();
     test_gemma4_router();
     test_cache_scan_resistance_and_swap();

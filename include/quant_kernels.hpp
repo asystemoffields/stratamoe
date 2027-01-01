@@ -178,7 +178,7 @@ static inline float dot_q4_0_q8_0_avx2(const BlockQ4_0* STRATA_RESTRICT w,
     __m256 acc = _mm256_setzero_ps();
 
     for (int b = 0; b < nb; ++b) {
-        float d = _cvtsh_ss(w[b].d) * x[b].d;
+        float d = f16_to_f32(w[b].d) * x[b].d;
         __m128i qbytes = _mm_loadu_si128((const __m128i*)w[b].qs);
         __m256i qw = _mm256_set_m128i(_mm_srli_epi16(qbytes, 4), qbytes);
         qw = _mm256_and_si256(qw, mask_lo);
@@ -208,7 +208,7 @@ static inline void dot_q4_0_q8_0_batch_avx2(const BlockQ4_0* STRATA_RESTRICT w,
     for (int t = 0; t < B; ++t) acc[t] = _mm256_setzero_ps();
 
     for (int b = 0; b < nb; ++b) {
-        float wd = _cvtsh_ss(w[b].d);
+        float wd = f16_to_f32(w[b].d);
         __m128i qbytes = _mm_loadu_si128((const __m128i*)w[b].qs);
         __m256i qw = _mm256_set_m128i(_mm_srli_epi16(qbytes, 4), qbytes);
         qw = _mm256_and_si256(qw, mask_lo);
@@ -238,8 +238,8 @@ static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* STRATA_RESTRICT w,
     float m_acc = 0.0f;
 
     for (int b = 0; b < nb64; ++b) {
-        float wd = _cvtsh_ss(w[b].d);
-        float wm = _cvtsh_ss(w[b].m);
+        float wd = f16_to_f32(w[b].d);
+        float wm = f16_to_f32(w[b].m);
         const BlockQ8_0& x0 = x[2 * b];
         const BlockQ8_0& x1 = x[2 * b + 1];
 
@@ -278,8 +278,8 @@ static inline void dot_q2_s_q8_0_batch_avx2(const BlockQ2_S* STRATA_RESTRICT w,
     for (int t = 0; t < B; ++t) { acc[t] = _mm256_setzero_ps(); m_acc[t] = 0.0f; }
 
     for (int b = 0; b < nb64; ++b) {
-        float wd = _cvtsh_ss(w[b].d);
-        float wm = _cvtsh_ss(w[b].m);
+        float wd = f16_to_f32(w[b].d);
+        float wm = f16_to_f32(w[b].m);
         __m128i qbytes = _mm_loadu_si128((const __m128i*)w[b].qs);
         __m256i q0 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(qbytes, 2), qbytes), mask2);
         __m256i q1 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(qbytes, 6), _mm_srli_epi16(qbytes, 4)), mask2);
