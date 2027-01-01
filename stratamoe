@@ -12,6 +12,7 @@ Zero-dependency CLI wrapper around StrataMoE v2-powered llama.cpp (CPU_STRATAMOE
 
 import argparse
 import concurrent.futures
+import ctypes
 import json
 import os
 import platform
@@ -19,14 +20,37 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent
+IS_WINDOWS = (sys.platform == "win32")
+IS_MACOS   = (sys.platform == "darwin")
+EXE_EXT    = ".exe" if IS_WINDOWS else ""
+
+ROOT_DIR   = Path(__file__).resolve().parent
 BIN_STRATA = ROOT_DIR / "build" / "llama-stratamoe" / "bin"
 BIN_STOCK  = ROOT_DIR / "build" / "llama-stock" / "bin"
-STMOE_PACK = ROOT_DIR / "bin" / "stmoe_pack"
+
+
+def resolve_tool_binary(name: str) -> Path:
+    """Locate a StrataMoE binary in dev build dirs OR unpacked pre-built release bundles."""
+    fname = name + EXE_EXT
+    candidates = [
+        BIN_STRATA / fname,
+        BIN_STRATA / "Release" / fname,
+        ROOT_DIR / "bin" / fname,
+        ROOT_DIR / "bin" / "Release" / fname,
+        ROOT_DIR / fname,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+STMOE_PACK = resolve_tool_binary("stmoe_pack")
 
 MODEL_ALIASES = {
     "gemma4-26b": {
@@ -97,6 +121,57 @@ MODEL_ALIASES = {
 
 def read_meminfo() -> dict:
     info = {}
+    if IS_WINDOWS:
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                mib = 1024 * 1024
+                info["MemTotal"] = int(ms.ullTotalPhys // mib)
+                info["MemAvailable"] = int(ms.ullAvailPhys // mib)
+                phys_used = max(0, ms.ullTotalPhys - ms.ullAvailPhys)
+                commit_used = max(0, ms.ullTotalPageFile - ms.ullAvailPageFile)
+                info["SwapTotal"] = int(max(0, ms.ullTotalPageFile - ms.ullTotalPhys) // mib)
+                swap_used = int(max(0, commit_used - phys_used) // mib)
+                info["SwapFree"] = max(0, info["SwapTotal"] - swap_used)
+        except Exception:
+            pass
+        return info
+    if IS_MACOS:
+        try:
+            tot = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
+            info["MemTotal"] = tot // (1024 * 1024)
+            vm = subprocess.check_output(["vm_stat"], text=True)
+            ps_m = re.search(r"page size of (\d+) bytes", vm)
+            page_sz = int(ps_m.group(1)) if ps_m else 16384
+            pages = {}
+            for ln in vm.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    num = v.strip().rstrip(".")
+                    if num.isdigit():
+                        pages[k.strip()] = int(num)
+            avail_pages = (
+                pages.get("Pages free", 0)
+                + pages.get("Pages inactive", 0)
+                + pages.get("Pages purgeable", 0)
+            )
+            info["MemAvailable"] = (avail_pages * page_sz) // (1024 * 1024)
+        except Exception:
+            pass
+        return info
     try:
         with open("/proc/meminfo", "r") as f:
             for line in f:
@@ -109,6 +184,17 @@ def read_meminfo() -> dict:
 
 
 def physical_cores() -> int:
+    if IS_MACOS:
+        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
+            try:
+                v = int(subprocess.check_output(["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL).strip())
+                if v > 0:
+                    return v
+            except Exception:
+                pass
+        return max(1, os.cpu_count() or 4)
+    if IS_WINDOWS:
+        return max(1, (os.cpu_count() or 4) // 2)
     try:
         out = subprocess.check_output(["lscpu", "-p=CORE"], text=True)
         cores = {line.strip() for line in out.splitlines() if line and not line.startswith("#")}
@@ -235,28 +321,56 @@ def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: in
     env["STRATAMOE_MISSSTOP"] = "1" if missstop else "0"
     env["STRATAMOE_PLE_CACHE_MB"] = str(ple_cache_mb)
     env["STRATAMOE_STATS"] = "1" if stats else "0"
-    ld = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = f"{BIN_STRATA}:{ld}" if ld else str(BIN_STRATA)
+    lib_dirs = [str(d) for d in (resolve_tool_binary("llama-cli").parent, BIN_STRATA, ROOT_DIR / "bin") if d.exists()]
+    if IS_WINDOWS:
+        cur_p = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(lib_dirs + ([cur_p] if cur_p else []))
+    elif IS_MACOS:
+        cur_d = env.get("DYLD_LIBRARY_PATH", "")
+        env["DYLD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([cur_d] if cur_d else []))
+    else:
+        cur_l = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([cur_l] if cur_l else []))
     return env
 
 
 def detect_built_gpu_backend() -> str:
-    """Return 'cuda', 'vulkan', 'rocm', or 'cpu' for the currently built llama.cpp binaries."""
+    """Return 'cuda', 'metal', 'vulkan', 'rocm', or 'cpu' for the currently built llama.cpp binaries."""
     cache = ROOT_DIR / "build" / "llama-stratamoe" / "CMakeCache.txt"
     if cache.exists():
         try:
             txt = cache.read_text(errors="ignore")
             if "GGML_CUDA:BOOL=ON" in txt:
                 return "cuda"
+            if "GGML_METAL:BOOL=ON" in txt:
+                return "metal"
             if "GGML_VULKAN:BOOL=ON" in txt:
                 return "vulkan"
             if "GGML_HIP:BOOL=ON" in txt:
                 return "rocm"
         except Exception:
             pass
-    for name, tag in (("libggml-cuda.so", "cuda"), ("libggml-vulkan.so", "vulkan"), ("libggml-hip.so", "rocm")):
-        if (BIN_STRATA / name).exists():
-            return tag
+    search_dirs = [resolve_tool_binary("llama-cli").parent, BIN_STRATA, ROOT_DIR / "bin"]
+    lib_checks = (
+        ("libggml-cuda.so", "cuda"), ("ggml-cuda.dll", "cuda"),
+        ("libggml-metal.dylib", "metal"),
+        ("libggml-vulkan.so", "vulkan"), ("ggml-vulkan.dll", "vulkan"), ("libggml-vulkan.dylib", "vulkan"),
+        ("libggml-hip.so", "rocm"), ("ggml-hip.dll", "rocm"),
+    )
+    for d in search_dirs:
+        for name, tag in lib_checks:
+            if (d / name).exists():
+                return tag
+    if IS_MACOS and platform.machine().lower() in ("arm64", "aarch64"):
+        # Metal may be statically linked into llama binaries on Apple Silicon
+        cli = resolve_tool_binary("llama-cli")
+        if cli.exists():
+            try:
+                out = subprocess.check_output(["otool", "-L", str(cli)], text=True, stderr=subprocess.DEVNULL)
+                if "Metal.framework" in out:
+                    return "metal"
+            except Exception:
+                pass
     return "cpu"
 
 
@@ -284,35 +398,41 @@ def cmd_doctor(_args):
         swap_used = max(0, mem.get("SwapTotal", 0) - mem.get("SwapFree", 0))
         print(f"Memory        : Total={mem.get('MemTotal',0)} MiB | Available={mem.get('MemAvailable',0)} MiB | SwapUsed={swap_used} MiB")
 
-    # Check SIMD flags
+    # Check SIMD / CPU features
     simd = []
-    try:
-        with open("/proc/cpuinfo") as f:
-            txt = f.read()
-        for fl in ("avx2", "fma", "f16c", "avx512f", "avx512_vnni"):
-            if f" {fl}" in txt:
-                simd.append(fl.upper())
-    except Exception:
-        pass
-    print(f"SIMD Flags    : {', '.join(simd) if simd else 'unknown'}")
+    if IS_MACOS:
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            simd.append("ARM64-NEON+DOTPROD")
+    elif not IS_WINDOWS:
+        try:
+            with open("/proc/cpuinfo") as f:
+                txt = f.read()
+            for fl in ("avx2", "fma", "f16c", "avx512f", "avx512_vnni", "asimd", "asimddp"):
+                if f" {fl}" in txt:
+                    simd.append(fl.upper())
+        except Exception:
+            pass
+    if simd:
+        print(f"SIMD Flags    : {', '.join(simd)}")
     if nv_gpus:
         print(f"NVIDIA GPU    : {' | '.join(nv_gpus)}")
     print(f"Build Backend : {built_gpu.upper()} (CPU_STRATAMOE + CPU_REPACK{' + ' + built_gpu.upper() + ' Spine' if built_gpu != 'cpu' else ''})")
 
-    # Check NVMe PCIe speed if present
-    try:
-        out = subprocess.check_output(["lsblk", "-d", "-o", "NAME,SIZE,TRAN,MODEL"], text=True)
-        print("Storage Drives:")
-        for line in out.strip().splitlines():
-            if "zram" not in line:
-                print("  " + line)
-    except Exception:
-        pass
+    # Check NVMe / storage drives on Linux
+    if not IS_WINDOWS and not IS_MACOS:
+        try:
+            out = subprocess.check_output(["lsblk", "-d", "-o", "NAME,SIZE,TRAN,MODEL"], text=True)
+            print("Storage Drives:")
+            for line in out.strip().splitlines():
+                if "zram" not in line:
+                    print("  " + line)
+        except Exception:
+            pass
 
     # Check binaries
-    cli_ok = (BIN_STRATA / "llama-cli").exists()
-    srv_ok = (BIN_STRATA / "llama-server").exists()
-    pk_ok  = STMOE_PACK.exists()
+    cli_ok = resolve_tool_binary("llama-cli").exists()
+    srv_ok = resolve_tool_binary("llama-server").exists()
+    pk_ok  = resolve_tool_binary("stmoe_pack").exists()
     print(f"Binaries      : stmoe_pack={'OK' if pk_ok else 'MISSING'} | llama-cli={'OK' if cli_ok else 'MISSING'} | llama-server={'OK' if srv_ok else 'MISSING'}")
 
     avail = mem.get("MemAvailable", 0)
@@ -405,7 +525,8 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
     print(f"[stratamoe] Pulling {desc}")
     print(f"  Destination: {out_path} ({total/1e9:.2f} GB{f', resuming from {done/1e9:.2f} GB' if done else ''})")
 
-    fd = os.open(part_path, os.O_CREAT | os.O_RDWR, 0o644)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    fd = os.open(part_path, open_flags, 0o644)
     if os.fstat(fd).st_size != total:
         os.ftruncate(fd, total)
         done_set.clear()
@@ -416,6 +537,8 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
 
     t0 = time.monotonic()
     bytes_this_run = 0
+    write_lock = threading.Lock()
+    has_pwrite = hasattr(os, "pwrite")
 
     def fetch(item):
         idx, s, e = item
@@ -429,7 +552,12 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
                     data = resp.read()
                 if len(data) != (e - s + 1):
                     raise IOError("short read")
-                os.pwrite(fd, data, s)
+                if has_pwrite:
+                    os.pwrite(fd, data, s)
+                else:
+                    with write_lock:
+                        os.lseek(fd, s, os.SEEK_SET)
+                        os.write(fd, data)
                 return idx, len(data)
             except Exception:
                 if attempt == 7:
@@ -447,8 +575,12 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
                     # so huge 48 GB+ downloads never bloat an 8 GB laptop's RAM.
                     if i % 8 == 0 or i == len(todo):
                         try:
-                            os.fdatasync(fd)
-                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                            if hasattr(os, "fdatasync"):
+                                os.fdatasync(fd)
+                            else:
+                                os.fsync(fd)
+                            if hasattr(os, "posix_fadvise"):
+                                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
                         except Exception:
                             pass
                     if i % 16 == 0 or i == len(todo):
@@ -591,9 +723,10 @@ def cmd_pull(args):
 
 
 def launch_llama(binary_name: str, args, extra_args: list):
-    bin_path = BIN_STRATA / binary_name
+    bin_path = resolve_tool_binary(binary_name)
     if not bin_path.exists():
-        sys.exit(f"[stratamoe] Missing {bin_path}. Run `./install.sh` first.")
+        hint = ".\\install.ps1" if IS_WINDOWS else "./install.sh"
+        sys.exit(f"[stratamoe] Missing {bin_path}. Run `{hint}` (or download a pre-built GitHub Release) first.")
 
     gguf_path = Path(args.model).resolve()
     if not gguf_path.exists():
@@ -714,6 +847,8 @@ def launch_llama(binary_name: str, args, extra_args: list):
         )
 
     cmd += extra_args
+    if IS_WINDOWS:
+        sys.exit(subprocess.call(cmd, env=env))
     os.execvpe(cmd[0], cmd, env)
 
 
@@ -724,8 +859,8 @@ def cmd_bench(args):
     pack_path = Path(args.pack).resolve() if args.pack else default_pack_path(gguf_path)
     pack_path = ensure_packed(gguf_path, pack_path, no_q2=False)
 
-    bench_strata = BIN_STRATA / "llama-bench"
-    bench_stock  = BIN_STOCK / "llama-bench"
+    bench_strata = resolve_tool_binary("llama-bench")
+    bench_stock  = BIN_STOCK / ("llama-bench" + EXE_EXT)
     threads = args.threads or physical_cores()
 
     all_modes = {"exact": "exact", "bitaudit": "bitaudit", "adaptive": "adaptive", "hobbit": "hobbit", "turbo": "turbo"}
@@ -797,9 +932,10 @@ def main():
 
     sub.add_parser("doctor", help="Inspect hardware & print recommended StrataMoE settings")
 
+    default_model_dir = "/data/models" if (not IS_WINDOWS and Path("/data/models").exists()) else "./models"
     p_pull = sub.add_parser("pull", help="Download a StrataMoE HF repo (org/repo), org/repo:file.gguf, URL, or alias")
     p_pull.add_argument("alias", help="HF repo (`org/repo`), `org/repo:file.gguf`, URL, or curated alias")
-    p_pull.add_argument("--dir", default="/data/models", help="Destination directory (default: /data/models)")
+    p_pull.add_argument("--dir", default=default_model_dir, help=f"Destination directory (default: {default_model_dir})")
     p_pull.add_argument("--filter", default=None, help="Optional filename substring filter when pulling from a multi-quant HF repo")
 
     p_pack = sub.add_parser("pack", help="Repack a MoE GGUF into a 4 KiB-aligned .v2.stmoe bitplane pack (+ optional .spine.gguf)")
@@ -846,6 +982,8 @@ def main():
         code_script = ROOT_DIR / "scripts" / "strata_code.py"
         if not code_script.exists():
             sys.exit(f"[stratamoe] Missing {code_script}")
+        if IS_WINDOWS:
+            sys.exit(subprocess.call([sys.executable, str(code_script)] + sys.argv[2:]))
         os.execv(sys.executable, [sys.executable, str(code_script)] + sys.argv[2:])
 
     args, extra = parser.parse_known_args()

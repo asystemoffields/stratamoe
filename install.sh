@@ -1,35 +1,46 @@
 #!/usr/bin/env bash
-# StrataMoE One-Command Installer (Linux x86_64, no sudo required)
+# StrataMoE One-Command Installer (Linux x86_64/ARM64 & macOS Apple Silicon/Intel, no sudo required)
 # Builds stmoe_pack + StrataMoE-powered llama.cpp (llama-cli, llama-server, llama-bench, llama-perplexity)
 # and installs `stratamoe` into ~/.local/bin/stratamoe.
 #
 # Usage:
-#   ./install.sh              # CPU-only build (8 GB+ laptops, zero dGPU)
-#   ./install.sh --cuda       # 3-Tier GPU+RAM+NVMe hybrid (NVIDIA CUDA Spine + CPU_STRATAMOE experts)
-#   ./install.sh --vulkan     # 3-Tier GPU+RAM+NVMe hybrid (Vulkan Spine for NVIDIA/AMD/Intel + CPU_STRATAMOE)
-#   ./install.sh --rocm       # 3-Tier GPU+RAM+NVMe hybrid (AMD ROCm/HIP Spine + CPU_STRATAMOE)
-#   ./install.sh --clean ...  # Wipe CMake build directory before configuring
+#   ./install.sh              # Linux: CPU-only | macOS Apple Silicon: Metal Spine + NEON CPU_STRATAMOE
+#   ./install.sh --cpu        # Force CPU-only build (8 GB+ laptops, zero dGPU)
+#   ./install.sh --metal      # macOS Apple Metal 3-tier hybrid (Spine+KV in GPU, experts in RAM+NVMe)
+#   ./install.sh --cuda       # NVIDIA CUDA 3-tier hybrid (Spine+KV in VRAM, experts in RAM+NVMe)
+#   ./install.sh --vulkan     # Vulkan 3-tier hybrid (NVIDIA / AMD / Intel)
+#   ./install.sh --rocm       # AMD ROCm/HIP 3-tier hybrid
+#   ./install.sh --clean      # Wipe CMake build directory before configuring
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LCPP="$ROOT/third_party/llama.cpp"
 BUILD_DIR="$ROOT/build/llama-stratamoe"
-CORES="$(nproc --all 2>/dev/null || echo 4)"
-BUILD_JOBS="$(( CORES > 2 ? CORES / 2 : 1 ))"
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
 
-GPU_BACKEND="cpu"
+if [ "$UNAME_S" = "Darwin" ]; then
+  CORES="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  GPU_BACKEND="metal"
+else
+  CORES="$(nproc --all 2>/dev/null || echo 4)"
+  GPU_BACKEND="cpu"
+fi
+BUILD_JOBS="$(( CORES > 2 ? CORES / 2 : 1 ))"
 CLEAN_BUILD=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpu)    GPU_BACKEND="cpu" ;;
+    --metal)  GPU_BACKEND="metal" ;;
     --cuda)   GPU_BACKEND="cuda" ;;
     --vulkan) GPU_BACKEND="vulkan" ;;
     --rocm|--hip) GPU_BACKEND="rocm" ;;
     --clean)  CLEAN_BUILD=1 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--cpu | --cuda | --vulkan | --rocm] [--clean]"
-      echo "  --cpu     CPU-only build (default; ideal for 8 GB+ laptops without dGPU)"
+      echo "Usage: ./install.sh [--cpu | --metal | --cuda | --vulkan | --rocm] [--clean]"
+      echo "  --cpu     CPU-only build (default on Linux; works on x86_64 AVX2, older x86_64, & ARM64)"
+      echo "  --metal   Apple Metal 3-tier hybrid (default on macOS Apple Silicon)"
       echo "  --cuda    Enable NVIDIA CUDA for 3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe"
       echo "  --vulkan  Enable Vulkan for 3-tier GPU hybrid (NVIDIA / AMD / Intel)"
       echo "  --rocm    Enable AMD ROCm/HIP for 3-tier GPU hybrid"
@@ -48,10 +59,19 @@ CMAKE_GPU_ARGS=(
   -DGGML_CUDA=OFF
   -DGGML_VULKAN=OFF
   -DGGML_HIP=OFF
+  -DGGML_METAL=OFF
 )
 BACKEND_LABEL="CPU_STRATAMOE + CPU_REPACK"
 
 case "$GPU_BACKEND" in
+  metal)
+    if [ "$UNAME_S" != "Darwin" ]; then
+      echo "Error: --metal is only supported on macOS."
+      exit 1
+    fi
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=OFF -DGGML_METAL=ON)
+    BACKEND_LABEL="Apple Metal (Spine+KV) + CPU_STRATAMOE (NEON/F_NOCACHE Experts)"
+    ;;
   cuda)
     if ! command -v nvcc >/dev/null 2>&1; then
       if [ -x /usr/local/cuda/bin/nvcc ]; then
@@ -62,7 +82,7 @@ case "$GPU_BACKEND" in
         exit 1
       fi
     fi
-    CMAKE_GPU_ARGS=(-DGGML_CUDA=ON -DGGML_VULKAN=OFF -DGGML_HIP=OFF)
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=ON -DGGML_VULKAN=OFF -DGGML_HIP=OFF -DGGML_METAL=OFF)
     BACKEND_LABEL="CUDA (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
     ;;
   vulkan)
@@ -71,7 +91,7 @@ case "$GPU_BACKEND" in
       echo "Install Vulkan dev tools (e.g. libvulkan-dev + glslc / vulkan-tools) and re-run."
       exit 1
     fi
-    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_HIP=OFF)
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_HIP=OFF -DGGML_METAL=OFF)
     BACKEND_LABEL="Vulkan (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
     ;;
   rocm)
@@ -80,17 +100,19 @@ case "$GPU_BACKEND" in
       echo "Install ROCm/HIP dev tools (or try './install.sh --vulkan') and re-run."
       exit 1
     fi
-    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=ON)
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=ON -DGGML_METAL=OFF)
     BACKEND_LABEL="ROCm/HIP (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
     ;;
 esac
 
 echo "================================================================"
-echo "StrataMoE Installer (root=$ROOT, backend=$GPU_BACKEND, jobs=$BUILD_JOBS)"
+echo "StrataMoE Installer (os=$UNAME_S/$UNAME_M, backend=$GPU_BACKEND, jobs=$BUILD_JOBS)"
 echo "================================================================"
 
 # 1. Check compiler & git
-for cmd in g++ git python3; do
+CXX_REQ="g++"
+[ "$UNAME_S" = "Darwin" ] && CXX_REQ="clang++"
+for cmd in "$CXX_REQ" git python3; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "Error: '$cmd' is required."; exit 1; }
 done
 
@@ -114,13 +136,13 @@ if [ ! -d "$LCPP" ]; then
   git -C "$LCPP" fetch --depth 1 origin "$LLAMA_CPP_REV"
   git -C "$LCPP" checkout -q FETCH_HEAD
   if [ -f "$ROOT/patches/llama-cpp-stratamoe.patch" ]; then
-    echo ">>> Applying StrataMoE ggml-cpu backend patch..."
+    echo ">>> Applying StrataMoE cross-platform backend patch..."
     git -C "$LCPP" apply "$ROOT/patches/llama-cpp-stratamoe.patch"
   fi
 fi
 
 # 4. Build stmoe_pack + correctness tests
-echo ">>> Building stmoe_pack & running unit tests..."
+echo ">>> Building stmoe_pack & running all 7 unit tests..."
 make -C "$ROOT" test
 
 # 5. Build StrataMoE-powered llama.cpp
@@ -130,6 +152,7 @@ if [ "$CLEAN_BUILD" -eq 1 ] && [ -d "$BUILD_DIR" ]; then
 elif [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
   PREV_BACKEND="cpu"
   if grep -q "^GGML_CUDA:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="cuda"
+  elif grep -q "^GGML_METAL:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="metal"
   elif grep -q "^GGML_VULKAN:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="vulkan"
   elif grep -q "^GGML_HIP:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then PREV_BACKEND="rocm"
   fi
@@ -159,14 +182,14 @@ ln -sf "$ROOT/stratamoe" "$HOME/.local/bin/stratamoe"
 
 echo ""
 echo "================================================================"
-echo "StrataMoE installed successfully! (backend: $GPU_BACKEND)"
+echo "StrataMoE installed successfully! (os: $UNAME_S/$UNAME_M, backend: $GPU_BACKEND)"
 echo "  CLI: $HOME/.local/bin/stratamoe"
 echo ""
 echo "Quick start:"
 echo "  stratamoe doctor"
-echo "  stratamoe pull gemma4-26b --dir ./models"
+echo "  stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir ./models"
 if [ "$GPU_BACKEND" != "cpu" ]; then
-  echo "  # 3-Tier GPU Hybrid (Spine + KV in VRAM, hot experts in RAM, cold tail on NVMe):"
+  echo "  # 3-Tier GPU Hybrid (Spine + KV in GPU/VRAM, hot experts in RAM, cold tail on NVMe):"
   echo "  stratamoe run   ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto"
   echo "  stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto --port 8080"
 else

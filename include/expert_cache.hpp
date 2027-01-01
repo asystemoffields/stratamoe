@@ -15,42 +15,16 @@
 //     via madvise(MADV_DONTNEED) whenever OS free headroom drops below reserve_mib, preventing
 //     desktop freezes or swap storms on 8 GB laptops.
 
+#include "strata_platform.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/mman.h>
 #include <vector>
 
 namespace stratamoe {
-
-struct HostMemStatus {
-    uint64_t mem_total_mib = 0;
-    uint64_t mem_avail_mib = 0;
-    uint64_t cached_mib    = 0;
-    uint64_t swap_used_mib = 0;
-};
-
-inline HostMemStatus query_host_memory() {
-    HostMemStatus st;
-    FILE* f = fopen("/proc/meminfo", "r");
-    if (!f) return st;
-    char key[64];
-    long val = 0;
-    long swap_tot = 0, swap_free = 0;
-    while (fscanf(f, "%63s %ld kB\n", key, &val) == 2) {
-        if (strcmp(key, "MemTotal:") == 0)     st.mem_total_mib = (uint64_t)val / 1024;
-        else if (strcmp(key, "MemAvailable:") == 0) st.mem_avail_mib = (uint64_t)val / 1024;
-        else if (strcmp(key, "Cached:") == 0)  st.cached_mib = (uint64_t)val / 1024;
-        else if (strcmp(key, "SwapTotal:") == 0) swap_tot = val;
-        else if (strcmp(key, "SwapFree:") == 0)  swap_free = val;
-    }
-    fclose(f);
-    st.swap_used_mib = (uint64_t)std::max<long>(0, swap_tot - swap_free) / 1024;
-    return st;
-}
 
 class StrataCache {
 public:
@@ -94,13 +68,11 @@ public:
         uint32_t total_slabs = max_cache_slots + transient_slots;
         slabs_.resize(total_slabs);
 
-        // Allocate one contiguous mmap arena so MADV_DONTNEED cleanly returns physical pages
+        // Allocate one contiguous virtual arena so Elastic Governor can cleanly release physical pages
         arena_bytes_ = (size_t)total_slabs * slab_bytes_;
-        arena_ = mmap(nullptr, arena_bytes_, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (arena_ == MAP_FAILED) {
-            arena_ = nullptr;
-            perror("StrataCache: mmap arena");
+        arena_ = strata_vm_alloc(arena_bytes_);
+        if (!arena_) {
+            fprintf(stderr, "StrataCache: failed to allocate %zu byte arena\n", arena_bytes_);
             return false;
         }
         for (uint32_t i = 0; i < total_slabs; ++i) {
@@ -118,7 +90,7 @@ public:
 
     void destroy() {
         if (arena_) {
-            munmap(arena_, arena_bytes_);
+            strata_vm_free(arena_, arena_bytes_);
             arena_ = nullptr;
         }
         slabs_.clear();
@@ -384,7 +356,7 @@ public:
             meta_[vk].slab_id = INVALID_SLOT;
             slabs_[sid].owner_key = -1;
             slabs_[sid].active_backing = false;
-            madvise(slabs_[sid].ptr, slab_bytes_, MADV_DONTNEED);
+            strata_vm_release_pages(slabs_[sid].ptr, slab_bytes_);
             free_cache_.push_back(sid);
             cached_keys_[worst_pos] = cached_keys_.back();
             cached_keys_.pop_back();

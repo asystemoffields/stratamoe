@@ -12,6 +12,7 @@
 #include "../include/bitplane_kernels.hpp"
 #include "../include/quant_kernels.hpp"
 #include "../include/stmoe_format.hpp"
+#include "../include/strata_platform.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,44 +21,27 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <map>
 #include <random>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 using namespace stratamoe;
 
 namespace {
 
-static bool pwrite_all(int fd, const void* buf, size_t len, uint64_t off) {
-    const uint8_t* p = (const uint8_t*)buf;
-    size_t done = 0;
-    while (done < len) {
-        size_t chunk = std::min<size_t>(len - done, 64ULL * 1024 * 1024);
-        ssize_t r = ::pwrite(fd, p + done, chunk, (off_t)(off + done));
-        if (r <= 0) { perror("pwrite"); return false; }
-        done += (size_t)r;
-    }
+static bool pwrite_all(StrataFile fd, const void* buf, size_t len, uint64_t off) {
+    if (!strata_pwrite_all(fd, buf, len, off)) { fprintf(stderr, "pwrite failed\n"); return false; }
     return true;
 }
 
-static bool write_all(int fd, const void* buf, size_t len) {
-    const uint8_t* p = (const uint8_t*)buf;
-    size_t done = 0;
-    while (done < len) {
-        size_t chunk = std::min<size_t>(len - done, 64ULL * 1024 * 1024);
-        ssize_t r = ::write(fd, p + done, chunk);
-        if (r <= 0) { perror("write"); return false; }
-        done += (size_t)r;
-    }
+static bool write_all(StrataFile fd, const void* buf, size_t len) {
+    if (!strata_write_all(fd, buf, len)) { fprintf(stderr, "write failed\n"); return false; }
     return true;
 }
 
-static bool write_zeros(int fd, size_t len) {
+static bool write_zeros(StrataFile fd, size_t len) {
     if (len == 0) return true;
     static std::vector<uint8_t> zeros(65536, 0);
     while (len > 0) {
@@ -68,15 +52,8 @@ static bool write_zeros(int fd, size_t len) {
     return true;
 }
 
-static bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
-    uint8_t* p = (uint8_t*)buf;
-    size_t done = 0;
-    while (done < len) {
-        size_t chunk = std::min<size_t>(len - done, 64ULL * 1024 * 1024);
-        ssize_t r = ::pread(fd, p + done, chunk, (off_t)(off + done));
-        if (r <= 0) { perror("pread"); return false; }
-        done += (size_t)r;
-    }
+static bool pread_all(StrataFile fd, void* buf, size_t len, uint64_t off) {
+    if (!strata_pread_all(fd, buf, len, off)) { fprintf(stderr, "pread failed\n"); return false; }
     return true;
 }
 
@@ -161,10 +138,9 @@ static uint64_t ggml_exact_nbytes(uint32_t ttype, uint64_t nel) {
     }
 }
 
-static bool parse_gguf_shard(int fd, uint32_t shard_idx, GgufModel& out, bool merge_meta) {
-    struct stat st;
-    if (fstat(fd, &st) != 0) return false;
-    uint64_t fsize = (uint64_t)st.st_size;
+static bool parse_gguf_shard(StrataFile fd, uint32_t shard_idx, GgufModel& out, bool merge_meta) {
+    uint64_t fsize = 0;
+    if (!strata_file_size(fd, fsize)) return false;
     if (shard_idx == 0) out.file_size = fsize;
 
     // Read up to 64 MiB for metadata header (handles 262k+ vocab tokenizers easily)
@@ -282,9 +258,9 @@ static bool parse_gguf_shard(int fd, uint32_t shard_idx, GgufModel& out, bool me
     return true;
 }
 
-static bool open_gguf_all_shards(const std::string& in_path, std::vector<int>& fds, GgufModel& gm) {
-    int fd0 = ::open(in_path.c_str(), O_RDONLY);
-    if (fd0 < 0) { perror("open input gguf"); return false; }
+static bool open_gguf_all_shards(const std::string& in_path, std::vector<StrataFile>& fds, GgufModel& gm) {
+    StrataFile fd0 = strata_open_ro(in_path.c_str());
+    if (!strata_file_valid(fd0)) { fprintf(stderr, "Error: cannot open input gguf '%s'\n", in_path.c_str()); return false; }
     fds.push_back(fd0);
     if (!parse_gguf_shard(fd0, 0, gm, true)) return false;
 
@@ -299,8 +275,8 @@ static bool open_gguf_all_shards(const std::string& in_path, std::vector<int>& f
                 char num[16];
                 snprintf(num, sizeof(num), "-%05u", s + 1);
                 std::string spath = prefix + num + suffix;
-                int sfd = ::open(spath.c_str(), O_RDONLY);
-                if (sfd < 0) {
+                StrataFile sfd = strata_open_ro(spath.c_str());
+                if (!strata_file_valid(sfd)) {
                     fprintf(stderr, "Error: cannot open split GGUF shard %u/%u: '%s'\n", s + 1, split_count, spath.c_str());
                     return false;
                 }
@@ -434,7 +410,7 @@ static bool is_offloaded_ple_tensor(const GgufTensor& t, uint64_t ple_min_bytes)
 // ============================================================================
 // Zero-Duplication .spine.gguf Writer (Strips Routed Experts + Offloaded PLE!)
 // ============================================================================
-static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel& gm,
+static bool write_spine_gguf(const std::vector<StrataFile>& shard_fds, const GgufModel& gm,
                              const std::string& out_spine_path, uint64_t ple_min_bytes) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<const GgufTensor*> spine_tensors;
@@ -513,42 +489,42 @@ static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel&
     size_t padded_hdr = (size_t)align_up(hdr_buf.size(), alignment);
     hdr_buf.resize(padded_hdr, 0);
 
-    int ofd = ::open(out_spine_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (ofd < 0) { perror("open out_spine_path"); return false; }
+    StrataFile ofd = strata_open_rw_trunc(out_spine_path.c_str());
+    if (!strata_file_valid(ofd)) { fprintf(stderr, "Error: cannot open out_spine_path '%s'\n", out_spine_path.c_str()); return false; }
 
-    if (!write_all(ofd, hdr_buf.data(), hdr_buf.size())) { ::close(ofd); return false; }
+    if (!write_all(ofd, hdr_buf.data(), hdr_buf.size())) { strata_close_file(ofd); return false; }
 
     // Stream ONLY Resident Spine tensors (0 bytes written for trailing routed expert tensors!)
     std::vector<uint8_t> io_buf(16ULL * 1024 * 1024);
     uint64_t bytes_since_sync = 0;
     for (const auto* t : spine_tensors) {
-        int sfd = shard_fds[t->shard_idx];
+        StrataFile sfd = shard_fds[t->shard_idx];
         uint64_t src_off = t->shard_data_offset + t->rel_offset;
         uint64_t rem = t->nbytes;
         while (rem > 0) {
             size_t chunk = (size_t)std::min<uint64_t>(rem, io_buf.size());
-            if (!pread_all(sfd, io_buf.data(), chunk, src_off)) { ::close(ofd); return false; }
-            if (!write_all(ofd, io_buf.data(), chunk)) { ::close(ofd); return false; }
+            if (!pread_all(sfd, io_buf.data(), chunk, src_off)) { strata_close_file(ofd); return false; }
+            if (!write_all(ofd, io_buf.data(), chunk)) { strata_close_file(ofd); return false; }
             src_off += chunk;
             rem -= chunk;
             bytes_since_sync += chunk;
         }
         uint64_t pad = align_up(t->nbytes, alignment) - t->nbytes;
-        if (pad > 0 && !write_zeros(ofd, (size_t)pad)) { ::close(ofd); return false; }
+        if (pad > 0 && !write_zeros(ofd, (size_t)pad)) { strata_close_file(ofd); return false; }
 
         if (bytes_since_sync >= 128ULL * 1024 * 1024) {
-            fdatasync(ofd);
-            posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
-            for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            strata_flush_file(ofd);
+            strata_drop_page_cache(ofd);
+            for (StrataFile fd : shard_fds) strata_drop_page_cache(fd);
             bytes_since_sync = 0;
         }
     }
 
-    fsync(ofd);
-    posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
-    struct stat ost;
-    uint64_t out_size = (fstat(ofd, &ost) == 0) ? (uint64_t)ost.st_size : (hdr_buf.size() + spine_bytes);
-    ::close(ofd);
+    strata_flush_file(ofd);
+    strata_drop_page_cache(ofd);
+    uint64_t out_size = 0;
+    if (!strata_file_size(ofd, out_size)) out_size = hdr_buf.size() + spine_bytes;
+    strata_close_file(ofd);
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("[stmoe_pack] Wrote zero-dup Spine GGUF: %s\n", out_spine_path.c_str());
@@ -565,12 +541,12 @@ static bool write_spine_gguf(const std::vector<int>& shard_fds, const GgufModel&
 }
 
 static int cmd_spine_gguf(const std::string& in_path, const std::string& out_spine_path, uint64_t ple_min_bytes) {
-    std::vector<int> shard_fds;
-    auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
+    std::vector<StrataFile> shard_fds;
+    auto close_shards = [&]() { for (StrataFile fd : shard_fds) strata_close_file(fd); };
     GgufModel gm;
     if (!open_gguf_all_shards(in_path, shard_fds, gm)) { close_shards(); return 1; }
     bool ok = write_spine_gguf(shard_fds, gm, out_spine_path, ple_min_bytes);
-    for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    for (StrataFile fd : shard_fds) strata_drop_page_cache(fd);
     close_shards();
     return ok ? 0 : 1;
 }
@@ -583,8 +559,8 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                          const std::string& cliques_path, const std::string& spine_out_path,
                          int n_threads, uint64_t ple_min_bytes) {
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<int> shard_fds;
-    auto close_shards = [&]() { for (int fd : shard_fds) if (fd >= 0) ::close(fd); };
+    std::vector<StrataFile> shard_fds;
+    auto close_shards = [&]() { for (StrataFile fd : shard_fds) strata_close_file(fd); };
 
     GgufModel gm;
     if (!open_gguf_all_shards(in_path, shard_fds, gm)) { close_shards(); return 1; }
@@ -953,15 +929,15 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
     }
     fflush(stdout);
 
-    int ofd = ::open(out_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
-    if (ofd < 0) { perror("open output stmoe"); close_shards(); return 1; }
-    if (ftruncate(ofd, (off_t)final_size) != 0) { perror("ftruncate"); ::close(ofd); close_shards(); return 1; }
+    StrataFile ofd = strata_open_rw_trunc(out_path.c_str());
+    if (!strata_file_valid(ofd)) { fprintf(stderr, "Error: cannot open output stmoe '%s'\n", out_path.c_str()); close_shards(); return 1; }
+    if (!strata_ftruncate(ofd, final_size)) { fprintf(stderr, "Error: failed to resize '%s'\n", out_path.c_str()); strata_close_file(ofd); close_shards(); return 1; }
 
     // 1. Write 4 KiB Header + Spine Index + LBA map + v3 LayerExpertDesc table
     uint8_t hdr_page[STMOE_ALIGN];
     memset(hdr_page, 0, sizeof(hdr_page));
     memcpy(hdr_page, &hdr, sizeof(hdr));
-    if (!pwrite_all(ofd, hdr_page, STMOE_ALIGN, 0)) { ::close(ofd); close_shards(); return 1; }
+    if (!pwrite_all(ofd, hdr_page, STMOE_ALIGN, 0)) { strata_close_file(ofd); close_shards(); return 1; }
     if (!sdescs.empty()) {
         if (!pwrite_all(ofd, sdescs.data(), sdescs.size() * sizeof(SpineTensorDesc), hdr.spine_index_offset)) return 1;
     }
@@ -1013,7 +989,7 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                     if (!rtens[r]) continue;
                     if (!pread_all(shard_fds[rtens[r]->shard_idx], rbuf[r].data(), (size_t)cnt * rsz[r],
                                    rtens[r]->shard_data_offset + rtens[r]->rel_offset + (uint64_t)e0 * rsz[r])) {
-                        ::close(ofd); close_shards(); return 1;
+                        strata_close_file(ofd); close_shards(); return 1;
                     }
                 }
                 int nt = std::max(1, std::min<int>(n_threads, (int)cnt));
@@ -1048,9 +1024,9 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                     }
                 }
             }
-            for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            fdatasync(ofd);
-            posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+            for (StrataFile fd : shard_fds) strata_drop_page_cache(fd);
+            strata_flush_file(ofd);
+            strata_drop_page_cache(ofd);
             if ((L + 1) % 4 == 0 || (L + 1) == hdr.n_layers) {
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("  [%2u/%2u layers] %.1f%% elapsed=%.1fs\n",
@@ -1154,10 +1130,10 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                 }
             }
 
-            for (int fd : shard_fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            for (StrataFile fd : shard_fds) strata_drop_page_cache(fd);
             if ((L + 1) % 4 == 0 || (L + 1) == hdr.n_layers) {
-                fdatasync(ofd);
-                posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+                strata_flush_file(ofd);
+                strata_drop_page_cache(ofd);
             }
             if ((L + 1) % 5 == 0 || (L + 1) == hdr.n_layers) {
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1176,23 +1152,23 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
                ggml_type_name_str(hdr.ple_ggml_type), hdr.ple_bytes / 1073741824.0);
         fflush(stdout);
         std::vector<uint8_t> ple_buf(16ULL * 1024 * 1024);
-        int sfd = shard_fds[ple_tensor->shard_idx];
+        StrataFile sfd = shard_fds[ple_tensor->shard_idx];
         uint64_t src_off = ple_tensor->shard_data_offset + ple_tensor->rel_offset;
         uint64_t dst_off = hdr.ple_offset;
         uint64_t rem = hdr.ple_bytes;
         uint64_t since_sync = 0;
         while (rem > 0) {
             size_t chunk = (size_t)std::min<uint64_t>(rem, ple_buf.size());
-            if (!pread_all(sfd, ple_buf.data(), chunk, src_off)) { ::close(ofd); close_shards(); return 1; }
-            if (!pwrite_all(ofd, ple_buf.data(), chunk, dst_off)) { ::close(ofd); close_shards(); return 1; }
+            if (!pread_all(sfd, ple_buf.data(), chunk, src_off)) { strata_close_file(ofd); close_shards(); return 1; }
+            if (!pwrite_all(ofd, ple_buf.data(), chunk, dst_off)) { strata_close_file(ofd); close_shards(); return 1; }
             src_off += chunk;
             dst_off += chunk;
             rem -= chunk;
             since_sync += chunk;
             if (since_sync >= 128ULL * 1024 * 1024) {
-                fdatasync(ofd);
-                posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
-                posix_fadvise(sfd, 0, 0, POSIX_FADV_DONTNEED);
+                strata_flush_file(ofd);
+                strata_drop_page_cache(ofd);
+                strata_drop_page_cache(sfd);
                 since_sync = 0;
             }
         }
@@ -1200,9 +1176,9 @@ static int cmd_pack_gguf(const std::string& in_path, const std::string& out_path
         printf("  PLE/Engram Zone 3 written (%.2f GiB in %.1fs)\n", hdr.ple_bytes / 1073741824.0, dp);
     }
 
-    fsync(ofd);
-    posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
-    ::close(ofd);
+    strata_flush_file(ofd);
+    strata_drop_page_cache(ofd);
+    strata_close_file(ofd);
 
     if (!spine_out_path.empty()) {
         if (!write_spine_gguf(shard_fds, gm, spine_out_path, ple_min_bytes)) {
@@ -1318,8 +1294,8 @@ static int cmd_gen_gemma4_26b(const std::string& out_path, bool build_q2, uint32
     hdr.tier_l_offset      = hdr.tier_h_offset + hdr.tier_h_total_bytes;
     hdr.tier_l_total_bytes = build_q2 ? (total_exps * hdr.tier_l_record_bytes) : 0;
 
-    int ofd = ::open(out_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (ofd < 0) { perror("open out_path"); return 1; }
+    StrataFile ofd = strata_open_rw_trunc(out_path.c_str());
+    if (!strata_file_valid(ofd)) { fprintf(stderr, "Error: cannot open out_path '%s'\n", out_path.c_str()); return 1; }
 
     uint8_t hdr_page[STMOE_ALIGN];
     memset(hdr_page, 0, sizeof(hdr_page));
@@ -1381,8 +1357,8 @@ static int cmd_gen_gemma4_26b(const std::string& out_path, bool build_q2, uint32
             w += cnt;
         }
     }
-    fsync(ofd);
-    ::close(ofd);
+    strata_flush_file(ofd);
+    strata_close_file(ofd);
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("Generated %s in %.2f s\n", out_path.c_str(), dt);
     return 0;

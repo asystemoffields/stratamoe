@@ -86,19 +86,31 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 
 ---
 
-## Quick Start (One-Command No-Sudo Install)
+## Quick Start (Windows, macOS, & Linux — No Sudo Required)
 
-**Requirements:** Linux x86_64 with AVX2/FMA + `io_uring` (kernel ≥ 5.10), `g++` ≥ 11, `git`, `python3`. No `sudo` or GPU/Vulkan SDK required.
+StrataMoE now runs natively across **Windows 10/11 (x64 AVX2 + no-AVX2 Celeron/Pentium compat)**, **macOS (Apple Silicon Metal+NEON & Intel)**, and **Linux (x86_64 AVX2, older x86_64, & ARM64 NEON)** — with native direct NVMe I/O on every OS (`io_uring` + `O_DIRECT` on Linux with automatic `pread`-pool fallback, Win32 IOCP + `FILE_FLAG_NO_BUFFERING` on Windows, and `F_NOCACHE` + `pread`-pool on macOS).
+
+| Platform | Direct Storage Backend | SIMD / GPU Spine | How to Install |
+| :--- | :--- | :--- | :--- |
+| **Windows 10/11 (x64)** | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | AVX2 (`compat` SSE4.2 for Celeron/Pentium!) + optional CUDA/Vulkan Spine | Grab pre-built `.zip` from **GitHub Releases / Actions**, or run `.\install.ps1` |
+| **macOS Apple Silicon** | `fcntl(F_NOCACHE)` + parallel `pread` pool | **ARM64 NEON (`SDOT`) + Apple Metal Spine** (8 GB MacBook Airs!) | Grab pre-built `.tar.gz`, or run `./install.sh` (Metal auto-enabled) |
+| **Linux (x86_64 / ARM64)** | Native `io_uring` + `O_DIRECT` (auto-fallback for Docker/WSL/old kernels) | AVX2 / ARM64 NEON / scalar + optional CUDA/Vulkan/ROCm Spine | Grab pre-built `.tar.gz`, or run `./install.sh` |
 
 ```bash
-# 1. Clone & install (fetches pinned llama.cpp, applies patch, runs all 7 unit tests, installs ~/.local/bin/stratamoe)
+# Linux / macOS: clone & install (fetches pinned llama.cpp, applies patch, runs all 7 unit tests)
 git clone https://github.com/asystemoffields/stratamoe.git
 cd stratamoe
-./install.sh              # CPU-only (default; 8 GB+ laptops, zero dGPU)
-# Or enable 3-tier GPU+RAM+NVMe hybrid (offloads Spine + KV to 4 GB+ VRAM, keeps experts in RAM + NVMe):
+./install.sh              # Linux: CPU-only | macOS Apple Silicon: Metal Spine + NEON Experts
+# Optional 3-tier GPU+RAM+NVMe hybrid (offloads Spine + KV to 4 GB+ VRAM, keeps experts in RAM + NVMe):
 #   ./install.sh --cuda   # NVIDIA GPU (requires nvcc)
 #   ./install.sh --vulkan # NVIDIA / AMD / Intel GPU (requires glslc)
 #   ./install.sh --rocm   # AMD ROCm GPU (requires hipcc)
+
+# Windows PowerShell (or unzip a pre-built release and run .\stratamoe.bat directly!):
+#   .\install.ps1         # Standard AVX2 build (add -Compat for Celeron/Pentium, -Cuda or -Vulkan for GPU Spine)
+#   .\stratamoe.bat doctor
+#   .\stratamoe.bat pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir .\models
+#   .\stratamoe.bat serve .\models\gemma-4-26B_q4_0-it.spine.gguf --port 8080
 
 # 2. Check your laptop's RAM, SIMD flags, NVMe drive, and recommended settings
 stratamoe doctor

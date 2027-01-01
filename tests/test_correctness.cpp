@@ -1,11 +1,14 @@
 // StrataMoE Automated Correctness & Integration Test Suite
 // Verifies:
-//  1. Q4_0 x Q8_0 AVX2 dot product (B=1, B=4, B=8) vs FP32 reference
-//  2. Q2_S quantizer + AVX2 dot product (B=1, B=4) vs FP32 reference + SNR check
+//  1. Q4_0 x Q8_0 dot product (B=1, B=4, B=8) vs FP32 reference (AVX2 / NEON / Scalar)
+//  2. Q2_S quantizer + dot product (B=1, B=4) vs FP32 reference + SNR check
 //  3. Gemma 4 exact router math (no-weight RMSNorm + 1/sqrt(H) + top-k renorm)
-//  4. GGUF v3 -> .stmoe v1 round-trip repacker byte-exact verification
-//  5. StrataCache zero-copy slab swap, scan resistance, and non-uniform layer allocation
-//  6. DirectIoEngine (io_uring + O_DIRECT + LBA elevator sorting) byte-exact read verification
+//  4. GGUF v3 -> .stmoe v1/v2 round-trip repacker byte-exact verification
+//  5. StrataCache & BitplaneCache zero-copy slab swap, scan resistance, and prefix invariant
+//  6. DirectIoEngine (io_uring / Win32 IOCP / macOS F_NOCACHE + LBA elevator sorting) byte-exact reads
+//  7. v3 mixed-quant (Q4_K, Q5_K, Q6_K, MXFP4, RAW) + v4 PLE Zone 3 + zero-dup .spine.gguf
+
+#undef NDEBUG
 
 #include "../include/bitplane_cache.hpp"
 #include "../include/bitplane_kernels.hpp"
@@ -13,23 +16,36 @@
 #include "../include/io_uring_engine.hpp"
 #include "../include/quant_kernels.hpp"
 #include "../include/stmoe_format.hpp"
+#include "../include/strata_platform.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <random>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
 
 using namespace stratamoe;
 
+static inline void* test_aligned_alloc(size_t sz) {
+    void* p = strata_aligned_alloc(4096, sz);
+    assert(p != nullptr);
+    return p;
+}
+
+static inline uint64_t test_file_size(const std::string& path) {
+    StrataFile f = strata_open_ro(path.c_str());
+    assert(strata_file_valid(f));
+    uint64_t sz = 0;
+    assert(strata_file_size(f, sz));
+    strata_close_file(f);
+    return sz;
+}
+
 static void test_q4_and_q2_kernels() {
-    printf("[TEST 1] Q4_0 & Q2_S AVX2 Kernels (B=1, B=4, B=8)...\n");
+    printf("[TEST 1] Q4_0 & Q2_S Kernels (%s, B=1, B=4, B=8)...\n", strata_simd_backend_name());
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 0.5f);
     const int K = 2816; // Exact Gemma 4 hidden_size (multiple of 64!)
@@ -282,12 +298,11 @@ static void test_gguf_repack_and_iouring(const std::string& pack_bin, const std:
     DirectIoEngine io;
     assert(io.open_file(stmoe_path.c_str(), 32));
 
-    void* hdr_buf = nullptr;
-    assert(posix_memalign(&hdr_buf, 4096, 4096) == 0);
+    void* hdr_buf = test_aligned_alloc(4096);
     assert(io.read_sync(0, hdr_buf, 4096));
     StmoeHeader hdr;
     memcpy(&hdr, hdr_buf, sizeof(hdr));
-    free(hdr_buf);
+    strata_aligned_free(hdr_buf);
 
     assert(hdr.magic == STMOE_MAGIC);
     assert(hdr.n_layers == NL && hdr.n_experts == NE);
@@ -295,12 +310,12 @@ static void test_gguf_repack_and_iouring(const std::string& pack_bin, const std:
     assert(hdr.tier_h_gate_up_bytes == GU_B);
     assert(hdr.tier_h_down_bytes == DN_B);
 
-    // Issue batch io_uring O_DIRECT reads for all 8 experts in reverse order (testing LBA elevator sort!)
+    // Issue batch direct I/O reads for all 8 experts in reverse order (testing LBA elevator sort!)
     std::vector<void*> bufs(NL * NE);
     std::vector<IoRequest> reqs;
     for (int i = (int)(NL * NE) - 1; i >= 0; --i) {
         uint32_t L = i / NE, e = i % NE;
-        assert(posix_memalign(&bufs[i], 4096, (size_t)hdr.tier_h_record_bytes) == 0);
+        bufs[i] = test_aligned_alloc((size_t)hdr.tier_h_record_bytes);
         reqs.push_back({expert_disk_offset(hdr, L, e, false), (uint32_t)hdr.tier_h_record_bytes, bufs[i], (uint64_t)i});
     }
     io.enqueue_batch_sorted(reqs);
@@ -312,30 +327,30 @@ static void test_gguf_repack_and_iouring(const std::string& pack_bin, const std:
             int i = (int)(L * NE + e);
             assert(memcmp(bufs[i], gu_data[L].data() + e * GU_B, GU_B) == 0);
             assert(memcmp((uint8_t*)bufs[i] + GU_B, dn_data[L].data() + e * DN_B, DN_B) == 0);
-            free(bufs[i]);
+            strata_aligned_free(bufs[i]);
         }
     }
-    // Also test v2 3-plane bitplane pack (--v2 --sidecar) + io_uring scatter-gather READV + lossless b=4 AVX2!
+    std::string io_name = io.backend_name();
+    io.close_all();
+    // Also test v2 3-plane bitplane pack (--v2 --sidecar) + scatter-gather READV + lossless b=4!
     std::string stmoe_v2 = tmp_dir + "/unit_test_v2.stmoe";
     std::string cmd_v2 = pack_bin + " pack " + gguf_path + " " + stmoe_v2 + " --v2 --sidecar";
     assert(system(cmd_v2.c_str()) == 0);
 
     DirectIoEngine io2;
     assert(io2.open_file(stmoe_v2.c_str(), 32));
-    void* h2buf = nullptr;
-    assert(posix_memalign(&h2buf, 4096, 4096) == 0);
+    void* h2buf = test_aligned_alloc(4096);
     assert(io2.read_sync(0, h2buf, 4096));
     StmoeHeader hdr2;
     memcpy(&hdr2, h2buf, sizeof(hdr2));
-    free(h2buf);
+    strata_aligned_free(h2buf);
     assert(is_v2_bitplane(hdr2));
     assert(v2_n_blocks_gu(hdr2) == (GU_B / 18));
     assert(v2_n_blocks_down(hdr2) == (DN_B / 18));
 
-    void *b_base = nullptr, *b_p1 = nullptr, *b_p0 = nullptr;
-    assert(posix_memalign(&b_base, 4096, (size_t)v2_base_bytes(hdr2)) == 0);
-    assert(posix_memalign(&b_p1,   4096, (size_t)v2_plane_bytes(hdr2)) == 0);
-    assert(posix_memalign(&b_p0,   4096, (size_t)v2_plane_bytes(hdr2)) == 0);
+    void *b_base = test_aligned_alloc((size_t)v2_base_bytes(hdr2));
+    void *b_p1   = test_aligned_alloc((size_t)v2_plane_bytes(hdr2));
+    void *b_p0   = test_aligned_alloc((size_t)v2_plane_bytes(hdr2));
 
     IoRequest rvec{};
     rvec.file_offset = v2_base_offset(hdr2, 1, 2);
@@ -392,12 +407,14 @@ static void test_gguf_repack_and_iouring(const std::string& pack_bin, const std:
         max_b4_err = std::max(max_b4_err, fabsf(out4_b4[r] - (float)ref));
     }
     assert(max_b4_err < 1e-4f);
-    free(b_base); free(b_p1); free(b_p0);
-    unlink(stmoe_v2.c_str());
+    strata_aligned_free(b_base); strata_aligned_free(b_p1); strata_aligned_free(b_p0);
+    io2.close_all();
+    std::remove(stmoe_v2.c_str());
 
-    unlink(gguf_path.c_str());
-    unlink(stmoe_path.c_str());
-    printf("  Byte-exact GGUF -> .stmoe v1 & v2 (3-plane + io_uring READV, b=4 max_err=%.2e) -> PASS!\n", max_b4_err);
+    std::remove(gguf_path.c_str());
+    std::remove(stmoe_path.c_str());
+    printf("  Byte-exact GGUF -> .stmoe v1 & v2 (3-plane + %s, b=4 max_err=%.2e) -> PASS!\n",
+           io_name.c_str(), max_b4_err);
 }
 
 static void test_bitplane_dual_pool_cache() {
@@ -815,23 +832,21 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
 
     DirectIoEngine io3;
     assert(io3.open_file(stmoe_v3.c_str(), 32));
-    void* hbuf = nullptr;
-    assert(posix_memalign(&hbuf, 4096, 4096) == 0);
+    void* hbuf = test_aligned_alloc(4096);
     assert(io3.read_sync(0, hbuf, 4096));
     StmoeHeader hdr3;
     memcpy(&hdr3, hbuf, sizeof(hdr3));
-    free(hbuf);
+    strata_aligned_free(hbuf);
 
     assert(is_v3_universal(hdr3));
     assert(hdr3.n_layers == NL && hdr3.n_experts == NE);
 
-    void* ldbuf = nullptr;
     size_t ldal = (size_t)align_up(hdr3.layer_desc_bytes, 4096);
-    assert(posix_memalign(&ldbuf, 4096, ldal) == 0);
+    void* ldbuf = test_aligned_alloc(ldal);
     assert(io3.read_sync(hdr3.layer_desc_offset, ldbuf, ldal));
     std::vector<LayerExpertDesc> lds(NL);
     memcpy(lds.data(), ldbuf, NL * sizeof(LayerExpertDesc));
-    free(ldbuf);
+    strata_aligned_free(ldbuf);
 
     assert(lds[0].has_moe == 0);
     assert(lds[1].has_moe == 1 && lds[1].is_fused_gu == 0 && lds[1].has_bitplanes == 1);
@@ -842,11 +857,10 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     assert(lds[2].has_moe == 1 && lds[2].roles[0].encoding == (uint8_t)PlaneEncoding::BP_MXFP4);
     assert(lds[2].roles[2].encoding == (uint8_t)PlaneEncoding::RAW && lds[2].roles[2].ggml_type == 11);
 
-    // Read Layer 2 Expert 3 via io_uring READV and verify RAW Q3_K down bytes are 100% byte-exact!
-    void *b2 = nullptr, *p1_2 = nullptr, *p0_2 = nullptr;
-    assert(posix_memalign(&b2,   4096, lds[2].base_bytes) == 0);
-    assert(posix_memalign(&p1_2, 4096, lds[2].p1_bytes)   == 0);
-    assert(posix_memalign(&p0_2, 4096, lds[2].p0_bytes)   == 0);
+    // Read Layer 2 Expert 3 via direct scatter-gather and verify RAW Q3_K down bytes are 100% byte-exact!
+    void *b2   = test_aligned_alloc(lds[2].base_bytes);
+    void *p1_2 = test_aligned_alloc(lds[2].p1_bytes);
+    void *p0_2 = test_aligned_alloc(lds[2].p0_bytes);
     IoRequest rv{};
     rv.file_offset = layer_base_offset(lds[2], 3);
     rv.tag = 99;
@@ -860,7 +874,8 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     while (cq3.empty()) io3.wait_and_reap(1, cq3);
     assert(cq3[0].result == (int32_t)(lds[2].base_bytes + lds[2].p1_bytes + lds[2].p0_bytes));
     assert(memcmp((uint8_t*)b2 + lds[2].roles[2].base_off, l2_d.data() + 3 * SZ_Q3K, SZ_Q3K) == 0);
-    free(b2); free(p1_2); free(p0_2);
+    strata_aligned_free(b2); strata_aligned_free(p1_2); strata_aligned_free(p0_2);
+    io3.close_all();
 
     // --- 6E: Split 2-Shard GGUF (*-00001-of-00002.gguf + *-00002-of-00002.gguf) -> .stmoe v3 ---
     std::string sh1 = tmp_dir + "/split_test-00001-of-00002.gguf";
@@ -914,33 +929,30 @@ static void test_universal_v3_and_multiquant_kernels(const std::string& pack_bin
     assert(system((pack_bin + " pack " + sh1 + " " + stmoe_sh + " --v2 --sidecar").c_str()) == 0);
     DirectIoEngine io4;
     assert(io4.open_file(stmoe_sh.c_str(), 32));
-    void* h4 = nullptr;
-    assert(posix_memalign(&h4, 4096, 4096) == 0);
+    void* h4 = test_aligned_alloc(4096);
     assert(io4.read_sync(0, h4, 4096));
-    StmoeHeader hdr4; memcpy(&hdr4, h4, sizeof(hdr4)); free(h4);
+    StmoeHeader hdr4; memcpy(&hdr4, h4, sizeof(hdr4)); strata_aligned_free(h4);
     assert(is_v3_universal(hdr4) && hdr4.n_layers == 2);
-    void* ld4b = nullptr;
-    assert(posix_memalign(&ld4b, 4096, (size_t)align_up(hdr4.layer_desc_bytes, 4096)) == 0);
+    void* ld4b = test_aligned_alloc((size_t)align_up(hdr4.layer_desc_bytes, 4096));
     assert(io4.read_sync(hdr4.layer_desc_offset, ld4b, (size_t)align_up(hdr4.layer_desc_bytes, 4096)));
-    LayerExpertDesc lds4[2]; memcpy(lds4, ld4b, sizeof(lds4)); free(ld4b);
-    void* bsh = nullptr;
-    assert(posix_memalign(&bsh, 4096, lds4[1].base_bytes) == 0);
+    LayerExpertDesc lds4[2]; memcpy(lds4, ld4b, sizeof(lds4)); strata_aligned_free(ld4b);
+    void* bsh = test_aligned_alloc(lds4[1].base_bytes);
     assert(io4.read_sync(layer_base_offset(lds4[1], 2), bsh, lds4[1].base_bytes));
     assert(memcmp((uint8_t*)bsh + lds4[1].roles[2].base_off, l2_d.data() + 2 * SZ_Q3K, SZ_Q3K) == 0);
-    free(bsh);
+    strata_aligned_free(bsh);
+    io4.close_all();
 
     // --- 6F: Zero-Duplication .spine.gguf Extraction (preserves Dense Layer 0, strips experts!) ---
     std::string spine_path = tmp_dir + "/unit_v3_mixed.spine.gguf";
     assert(system((pack_bin + " spine " + gguf_v3 + " " + spine_path).c_str()) == 0);
     {
-        struct stat st_full, st_spine;
-        assert(::stat(gguf_v3.c_str(), &st_full) == 0);
-        assert(::stat(spine_path.c_str(), &st_spine) == 0);
+        uint64_t full_sz  = test_file_size(gguf_v3);
+        uint64_t spine_sz = test_file_size(spine_path);
         // Spine must strip >80% of the expert bytes while keeping header + dense blk.0.ffn_gate.weight intact!
-        assert(st_spine.st_size < st_full.st_size / 3);
+        assert(spine_sz < full_sz / 3);
         FILE* sf = fopen(spine_path.c_str(), "rb");
         assert(sf != nullptr);
-        std::vector<uint8_t> sbuf((size_t)st_spine.st_size);
+        std::vector<uint8_t> sbuf((size_t)spine_sz);
         assert(fread(sbuf.data(), 1, sbuf.size(), sf) == sbuf.size());
         fclose(sf);
         assert(memcmp(sbuf.data(), "GGUF", 4) == 0);
@@ -1043,19 +1055,17 @@ static void test_v4_ple_engram_offload(const std::string& pack_bin, const std::s
     assert(system(cmd.c_str()) == 0);
 
     // Verify 4 KiB-aligned container & Zone 3 header fields
-    struct stat st_pk, st_sp, st_sh2;
-    assert(::stat(stmoe_v4.c_str(), &st_pk) == 0);
-    assert(::stat(spine_v4.c_str(), &st_sp) == 0);
-    assert(::stat(sh2.c_str(), &st_sh2) == 0);
-    assert((st_pk.st_size % 4096) == 0);
-    assert(st_sp.st_size < st_sh2.st_size / 3);
+    uint64_t pk_sz  = test_file_size(stmoe_v4);
+    uint64_t sp_sz  = test_file_size(spine_v4);
+    uint64_t sh2_sz = test_file_size(sh2);
+    assert((pk_sz % 4096) == 0);
+    assert(sp_sz < sh2_sz / 3);
 
     DirectIoEngine io;
     assert(io.open_file(stmoe_v4.c_str(), 64));
-    void* hbuf = nullptr;
-    assert(posix_memalign(&hbuf, 4096, 4096) == 0);
+    void* hbuf = test_aligned_alloc(4096);
     assert(io.read_sync(0, hbuf, 4096));
-    StmoeHeader hdr; memcpy(&hdr, hbuf, sizeof(hdr)); free(hbuf);
+    StmoeHeader hdr; memcpy(&hdr, hbuf, sizeof(hdr)); strata_aligned_free(hbuf);
 
     assert(hdr.arch == (uint32_t)ArchType::QWEN4_EXP);
     assert(has_ple_table(hdr));
@@ -1066,10 +1076,9 @@ static void test_v4_ple_engram_offload(const std::string& pack_bin, const std::s
     assert(hdr.ple_row_bytes == PLE_ROW_B);
     assert(hdr.ple_ggml_type == 20); // IQ4_NL
 
-    // Read every single row via 4 KiB O_DIRECT pages, reconstructing 4 KiB page-straddling rows
+    // Read every single row via 4 KiB direct pages, reconstructing 4 KiB page-straddling rows
     uint64_t n_pages = (hdr.ple_bytes + 4095ULL) / 4096ULL;
-    void* pmem = nullptr;
-    assert(posix_memalign(&pmem, 4096, (size_t)n_pages * 4096ULL) == 0);
+    void* pmem = test_aligned_alloc((size_t)n_pages * 4096ULL);
     std::vector<IoRequest> reqs;
     for (uint64_t pg = 0; pg < n_pages; ++pg) {
         IoRequest r{};
@@ -1103,12 +1112,13 @@ static void test_v4_ple_engram_offload(const std::string& pack_bin, const std::s
         assert(memcmp(row_tmp, ple_data.data() + boff, PLE_ROW_B) == 0);
     }
     assert(straddles >= 3);
-    free(pmem);
+    strata_aligned_free(pmem);
+    io.close_all();
 
     // Verify .spine.gguf retains dense0 & stratamoe.spine_only, strips split.count & PLE payload
     FILE* sf = fopen(spine_v4.c_str(), "rb");
     assert(sf != nullptr);
-    std::vector<uint8_t> sbuf((size_t)st_sp.st_size);
+    std::vector<uint8_t> sbuf((size_t)sp_sz);
     assert(fread(sbuf.data(), 1, sbuf.size(), sf) == sbuf.size());
     fclose(sf);
     const char* tag_sp = "stratamoe.spine_only";

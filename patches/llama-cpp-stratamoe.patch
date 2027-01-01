@@ -52,19 +52,45 @@ index 274c3a8..29dd31b 100644
  };
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 1a39ec1..d5af843 100644
+index 1a39ec1..fbf9bb7 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -20,6 +20,44 @@
+@@ -20,6 +20,68 @@
  #include <map>
  #include <random>
  #include <cinttypes>
-+#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
 +#include <dlfcn.h>
++#elif defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
 +#endif
 +
-+// StrataMoE MissStop runtime hooks (resolved lazily via dlsym so builds without StrataMoE link cleanly)
++// StrataMoE MissStop runtime hooks (resolved lazily so builds without StrataMoE link cleanly)
 +namespace {
++static void * strata_spec_resolve_sym(const char * name) {
++#if defined(__linux__) || defined(__APPLE__)
++    return dlsym(RTLD_DEFAULT, name);
++#elif defined(_WIN32)
++    static const char * k_mods[] = { nullptr, "ggml-cpu.dll", "ggml.dll", "llama.dll" };
++    for (const char * m : k_mods) {
++        HMODULE h = GetModuleHandleA(m);
++        if (h) {
++            if (FARPROC p = GetProcAddress(h, name)) return (void *) p;
++        }
++    }
++    return nullptr;
++#else
++    (void) name;
++    return nullptr;
++#endif
++}
++
 +struct StrataSpecHooks {
 +    bool  (*is_enabled)(void) = nullptr;
 +    bool  (*missstop_enabled)(void) = nullptr;
@@ -72,13 +98,11 @@ index 1a39ec1..d5af843 100644
 +    void  (*set_survival)(const float *, int) = nullptr;
 +    void  (*record_spec)(int, int) = nullptr;
 +    StrataSpecHooks() {
-+#ifdef __linux__
-+        is_enabled       = (bool (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_is_enabled");
-+        missstop_enabled = (bool (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_missstop_enabled");
-+        get_miss_rate    = (float (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_get_miss_rate");
-+        set_survival     = (void (*)(const float *, int)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_set_survival");
-+        record_spec      = (void (*)(int, int)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_record_spec_stats");
-+#endif
++        is_enabled       = (bool (*)(void)) strata_spec_resolve_sym("ggml_backend_cpu_stratamoe_is_enabled");
++        missstop_enabled = (bool (*)(void)) strata_spec_resolve_sym("ggml_backend_cpu_stratamoe_missstop_enabled");
++        get_miss_rate    = (float (*)(void)) strata_spec_resolve_sym("ggml_backend_cpu_stratamoe_get_miss_rate");
++        set_survival     = (void (*)(const float *, int)) strata_spec_resolve_sym("ggml_backend_cpu_stratamoe_set_survival");
++        record_spec      = (void (*)(int, int)) strata_spec_resolve_sym("ggml_backend_cpu_stratamoe_record_spec_stats");
 +    }
 +    static const StrataSpecHooks & get() { static StrataSpecHooks h; return h; }
 +};
@@ -100,7 +124,7 @@ index 1a39ec1..d5af843 100644
  
  #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
  #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
-@@ -419,6 +457,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -419,6 +481,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -118,7 +142,7 @@ index 1a39ec1..d5af843 100644
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
  
-@@ -488,6 +537,21 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -488,6 +561,21 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                      continue;
                  }
  
@@ -140,7 +164,7 @@ index 1a39ec1..d5af843 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -532,6 +596,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -532,6 +620,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -155,7 +179,7 @@ index 1a39ec1..d5af843 100644
      }
  
      void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-@@ -866,6 +938,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -866,6 +962,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -173,7 +197,7 @@ index 1a39ec1..d5af843 100644
          // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
          // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
          // token after verify, or first generated token after prefill), matching the
-@@ -938,6 +1021,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -938,6 +1045,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                      continue;
                  }
  
@@ -194,7 +218,7 @@ index 1a39ec1..d5af843 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -978,6 +1075,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -978,6 +1099,14 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -209,7 +233,7 @@ index 1a39ec1..d5af843 100644
      }
  
      void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-@@ -2373,6 +2478,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2373,6 +2502,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -227,7 +251,7 @@ index 1a39ec1..d5af843 100644
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
  
-@@ -2466,6 +2582,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2466,6 +2606,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      continue;
                  }
  
@@ -249,7 +273,7 @@ index 1a39ec1..d5af843 100644
                  common_sampler_accept(smpl, id, true);
  
                  auto & dp = dparams.at(seq_id);
-@@ -2528,6 +2659,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2528,6 +2683,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  dp.result->clear();
              }
          }
@@ -264,7 +288,7 @@ index 1a39ec1..d5af843 100644
      }
  
      void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-@@ -3382,9 +3521,9 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3382,9 +3545,9 @@ common_speculative_init_result::common_speculative_init_result(
      // the draft context holds as many tokens per sequence as the target context
      cparams.n_ctx = llama_n_ctx(ctx_tgt);
  
@@ -278,20 +302,19 @@ index 1a39ec1..d5af843 100644
  
      std::string model_path;
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index 24f11e8..ce27005 100644
+index 24f11e8..b3559f4 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
-@@ -630,6 +630,14 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+@@ -630,6 +630,13 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
          target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_REPACK)
      endif()
  
-+    if (UNIX AND NOT APPLE AND GGML_SYSTEM_ARCH STREQUAL "x86")
-+        list(APPEND GGML_CPU_SOURCES
-+            ggml-cpu/stratamoe.cpp
-+            ggml-cpu/stratamoe.h
-+        )
-+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_STRATAMOE)
-+    endif()
++    # StrataMoE: enabled across Linux, Windows, and macOS (x86_64 AVX2, ARM64 NEON, and portable scalar)
++    list(APPEND GGML_CPU_SOURCES
++        ggml-cpu/stratamoe.cpp
++        ggml-cpu/stratamoe.h
++    )
++    target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_STRATAMOE)
 +
      if (GGML_CPU_KLEIDIAI)
          # upstream repo requires at least cmake 3.16
@@ -362,10 +385,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..794930d
+index 0000000..e5e0339
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2907 @@
+@@ -0,0 +1,2983 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -409,7 +432,6 @@ index 0000000..794930d
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
-+#include <immintrin.h>
 +#include <memory>
 +#include <mutex>
 +#include <string>
@@ -494,25 +516,26 @@ index 0000000..794930d
 +}
 +
 +// ============================================================================
-+// Sign-Free 4-Row-Unrolled AVX2/FMA Q4_0 & Q2_S GEMV + B=4 GEMM (v1 packs)
++// Sign-Free Q4_0 & Q2_S GEMV + B=4 GEMM (v1 packs — AVX2 / ARM64 NEON / Scalar)
 +// ============================================================================
-+static inline void precompute_ggml_q8_sums(const block_q8_0 * __restrict__ x,
-+                                           float * __restrict__ sums,
++static inline void precompute_ggml_q8_sums(const block_q8_0 * STRATA_RESTRICT x,
++                                           float * STRATA_RESTRICT sums,
 +                                           int K) {
 +    const int nb = K >> 5;
 +    for (int b = 0; b < nb; ++b) {
-+        float xd = _cvtsh_ss(x[b].d);
++        float xd = f16_to_f32(x[b].d);
 +        int s = 0;
 +        for (int i = 0; i < 32; ++i) s += x[b].qs[i];
 +        sums[b] = xd * (float) s;
 +    }
 +}
 +
-+static inline void dot4_q4_0_ggml_q8_0_avx2(const uint8_t * __restrict__ wbase,
++#if defined(STRATAMOE_USE_AVX2)
++static inline void dot4_q4_0_ggml_q8_0_avx2(const uint8_t * STRATA_RESTRICT wbase,
 +                                            size_t row_stride,
-+                                            const block_q8_0 * __restrict__ x,
-+                                            const float * __restrict__ x_sums,
-+                                            float * __restrict__ out4,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
++                                            float * STRATA_RESTRICT out4,
 +                                            int K) {
 +    const int nb = K >> 5;
 +    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
@@ -545,11 +568,11 @@ index 0000000..794930d
 +    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 +}
 +
-+static inline void dot4_q2_s_ggml_q8_0_avx2(const uint8_t * __restrict__ wbase,
++static inline void dot4_q2_s_ggml_q8_0_avx2(const uint8_t * STRATA_RESTRICT wbase,
 +                                            size_t row_stride,
-+                                            const block_q8_0 * __restrict__ x,
-+                                            const float * __restrict__ x_sums,
-+                                            float * __restrict__ out4,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
++                                            float * STRATA_RESTRICT out4,
 +                                            int K) {
 +    const int nb64 = K >> 6;
 +    const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -588,9 +611,9 @@ index 0000000..794930d
 +    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 +}
 +
-+static inline float dot_q2_s_ggml_q8_0_avx2(const BlockQ2_S * __restrict__ w,
-+                                            const block_q8_0 * __restrict__ x,
-+                                            const float * __restrict__ x_sums,
++static inline float dot_q2_s_ggml_q8_0_avx2(const BlockQ2_S * STRATA_RESTRICT w,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
 +                                            int K) {
 +    const int nb64 = K >> 6;
 +    const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -613,10 +636,10 @@ index 0000000..794930d
 +    return hsum256_ps(acc) + m_acc;
 +}
 +
-+static inline void dot_q4_0_ggml_q8_0_batch4_avx2(const BlockQ4_0 * __restrict__ w,
-+                                                  const block_q8_0 * const * __restrict__ xs,
-+                                                  const float * const * __restrict__ xsums,
-+                                                  float * __restrict__ out,
++static inline void dot_q4_0_ggml_q8_0_batch4_avx2(const BlockQ4_0 * STRATA_RESTRICT w,
++                                                  const block_q8_0 * const * STRATA_RESTRICT xs,
++                                                  const float * const * STRATA_RESTRICT xsums,
++                                                  float * STRATA_RESTRICT out,
 +                                                  int K) {
 +    const int nb = K >> 5;
 +    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
@@ -642,6 +665,84 @@ index 0000000..794930d
 +    }
 +    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out);
 +}
++#else
++static inline float dot_q4_0_ggml_q8_0_portable(const BlockQ4_0 * STRATA_RESTRICT w,
++                                                const block_q8_0 * STRATA_RESTRICT x,
++                                                const float * STRATA_RESTRICT x_sums,
++                                                int K) {
++    const int nb = K >> 5;
++    float acc = 0.0f;
++    alignas(16) uint8_t u[32];
++    for (int b = 0; b < nb; ++b) {
++        const float wd = f16_to_f32(w[b].d);
++        for (int i = 0; i < 16; ++i) {
++            u[i]      = w[b].qs[i] & 0x0Fu;
++            u[i + 16] = w[b].qs[i] >> 4;
++        }
++        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
++        acc += wd * (f16_to_f32(x[b].d) * (float)sumi - 8.0f * x_sums[b]);
++    }
++    return acc;
++}
++
++static inline void dot4_q4_0_ggml_q8_0_avx2(const uint8_t * STRATA_RESTRICT wbase,
++                                            size_t row_stride,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
++                                            float * STRATA_RESTRICT out4,
++                                            int K) {
++    for (int r = 0; r < 4; ++r) {
++        out4[r] = dot_q4_0_ggml_q8_0_portable((const BlockQ4_0 *)(wbase + r * row_stride), x, x_sums, K);
++    }
++}
++
++static inline float dot_q2_s_ggml_q8_0_avx2(const BlockQ2_S * STRATA_RESTRICT w,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
++                                            int K) {
++    const int nb64 = K >> 6;
++    float acc = 0.0f;
++    alignas(16) uint8_t u0[32], u1[32];
++    for (int b = 0; b < nb64; ++b) {
++        const float wd = f16_to_f32(w[b].d);
++        const float wm = f16_to_f32(w[b].m);
++        for (int i = 0; i < 16; ++i) {
++            uint8_t v = w[b].qs[i];
++            u0[i]      = v & 3u;
++            u0[i + 16] = (v >> 2) & 3u;
++            u1[i]      = (v >> 4) & 3u;
++            u1[i + 16] = (v >> 6) & 3u;
++        }
++        const block_q8_0 & x0 = x[2 * b];
++        const block_q8_0 & x1 = x[2 * b + 1];
++        acc += wm * (x_sums[2 * b] + x_sums[2 * b + 1])
++             + wd * (f16_to_f32(x0.d) * (float)dot_u8_i8_32(u0, x0.qs)
++                   + f16_to_f32(x1.d) * (float)dot_u8_i8_32(u1, x1.qs));
++    }
++    return acc;
++}
++
++static inline void dot4_q2_s_ggml_q8_0_avx2(const uint8_t * STRATA_RESTRICT wbase,
++                                            size_t row_stride,
++                                            const block_q8_0 * STRATA_RESTRICT x,
++                                            const float * STRATA_RESTRICT x_sums,
++                                            float * STRATA_RESTRICT out4,
++                                            int K) {
++    for (int r = 0; r < 4; ++r) {
++        out4[r] = dot_q2_s_ggml_q8_0_avx2((const BlockQ2_S *)(wbase + r * row_stride), x, x_sums, K);
++    }
++}
++
++static inline void dot_q4_0_ggml_q8_0_batch4_avx2(const BlockQ4_0 * STRATA_RESTRICT w,
++                                                  const block_q8_0 * const * STRATA_RESTRICT xs,
++                                                  const float * const * STRATA_RESTRICT xsums,
++                                                  float * STRATA_RESTRICT out,
++                                                  int K) {
++    for (int t = 0; t < 4; ++t) {
++        out[t] = dot_q4_0_ggml_q8_0_portable(w, xs[t], xsums[t], K);
++    }
++}
++#endif
 +
 +// ============================================================================
 +// StrataPleEngine: Bounded 4-Way Set-Associative 4 KiB O_DIRECT + io_uring
@@ -699,16 +800,16 @@ index 0000000..794930d
 +        n_slots_  = n_sets_ * WAYS;
 +        cache_bytes_ = n_slots_ * PAGE_SIZE;
 +
-+        void * cm = mmap(nullptr, cache_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+        if (cm == MAP_FAILED) {
++        void * cm = strata_vm_alloc(cache_bytes_);
++        if (!cm) {
 +            io_.close_all();
 +            return false;
 +        }
 +        cache_mem_ = (uint8_t *)cm;
 +
-+        void * sm = nullptr;
-+        if (posix_memalign(&sm, PAGE_SIZE, MAX_CHUNK_PAGES * PAGE_SIZE) != 0) {
-+            munmap(cache_mem_, cache_bytes_);
++        void * sm = strata_aligned_alloc(PAGE_SIZE, MAX_CHUNK_PAGES * PAGE_SIZE);
++        if (!sm) {
++            strata_vm_free(cache_mem_, cache_bytes_);
 +            cache_mem_ = nullptr;
 +            io_.close_all();
 +            return false;
@@ -729,8 +830,8 @@ index 0000000..794930d
 +
 +    void destroy() {
 +        io_.close_all();
-+        if (cache_mem_) { munmap(cache_mem_, cache_bytes_); cache_mem_ = nullptr; }
-+        if (scratch_mem_) { free(scratch_mem_); scratch_mem_ = nullptr; }
++        if (cache_mem_) { strata_vm_free(cache_mem_, cache_bytes_); cache_mem_ = nullptr; }
++        if (scratch_mem_) { strata_aligned_free(scratch_mem_); scratch_mem_ = nullptr; }
 +        tags_.clear();
 +        ticks_.clear();
 +        enabled_ = false;
@@ -1036,13 +1137,14 @@ index 0000000..794930d
 +        prefill_chunk_exps_ = (uint32_t)std::clamp<uint64_t>(
 +            (16ULL * 1024 * 1024) / std::max<uint64_t>(1, max_record_bytes_), 1ULL, (uint64_t)PREFILL_CHUNK_EXPS);
 +        prefill_chunk_bytes_ = (size_t) prefill_chunk_exps_ * (size_t) max_record_bytes_;
-+        if (posix_memalign(&prefill_ping_[0], STMOE_ALIGN, prefill_chunk_bytes_) != 0 ||
-+            posix_memalign(&prefill_ping_[1], STMOE_ALIGN, prefill_chunk_bytes_) != 0) {
++        prefill_ping_[0] = strata_aligned_alloc(STMOE_ALIGN, prefill_chunk_bytes_);
++        prefill_ping_[1] = strata_aligned_alloc(STMOE_ALIGN, prefill_chunk_bytes_);
++        if (!prefill_ping_[0] || !prefill_ping_[1]) {
 +            fprintf(stderr, "[StrataMoE] FATAL: failed to allocate prefill ping-pong buffers\n");
 +            abort();
 +        }
 +
-+        // Reusable 1-layer down_proj + up_proj stashes (lazy anonymous mmap, madvise-freed after prefill)
++        // Reusable 1-layer down_proj + up_proj stashes (lazy anonymous arena, released after prefill)
 +        // -> 0 bytes NVMe re-read on ROLE_UP and ROLE_DOWN during large prefill!
 +        if (is_v2_) {
 +            v2_dn_base_sz_  = max_dn_base_bytes_;
@@ -1060,16 +1162,12 @@ index 0000000..794930d
 +            prefill_down_bytes_ = (size_t) hdr_.n_experts * (size_t) hdr_.tier_h_down_bytes;
 +        }
 +        if (prefill_down_bytes_ > 0 && prefill_down_bytes_ <= 768ULL * 1048576ULL) {
-+            prefill_down_buf_ = (uint8_t *) mmap(nullptr, prefill_down_bytes_, PROT_READ | PROT_WRITE,
-+                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+            if (prefill_down_buf_ == MAP_FAILED) prefill_down_buf_ = nullptr;
++            prefill_down_buf_ = (uint8_t *) strata_vm_alloc(prefill_down_bytes_);
 +        }
 +        prefill_down_valid_.assign(hdr_.n_experts, 0);
 +
 +        if (prefill_up_bytes_ > 0 && prefill_up_bytes_ <= 512ULL * 1048576ULL) {
-+            prefill_up_buf_ = (uint8_t *) mmap(nullptr, prefill_up_bytes_, PROT_READ | PROT_WRITE,
-+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+            if (prefill_up_buf_ == MAP_FAILED) prefill_up_buf_ = nullptr;
++            prefill_up_buf_ = (uint8_t *) strata_vm_alloc(prefill_up_bytes_);
 +        }
 +        prefill_up_valid_.assign(hdr_.n_experts, 0);
 +
@@ -1085,7 +1183,7 @@ index 0000000..794930d
 +            uint64_t total_moe_exps = (uint64_t)std::max<uint32_t>(1, n_moe_layers_) * hdr_.n_experts;
 +            fprintf(stderr,
 +                    "[StrataMoE %s] Ready: mode=%s | PoolA=%u Base (%.0f MiB / %.1f%%) + PoolB=%u Suffix (%.0f MiB) | "
-+                    "OS reserve=%d MiB (MemAvail=%lu MiB) | MissStop=%s%s\n",
++                    "OS reserve=%d MiB (MemAvail=%lu MiB) | IO=%s | SIMD=%s | MissStop=%s%s\n",
 +                    is_v3_ ? "v3" : "v2", mode_str,
 +                    bp_cache_.active_base_limit(),
 +                    bp_cache_.active_base_limit() * max_base_bytes_ / 1048576.0,
@@ -1093,6 +1191,7 @@ index 0000000..794930d
 +                    bp_cache_.active_suffix_limit(),
 +                    bp_cache_.active_suffix_limit() * max_plane_bytes_ / 1048576.0,
 +                    cfg_.os_reserve_mb, (unsigned long) m.mem_avail_mib,
++                    io_.backend_name(), strata_simd_backend_name(),
 +                    cfg_.missstop_enabled ? "on" : "off",
 +                    (hdr_.flags & FLAG_CLIQUE_ORDERED) ? " | CLIQ0001" : "");
 +        } else {
@@ -1602,8 +1701,8 @@ index 0000000..794930d
 +    }
 +    void release_prefill_down_pages() {
 +        prefill_down_layer_ = -1;
-+        if (prefill_down_buf_) madvise(prefill_down_buf_, prefill_down_bytes_, MADV_DONTNEED);
-+        if (prefill_up_buf_)   madvise(prefill_up_buf_,   prefill_up_bytes_,   MADV_DONTNEED);
++        if (prefill_down_buf_) strata_vm_release_pages(prefill_down_buf_, prefill_down_bytes_);
++        if (prefill_up_buf_)   strata_vm_release_pages(prefill_up_buf_,   prefill_up_bytes_);
 +    }
 +
 +    void * prefill_buf(int idx) const { return prefill_ping_[idx & 1]; }
@@ -1725,10 +1824,10 @@ index 0000000..794930d
 +                        (unsigned long)m.mem_avail_mib, (unsigned long)m.swap_used_mib);
 +            }
 +        }
-+        if (prefill_ping_[0]) free(prefill_ping_[0]);
-+        if (prefill_ping_[1]) free(prefill_ping_[1]);
-+        if (prefill_down_buf_) munmap(prefill_down_buf_, prefill_down_bytes_);
-+        if (prefill_up_buf_)   munmap(prefill_up_buf_,   prefill_up_bytes_);
++        if (prefill_ping_[0]) strata_aligned_free(prefill_ping_[0]);
++        if (prefill_ping_[1]) strata_aligned_free(prefill_ping_[1]);
++        if (prefill_down_buf_) strata_vm_free(prefill_down_buf_, prefill_down_bytes_);
++        if (prefill_up_buf_)   strata_vm_free(prefill_up_buf_,   prefill_up_bytes_);
 +    }
 +
 +private:
@@ -1737,27 +1836,27 @@ index 0000000..794930d
 +        if (!pack_path || !*pack_path) return;
 +
 +        if (!io_.open_file(pack_path, 128)) {
-+            fprintf(stderr, "[StrataMoE] ERROR: cannot open STRATAMOE_PACK='%s' with O_DIRECT\n", pack_path);
++            fprintf(stderr, "[StrataMoE] ERROR: cannot open STRATAMOE_PACK='%s'\n", pack_path);
 +            return;
 +        }
-+        void * hbuf = nullptr;
-+        if (posix_memalign(&hbuf, STMOE_ALIGN, STMOE_ALIGN) != 0) return;
++        void * hbuf = strata_aligned_alloc(STMOE_ALIGN, STMOE_ALIGN);
++        if (!hbuf) return;
 +        bool ok = io_.read_sync(0, hbuf, STMOE_ALIGN);
 +        if (ok) memcpy(&hdr_, hbuf, sizeof(hdr_));
-+        free(hbuf);
++        strata_aligned_free(hbuf);
 +        if (!ok || hdr_.magic != STMOE_MAGIC) {
 +            fprintf(stderr, "[StrataMoE] ERROR: invalid .stmoe header in '%s'\n", pack_path);
 +            return;
 +        }
 +
 +        uint64_t map_al = align_up(hdr_.lba_map_bytes, STMOE_ALIGN);
-+        void * mbuf = nullptr;
-+        if (posix_memalign(&mbuf, STMOE_ALIGN, (size_t) map_al) != 0) return;
-+        if (!io_.read_sync(hdr_.lba_map_offset, mbuf, (size_t) map_al)) { free(mbuf); return; }
++        void * mbuf = strata_aligned_alloc(STMOE_ALIGN, (size_t) map_al);
++        if (!mbuf) return;
++        if (!io_.read_sync(hdr_.lba_map_offset, mbuf, (size_t) map_al)) { strata_aligned_free(mbuf); return; }
 +        size_t tot = (size_t) hdr_.n_layers * hdr_.n_experts;
 +        lba_map_.resize(tot);
 +        memcpy(lba_map_.data(), mbuf, tot * sizeof(uint16_t));
-+        free(mbuf);
++        strata_aligned_free(mbuf);
 +
 +        // Build inverse disk_slot -> logical_expert map (supports CLIQ0001 clique ordering in prefill!)
 +        inv_lba_map_.resize(tot);
@@ -1778,12 +1877,12 @@ index 0000000..794930d
 +
 +        if (is_v3_) {
 +            uint64_t ld_al = align_up(std::max<uint64_t>(1, hdr_.layer_desc_bytes), STMOE_ALIGN);
-+            void * ldbuf = nullptr;
-+            if (posix_memalign(&ldbuf, STMOE_ALIGN, (size_t) ld_al) != 0) return;
-+            if (!io_.read_sync(hdr_.layer_desc_offset, ldbuf, (size_t) ld_al)) { free(ldbuf); return; }
++            void * ldbuf = strata_aligned_alloc(STMOE_ALIGN, (size_t) ld_al);
++            if (!ldbuf) return;
++            if (!io_.read_sync(hdr_.layer_desc_offset, ldbuf, (size_t) ld_al)) { strata_aligned_free(ldbuf); return; }
 +            layer_descs_.resize(hdr_.n_layers);
 +            memcpy(layer_descs_.data(), ldbuf, (size_t)hdr_.n_layers * sizeof(LayerExpertDesc));
-+            free(ldbuf);
++            strata_aligned_free(ldbuf);
 +
 +            first_moe_layer_ = -1;
 +            last_moe_layer_  = -1;
@@ -3096,13 +3195,13 @@ index 0000000..794930d
 +}
 +
 +static void strata_buf_set_tensor(ggml_backend_buffer_t, struct ggml_tensor *, const void *, size_t, size_t) {}
-+static void strata_buf_free(ggml_backend_buffer_t buffer) { free(buffer->context); }
++static void strata_buf_free(ggml_backend_buffer_t buffer) { strata_aligned_free(buffer->context); }
 +static void * strata_buf_get_base(ggml_backend_buffer_t buffer) { return buffer->context; }
 +
 +static ggml_backend_buffer_t strata_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
 +    size_t alloc_sz = std::max<size_t>(size, 64);
-+    void * mem = nullptr;
-+    if (posix_memalign(&mem, 64, alloc_sz) != 0) return nullptr;
++    void * mem = strata_aligned_alloc(64, alloc_sz);
++    if (!mem) return nullptr;
 +    memset(mem, 0, alloc_sz);
 +
 +    static struct ggml_backend_buffer_i iface = {
@@ -3275,10 +3374,10 @@ index 0000000..794930d
 +} // extern "C"
 diff --git a/ggml/src/ggml-cpu/stratamoe.h b/ggml/src/ggml-cpu/stratamoe.h
 new file mode 100644
-index 0000000..7d7ca8e
+index 0000000..bc63faa
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,43 @@
 +#pragma once
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +// Supports both .stmoe v1 (Q4_0 + Q2_S shadow) and .stmoe v2 (progressive 3-plane
@@ -3293,7 +3392,9 @@ index 0000000..7d7ca8e
 +extern "C" {
 +#endif
 +
-+#if defined(__GNUC__)
++#if defined(_WIN32)
++#define STRATAMOE_EXPORT __declspec(dllexport)
++#elif defined(__GNUC__)
 +#define STRATAMOE_EXPORT __attribute__((visibility("default")))
 +#else
 +#define STRATAMOE_EXPORT
@@ -3321,19 +3422,45 @@ index 0000000..7d7ca8e
 +}
 +#endif
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index eaa7e7f..1d7c038 100644
+index eaa7e7f..217ab5c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -26,6 +26,30 @@
+@@ -26,6 +26,54 @@
  #include <stdexcept>
  #include <string>
  #include <unordered_map>
-+#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
 +#include <dlfcn.h>
++#elif defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
 +#endif
 +
-+// StrataMoE BitAudit runtime hooks (resolved lazily via dlsym so non-StrataMoE builds link cleanly)
++// StrataMoE BitAudit runtime hooks (resolved lazily so non-StrataMoE builds link cleanly)
 +namespace {
++static void * strata_resolve_sym(const char * name) {
++#if defined(__linux__) || defined(__APPLE__)
++    return dlsym(RTLD_DEFAULT, name);
++#elif defined(_WIN32)
++    static const char * k_mods[] = { nullptr, "ggml-cpu.dll", "ggml.dll", "llama.dll" };
++    for (const char * m : k_mods) {
++        HMODULE h = GetModuleHandleA(m);
++        if (h) {
++            if (FARPROC p = GetProcAddress(h, name)) return (void *) p;
++        }
++    }
++    return nullptr;
++#else
++    (void) name;
++    return nullptr;
++#endif
++}
++
 +struct StrataAuditHooks {
 +    bool  (*enabled)(void)      = nullptr;
 +    float (*tau)(void)          = nullptr;
@@ -3341,13 +3468,11 @@ index eaa7e7f..1d7c038 100644
 +    bool  (*used_sub4)(void)    = nullptr;
 +    void  (*record_audit)(bool) = nullptr;
 +    StrataAuditHooks() {
-+#ifdef __linux__
-+        enabled      = (bool  (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_bitaudit_enabled");
-+        tau          = (float (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_bitaudit_tau");
-+        begin_batch  = (void  (*)(bool)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_begin_batch");
-+        used_sub4    = (bool  (*)(void)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_batch_used_sub4");
-+        record_audit = (void  (*)(bool)) dlsym(RTLD_DEFAULT, "ggml_backend_cpu_stratamoe_record_audit");
-+#endif
++        enabled      = (bool  (*)(void)) strata_resolve_sym("ggml_backend_cpu_stratamoe_bitaudit_enabled");
++        tau          = (float (*)(void)) strata_resolve_sym("ggml_backend_cpu_stratamoe_bitaudit_tau");
++        begin_batch  = (void  (*)(bool)) strata_resolve_sym("ggml_backend_cpu_stratamoe_begin_batch");
++        used_sub4    = (bool  (*)(void)) strata_resolve_sym("ggml_backend_cpu_stratamoe_batch_used_sub4");
++        record_audit = (void  (*)(bool)) strata_resolve_sym("ggml_backend_cpu_stratamoe_record_audit");
 +    }
 +    static const StrataAuditHooks & get() { static StrataAuditHooks h; return h; }
 +};
@@ -3355,7 +3480,7 @@ index eaa7e7f..1d7c038 100644
  
  //
  // llama_context
-@@ -3001,6 +3025,44 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3001,6 +3049,44 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      const int64_t n_vocab = vocab.n_tokens();
  
@@ -3400,7 +3525,7 @@ index eaa7e7f..1d7c038 100644
      // when computing embeddings, all tokens are output
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
-@@ -3488,6 +3550,50 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3488,6 +3574,50 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // wait for the computation to finish (automatically done when obtaining the model output)
      //synchronize();
  
@@ -3525,14 +3650,14 @@ index 91f806d..1ca1c48 100644
      //
      // inputs
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..5ea1dfa 100644
+index 43d001b..77477a8 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -14,6 +14,9 @@
  #include <future>
  #include <regex>
  #include <unordered_set>
-+#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
 +#include <fcntl.h>
 +#endif
  
@@ -3619,14 +3744,20 @@ index 43d001b..5ea1dfa 100644
          }
  
          size_done += n_size;
-@@ -2059,6 +2104,13 @@ bool llama_model_loader::load_all_data(
+@@ -2059,6 +2104,19 @@ bool llama_model_loader::load_all_data(
                  }
              }
          }
-+#ifdef __linux__
++#if defined(__linux__)
 +        else if (getenv("STRATAMOE_PACK")) {
 +            for (const auto & file : files) {
 +                posix_fadvise(file->file_id(), 0, 0, POSIX_FADV_DONTNEED);
++            }
++        }
++#elif defined(__APPLE__)
++        else if (getenv("STRATAMOE_PACK")) {
++            for (const auto & file : files) {
++                fcntl(file->file_id(), F_NOCACHE, 1);
 +            }
 +        }
 +#endif

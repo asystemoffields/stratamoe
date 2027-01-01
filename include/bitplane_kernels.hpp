@@ -12,14 +12,15 @@
 #include "quant_kernels.hpp"
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
 
 namespace stratamoe {
 
-struct __attribute__((packed)) BlockBase2 {
+#pragma pack(push, 1)
+struct BlockBase2 {
     uint16_t d;      // Exact FP16 scale from BlockQ4_0
     uint8_t  hi2[8]; // hi2[i] packs 4 weights: [1:0]=w[i], [3:2]=w[i+8], [5:4]=w[i+16], [7:6]=w[i+24]
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockBase2) == 10, "BlockBase2 must be exactly 10 bytes");
 
 // Empirical MMSE linear fits calibrated on real Gemma 4 26B Q4_0 weights:
@@ -33,10 +34,10 @@ static constexpr float BP3_BIAS  = -7.52f;
 static constexpr float BP4_BIAS  = -8.00f;
 
 // Lossless MSB-to-LSB bit-transpose: BlockQ4_0[n_blocks] -> (BlockBase2, P1, P0)
-inline void q4_0_to_bitplane_v2(const BlockQ4_0* __restrict__ src,
-                                BlockBase2* __restrict__ base_out,
-                                uint32_t* __restrict__ p1_out,
-                                uint32_t* __restrict__ p0_out,
+inline void q4_0_to_bitplane_v2(const BlockQ4_0* STRATA_RESTRICT src,
+                                BlockBase2* STRATA_RESTRICT base_out,
+                                uint32_t* STRATA_RESTRICT p1_out,
+                                uint32_t* STRATA_RESTRICT p0_out,
                                 size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
         const BlockQ4_0& sb = src[b];
@@ -64,8 +65,9 @@ inline void q4_0_to_bitplane_v2(const BlockQ4_0* __restrict__ src,
     }
 }
 
+#if defined(STRATAMOE_USE_AVX2)
 // Fast AVX2 unpackers: 3-instruction vpbroadcastq + vpsrlvq + vpand (replaces 8-op XMM shift/unpack/insert!)
-static inline __m256i unpack_hi2_32(const uint8_t* __restrict__ hi2, __m256i mask2) {
+static inline __m256i unpack_hi2_32(const uint8_t* STRATA_RESTRICT hi2, __m256i mask2) {
     uint64_t raw64;
     memcpy(&raw64, hi2, sizeof(raw64));
     __m256i v = _mm256_set1_epi64x((long long)raw64);
@@ -109,11 +111,11 @@ static inline void hsum4_store(__m256 a0, __m256 a1, __m256 a2, __m256 a3,
 // 4-Row-Unrolled AVX2 GEMV Kernels (b = 2, 3, 4) — templated on Q8Block ({d, qs[32]})
 // ============================================================================
 template <typename Q8Block>
-static inline void dot4_bp2_q8_avx2(const BlockBase2* __restrict__ b0,
+static inline void dot4_bp2_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
                                     size_t blk_stride,
-                                    const Q8Block* __restrict__ x,
-                                    const float* __restrict__ x_sums,
-                                    float* __restrict__ out4,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
                                     int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -146,12 +148,12 @@ static inline void dot4_bp2_q8_avx2(const BlockBase2* __restrict__ b0,
 }
 
 template <typename Q8Block>
-static inline void dot4_bp3_q8_avx2(const BlockBase2* __restrict__ b0,
-                                    const uint32_t* __restrict__ p1_0,
+static inline void dot4_bp3_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
                                     size_t blk_stride,
-                                    const Q8Block* __restrict__ x,
-                                    const float* __restrict__ x_sums,
-                                    float* __restrict__ out4,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
                                     int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -189,13 +191,13 @@ static inline void dot4_bp3_q8_avx2(const BlockBase2* __restrict__ b0,
 }
 
 template <typename Q8Block>
-static inline void dot4_bp4_q8_avx2(const BlockBase2* __restrict__ b0,
-                                    const uint32_t* __restrict__ p1_0,
-                                    const uint32_t* __restrict__ p0_0,
+static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
+                                    const uint32_t* STRATA_RESTRICT p0_0,
                                     size_t blk_stride,
-                                    const Q8Block* __restrict__ x,
-                                    const float* __restrict__ x_sums,
-                                    float* __restrict__ out4,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
                                     int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -239,11 +241,11 @@ static inline void dot4_bp4_q8_avx2(const BlockBase2* __restrict__ b0,
 // Template-specialized 1-row sequential AVX2 GEMV (Q4_0): saturates Zen 3 L1/L2 hardware
 // prefetcher cleanly with 0 register spills (1.31x faster than 4-row strided dot4 on Zen 3!)
 template <int DEPTH, typename Q8Block>
-static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* __restrict__ w,
-                                         const uint32_t* __restrict__ p1,
-                                         const uint32_t* __restrict__ p0,
-                                         const Q8Block* __restrict__ x,
-                                         const float* __restrict__ x_sums,
+static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
                                          int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -272,12 +274,12 @@ static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* __restrict__ w,
 }
 
 template <typename Q8Block>
-static inline float dot1_bp_q8_avx2(const BlockBase2* __restrict__ w,
-                                    const uint32_t* __restrict__ p1,
-                                    const uint32_t* __restrict__ p0,
+static inline float dot1_bp_q8_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                    const uint32_t* STRATA_RESTRICT p1,
+                                    const uint32_t* STRATA_RESTRICT p0,
                                     int depth,
-                                    const Q8Block* __restrict__ x,
-                                    const float* __restrict__ x_sums,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
                                     int K) {
     if (depth == 4 && p1 && p0) return dot1_bp_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
     if (depth >= 3 && p1)       return dot1_bp_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
@@ -289,13 +291,13 @@ static inline float dot1_bp_q8_avx2(const BlockBase2* __restrict__ w,
 // Crucial for MTP Speculative Verification (M=2..6) and Prefill!
 // ============================================================================
 template <typename Q8Block>
-static inline void dot_bp_q8_batch4_avx2(const BlockBase2* __restrict__ w,
-                                         const uint32_t* __restrict__ p1,
-                                         const uint32_t* __restrict__ p0,
+static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
                                          int depth,
-                                         const Q8Block* const* __restrict__ xs,
-                                         const float* const* __restrict__ xsums,
-                                         float* __restrict__ out4,
+                                         const Q8Block* const* STRATA_RESTRICT xs,
+                                         const float* const* STRATA_RESTRICT xsums,
+                                         float* STRATA_RESTRICT out4,
                                          int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -335,27 +337,183 @@ static inline void dot_bp_q8_batch4_avx2(const BlockBase2* __restrict__ w,
     }
     hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 }
+#else // ARM64 NEON / Portable Scalar (Q4_0 bitplanes + shared unpack/dot helpers)
+
+static inline void unpack_hi2_32_arr(const uint8_t* STRATA_RESTRICT hi2, uint8_t u[32]) {
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = hi2[i];
+        u[i]      = b & 3u;
+        u[i + 8]  = (b >> 2) & 3u;
+        u[i + 16] = (b >> 4) & 3u;
+        u[i + 24] = (b >> 6) & 3u;
+    }
+}
+
+static inline void add_bitplane_32_arr(uint32_t mask32, uint8_t u[32]) {
+    for (int k = 0; k < 32; ++k) {
+        u[k] = (uint8_t)((u[k] << 1) | ((mask32 >> k) & 1u));
+    }
+}
+
+static inline void add_hi2_32_arr(const uint8_t* STRATA_RESTRICT lo2, uint8_t u[32]) {
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = lo2[i];
+        u[i]      = (uint8_t)((u[i]      << 2) | (b & 3u));
+        u[i + 8]  = (uint8_t)((u[i + 8]  << 2) | ((b >> 2) & 3u));
+        u[i + 16] = (uint8_t)((u[i + 16] << 2) | ((b >> 4) & 3u));
+        u[i + 24] = (uint8_t)((u[i + 24] << 2) | ((b >> 6) & 3u));
+    }
+}
+
+static inline int32_t dot_u8_i8_16(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
+#if defined(STRATAMOE_USE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    int8x16_t vu = vld1q_s8((const int8_t*)u); // all u[i] <= 63
+    int8x16_t vx = vld1q_s8(qx);
+    return vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vu, vx));
+#elif defined(STRATAMOE_USE_NEON)
+    int8x16_t vu = vld1q_s8((const int8_t*)u);
+    int8x16_t vx = vld1q_s8(qx);
+    int16x8_t p0 = vmull_s8(vget_low_s8(vu),  vget_low_s8(vx));
+    int16x8_t p1 = vmull_s8(vget_high_s8(vu), vget_high_s8(vx));
+    return vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+#else
+    int32_t s = 0;
+    for (int i = 0; i < 16; ++i) s += (int32_t)u[i] * (int32_t)qx[i];
+    return s;
+#endif
+}
+
+static inline int32_t dot_u8_i8_32(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
+#if defined(STRATAMOE_USE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vld1q_s8((const int8_t*)u), vld1q_s8(qx));
+    acc = vdotq_s32(acc, vld1q_s8((const int8_t*)(u + 16)), vld1q_s8(qx + 16));
+    return vaddvq_s32(acc);
+#else
+    return dot_u8_i8_16(u, qx) + dot_u8_i8_16(u + 16, qx + 16);
+#endif
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
+                                         int K) {
+    const int nb = K >> 5;
+    constexpr float sc = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bi = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS : BP2_BIAS;
+    float acc = 0.0f;
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = f16_to_f32(w[b].d);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
+        acc += wd * (sc * f16_to_f32(x[b].d) * (float)sumi + bi * x_sums[b]);
+    }
+    return acc;
+}
+
+template <typename Q8Block>
+static inline float dot1_bp_q8_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                    const uint32_t* STRATA_RESTRICT p1,
+                                    const uint32_t* STRATA_RESTRICT p0,
+                                    int depth,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
+    if (depth >= 3 && p1)       return dot1_bp_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
+    return dot1_bp_q8_tmpl_avx2<2>(w, nullptr, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp2_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<2>(b0 + r * blk_stride, nullptr, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp3_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<3>(b0 + r * blk_stride, p1_0 + r * blk_stride, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
+                                    const uint32_t* STRATA_RESTRICT p0_0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<4>(b0 + r * blk_stride, p1_0 + r * blk_stride, p0_0 + r * blk_stride, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
+                                         int depth,
+                                         const Q8Block* const* STRATA_RESTRICT xs,
+                                         const float* const* STRATA_RESTRICT xsums,
+                                         float* STRATA_RESTRICT out4,
+                                         int K) {
+    const int nb = K >> 5;
+    const float sc = (depth == 4) ? 1.0f : (depth == 3) ? BP3_SCALE : BP2_SCALE;
+    const float bi = (depth == 4) ? BP4_BIAS : (depth == 3) ? BP3_BIAS : BP2_BIAS;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = f16_to_f32(w[b].d);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if (depth >= 3) add_bitplane_32_arr(p1[b], u);
+        if (depth >= 4) add_bitplane_32_arr(p0[b], u);
+        for (int t = 0; t < 4; ++t) {
+            int32_t sumi = dot_u8_i8_32(u, xs[t][b].qs);
+            acc[t] += wd * (sc * f16_to_f32(xs[t][b].d) * (float)sumi + bi * xsums[t][b]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+#endif // STRATAMOE_USE_AVX2 (Q4_0)
 
 // ============================================================================
-// MSB-Q4_K: Lossless 3-Plane Bitplane Format & AVX2 Kernels (256w / block)
+// MSB-Q4_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
 //   Raw GGML block_q4_K = 144 B (4.50 bpw)
 //   -> BlockBaseQ4K (80 B = 2.50 bpw) + P1 (32 B = 1.00 bpw) + P0 (32 B = 1.00 bpw) = 144 B (0% overhead!)
 //   -> b=4 is 100% BIT-EXACT LOSSLESS with ggml_vec_dot_q4_K_q8_K!
 // ============================================================================
-struct __attribute__((packed)) BlockQ4_K {
+#pragma pack(push, 1)
+struct BlockQ4_K {
     uint16_t d;
     uint16_t dmin;
     uint8_t  scales[12];
     uint8_t  qs[128];
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K must be 144 bytes");
 
-struct __attribute__((packed)) BlockBaseQ4K {
+#pragma pack(push, 1)
+struct BlockBaseQ4K {
     uint16_t d;
     uint16_t dmin;
     uint8_t  scales[12];
     uint8_t  hi2[64]; // 8 sub-blocks x 8 bytes (4-lane 2-bit layout per 32w sub-block)
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockBaseQ4K) == 80, "BlockBaseQ4K must be 80 bytes");
 
 struct BlockQ8_K {
@@ -385,10 +543,10 @@ static inline void pack_hi2_32(const uint8_t u[32], uint8_t out[8]) {
 }
 
 // Lossless MSB-to-LSB transpose: BlockQ4_K[n_blocks] -> (BlockBaseQ4K[n], uint32_t[n*8], uint32_t[n*8])
-inline void q4_K_to_bitplane(const BlockQ4_K* __restrict__ src,
-                             BlockBaseQ4K* __restrict__ base_out,
-                             uint32_t* __restrict__ p1_out,
-                             uint32_t* __restrict__ p0_out,
+inline void q4_K_to_bitplane(const BlockQ4_K* STRATA_RESTRICT src,
+                             BlockBaseQ4K* STRATA_RESTRICT base_out,
+                             uint32_t* STRATA_RESTRICT p1_out,
+                             uint32_t* STRATA_RESTRICT p0_out,
                              size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
         const BlockQ4_K& sb = src[b];
@@ -431,6 +589,7 @@ static constexpr float BP_Q4K_C2 = 1.71f;
 static constexpr float BP_Q4K_A3 = 1.99f;
 static constexpr float BP_Q4K_C3 = 0.52f;
 
+#if defined(STRATAMOE_USE_AVX2)
 static inline int32_t hsum_epi32_128(__m128i v) {
     __m128i t = _mm_add_epi32(v, _mm_srli_si128(v, 8));
     t = _mm_add_epi32(t, _mm_srli_si128(t, 4));
@@ -442,10 +601,10 @@ static inline int32_t hsum_epi32_128(__m128i v) {
 // computes min/scale bsum dots in SIMD (_mm_hadd_epi16 + _mm_madd_epi16), and keeps a single
 // sequential stream for Base/P1/P0 (1.44x–1.88x faster than 4-row strided dot4 on Zen 3!).
 template <int DEPTH, typename Q8KBlock>
-static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* __restrict__ w,
-                                                const uint32_t* __restrict__ p1,
-                                                const uint32_t* __restrict__ p0,
-                                                const Q8KBlock* __restrict__ x,
+static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
     const int nb = K >> 8; // K / 256
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -511,11 +670,11 @@ static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* __restrict__
 }
 
 template <typename Q8KBlock>
-static inline float dot1_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* __restrict__ w,
-                                           const uint32_t* __restrict__ p1,
-                                           const uint32_t* __restrict__ p0,
+static inline float dot1_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint32_t* STRATA_RESTRICT p0,
                                            int depth,
-                                           const Q8KBlock* __restrict__ x,
+                                           const Q8KBlock* STRATA_RESTRICT x,
                                            int K) {
     if (depth == 4 && p1 && p0) return dot1_bp_q4_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
     if (depth >= 3 && p1)       return dot1_bp_q4_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
@@ -523,12 +682,12 @@ static inline float dot1_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* __restrict__ w,
 }
 
 template <int DEPTH, typename Q8KBlock>
-static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* __restrict__ b0,
-                                          const uint32_t* __restrict__ p1_0,
-                                          const uint32_t* __restrict__ p0_0,
+static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT b0,
+                                          const uint32_t* STRATA_RESTRICT p1_0,
+                                          const uint32_t* STRATA_RESTRICT p0_0,
                                           size_t blk_stride,
-                                          const Q8KBlock* __restrict__ x,
-                                          float* __restrict__ out4,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
                                           int K) {
     const int nb = K >> 8;
     const size_t p_stride = blk_stride * 8;
@@ -610,12 +769,12 @@ static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* __restrict__ b0,
 }
 
 template <typename Q8KBlock>
-static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* __restrict__ w,
-                                                const uint32_t* __restrict__ p1,
-                                                const uint32_t* __restrict__ p0,
+static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
                                                 int depth,
-                                                const Q8KBlock* const* __restrict__ xs,
-                                                float* __restrict__ out4,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
                                                 int K) {
     const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -688,32 +847,137 @@ static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* __restrict__
     }
     hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 }
+#else // ARM64 NEON / Portable Scalar (MSB-Q4_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    const int nb = K >> 8;
+    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+    float acc = 0.0f;
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ4K& wb = w[b];
+        const float xd = x[b].d;
+        const size_t pb = (size_t)b * 8;
+        int32_t sumi = 0, sum_m = 0, sum_sc_bsum = 0;
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            int32_t s_sb = (int32_t)x[b].bsums[2 * sb] + (int32_t)x[b].bsums[2 * sb + 1];
+            sum_m += (int32_t)mn * s_sb;
+            if constexpr (DEPTH < 4) sum_sc_bsum += (int32_t)sc * s_sb;
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb + sb], u);
+            if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[pb + sb], u);
+            sumi += (int32_t)sc * dot_u8_i8_32(u, x[b].qs + sb * 32);
+        }
+        const float wd = f16_to_f32(wb.d);
+        acc += xd * (wd * a_mul * (float)sumi + (DEPTH < 4 ? wd * c_off * (float)sum_sc_bsum : 0.0f) - f16_to_f32(wb.dmin) * (float)sum_m);
+    }
+    return acc;
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint32_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q4_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q4_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q4_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT b0,
+                                          const uint32_t* STRATA_RESTRICT p1_0,
+                                          const uint32_t* STRATA_RESTRICT p0_0,
+                                          size_t blk_stride,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
+                                          int K) {
+    const size_t p_stride = blk_stride * 8;
+    for (int r = 0; r < 4; ++r) {
+        out4[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(
+            b0 + r * blk_stride,
+            p1_0 ? (p1_0 + r * p_stride) : nullptr,
+            p0_0 ? (p0_0 + r * p_stride) : nullptr,
+            x, K);
+    }
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    const int nb = K >> 8;
+    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ4K& wb = w[b];
+        const size_t pb = (size_t)b * 8;
+        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0}, ssc[4] = {0, 0, 0, 0};
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if (depth >= 3) add_bitplane_32_arr(p1[pb + sb], u);
+            if (depth >= 4) add_bitplane_32_arr(p0[pb + sb], u);
+            for (int t = 0; t < 4; ++t) {
+                int32_t s_sb = (int32_t)xs[t][b].bsums[2 * sb] + (int32_t)xs[t][b].bsums[2 * sb + 1];
+                sm[t] += (int32_t)mn * s_sb;
+                if (depth < 4) ssc[t] += (int32_t)sc * s_sb;
+                sumi[t] += (int32_t)sc * dot_u8_i8_32(u, xs[t][b].qs + sb * 32);
+            }
+        }
+        const float wd = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        for (int t = 0; t < 4; ++t) {
+            acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+#endif // STRATAMOE_USE_AVX2 (Q4_K)
 
 // ============================================================================
-// MSB-Q5_K: Lossless 3-Plane Bitplane Format & AVX2 Kernels (256w / block)
+// MSB-Q5_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
 //   Raw GGML block_q5_K = 176 B (5.50 bpw)
 //   -> BlockBaseQ5K (80 B = 2.50 bpw, d + dmin + scales[12] + [b4,b3])
 //    + P1           (32 B = 1.00 bpw, [b2]     -> 3-bit [b4,b3,b2]!)
 //    + P0           (64 B = 2.00 bpw, [b1,b0]  -> 100% BIT-EXACT 5-bit Q5_K!)
 //   Total = 176 B (0% disk overhead; enables 100% 3-plane UD-Q4_K_XL / Q5_K_M!)
 // ============================================================================
-struct __attribute__((packed)) BlockQ5_K {
+#pragma pack(push, 1)
+struct BlockQ5_K {
     uint16_t d;
     uint16_t dmin;
     uint8_t  scales[12];
     uint8_t  qh[32];
     uint8_t  qs[128];
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K must be 176 bytes");
 
 using BlockBaseQ5K = BlockBaseQ4K;
 static_assert(sizeof(BlockBaseQ5K) == 80, "BlockBaseQ5K must be 80 bytes");
 
 // Lossless MSB-to-LSB transpose: BlockQ5_K[n] -> (BlockBaseQ5K[n], uint32_t[n*8], uint8_t[n*64])
-inline void q5_K_to_bitplane(const BlockQ5_K* __restrict__ src,
-                             BlockBaseQ5K* __restrict__ base_out,
-                             uint32_t* __restrict__ p1_out,
-                             uint8_t* __restrict__ p0_out,
+inline void q5_K_to_bitplane(const BlockQ5_K* STRATA_RESTRICT src,
+                             BlockBaseQ5K* STRATA_RESTRICT base_out,
+                             uint32_t* STRATA_RESTRICT p1_out,
+                             uint8_t* STRATA_RESTRICT p0_out,
                              size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
         const BlockQ5_K& sb = src[b];
@@ -752,12 +1016,13 @@ static constexpr float BP_Q5K_C2 = 3.88f;
 static constexpr float BP_Q5K_A3 = 3.98f;
 static constexpr float BP_Q5K_C3 = 1.57f;
 
+#if defined(STRATAMOE_USE_AVX2)
 // Template-specialized 1-row sequential AVX2 GEMV (MSB-Q5_K)
 template <int DEPTH, typename Q8KBlock>
-static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* __restrict__ w,
-                                                const uint32_t* __restrict__ p1,
-                                                const uint8_t* __restrict__ p0,
-                                                const Q8KBlock* __restrict__ x,
+static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
     const int nb = K >> 8; // K / 256
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -823,11 +1088,11 @@ static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* __restrict__
 }
 
 template <typename Q8KBlock>
-static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* __restrict__ w,
-                                           const uint32_t* __restrict__ p1,
-                                           const uint8_t* __restrict__ p0,
+static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
                                            int depth,
-                                           const Q8KBlock* __restrict__ x,
+                                           const Q8KBlock* STRATA_RESTRICT x,
                                            int K) {
     if (depth == 4 && p1 && p0) return dot1_bp_q5_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
     if (depth >= 3 && p1)       return dot1_bp_q5_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
@@ -835,12 +1100,12 @@ static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* __restrict__ w,
 }
 
 template <typename Q8KBlock>
-static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* __restrict__ w,
-                                                const uint32_t* __restrict__ p1,
-                                                const uint8_t* __restrict__ p0,
+static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
                                                 int depth,
-                                                const Q8KBlock* const* __restrict__ xs,
-                                                float* __restrict__ out4,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
                                                 int K) {
     const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -912,35 +1177,126 @@ static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* __restrict__
     }
     hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 }
+#else // ARM64 NEON / Portable Scalar (MSB-Q5_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    const int nb = K >> 8;
+    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    float acc = 0.0f;
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ5K& wb = w[b];
+        const float xd = x[b].d;
+        const size_t pb1 = (size_t)b * 8;
+        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        int32_t sumi = 0, sum_m = 0, sum_sc_bsum = 0;
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            int32_t s_sb = (int32_t)x[b].bsums[2 * sb] + (int32_t)x[b].bsums[2 * sb + 1];
+            sum_m += (int32_t)mn * s_sb;
+            if constexpr (DEPTH < 4) sum_sc_bsum += (int32_t)sc * s_sb;
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb1 + sb], u);
+            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
+            sumi += (int32_t)sc * dot_u8_i8_32(u, x[b].qs + sb * 32);
+        }
+        const float wd = f16_to_f32(wb.d);
+        acc += xd * (wd * a_mul * (float)sumi + (DEPTH < 4 ? wd * c_off * (float)sum_sc_bsum : 0.0f) - f16_to_f32(wb.dmin) * (float)sum_m);
+    }
+    return acc;
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q5_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q5_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q5_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    const int nb = K >> 8;
+    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ5K& wb = w[b];
+        const size_t pb1 = (size_t)b * 8;
+        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0}, ssc[4] = {0, 0, 0, 0};
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if (depth >= 3) add_bitplane_32_arr(p1[pb1 + sb], u);
+            if (depth >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
+            for (int t = 0; t < 4; ++t) {
+                int32_t s_sb = (int32_t)xs[t][b].bsums[2 * sb] + (int32_t)xs[t][b].bsums[2 * sb + 1];
+                sm[t] += (int32_t)mn * s_sb;
+                if (depth < 4) ssc[t] += (int32_t)sc * s_sb;
+                sumi[t] += (int32_t)sc * dot_u8_i8_32(u, xs[t][b].qs + sb * 32);
+            }
+        }
+        const float wd = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        for (int t = 0; t < 4; ++t) {
+            acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+#endif // STRATAMOE_USE_AVX2 (Q5_K)
 
 // ============================================================================
-// MSB-Q6_K: Lossless 3-Plane Bitplane Format & AVX2 Kernels (256w / block)
+// MSB-Q6_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
 //   Raw GGML block_q6_K = 210 B (6.5625 bpw)
 //   -> BlockBaseQ6K (82 B = 2.56 bpw, [b5,b4])
 //    + P1           (64 B = 2.00 bpw, [b3,b2] -> 4-bit!)
 //    + P0           (64 B = 2.00 bpw, [b1,b0] -> 100% BIT-EXACT 6-bit Q6_K!)
 //   Total = 210 B (0% disk overhead; P1 == P0 == 64 B symmetric Pool B slabs!)
 // ============================================================================
-struct __attribute__((packed)) BlockQ6_K {
+#pragma pack(push, 1)
+struct BlockQ6_K {
     uint8_t  ql[128];
     uint8_t  qh[64];
     int8_t   scales[16];
     uint16_t d;
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must be 210 bytes");
 
-struct __attribute__((packed)) BlockBaseQ6K {
+#pragma pack(push, 1)
+struct BlockBaseQ6K {
     uint16_t d;
     int8_t   scales[16];
     uint8_t  hi2[64]; // 8 x 32w chunks in 4-lane 2-bit layout ([b5,b4])
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockBaseQ6K) == 82, "BlockBaseQ6K must be 82 bytes");
 
 // Lossless MSB-to-LSB transpose: BlockQ6_K[n] -> (BlockBaseQ6K[n], uint8_t[n*64], uint8_t[n*64])
-inline void q6_K_to_bitplane(const BlockQ6_K* __restrict__ src,
-                             BlockBaseQ6K* __restrict__ base_out,
-                             uint8_t* __restrict__ p1_out,
-                             uint8_t* __restrict__ p0_out,
+inline void q6_K_to_bitplane(const BlockQ6_K* STRATA_RESTRICT src,
+                             BlockBaseQ6K* STRATA_RESTRICT base_out,
+                             uint8_t* STRATA_RESTRICT p1_out,
+                             uint8_t* STRATA_RESTRICT p0_out,
                              size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
         const BlockQ6_K& sb = src[b];
@@ -976,6 +1332,7 @@ inline void q6_K_to_bitplane(const BlockQ6_K* __restrict__ src,
     }
 }
 
+#if defined(STRATAMOE_USE_AVX2)
 static inline __m128i bp_q6k_scale_shuf(int ch) {
     static const uint8_t k_shuf[128] = {
         0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,   2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3,
@@ -990,10 +1347,10 @@ static inline __m128i bp_q6k_scale_shuf(int ch) {
 // Vectorizes bsums*scales via _mm256_madd_epi16, uses vpshufb scale broadcast, fuses -(bs8<<5)
 // directly into sumi at DEPTH==4 (zero scalar bias!), and keeps a single sequential stream!
 template <int DEPTH, typename Q8KBlock>
-static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* __restrict__ w,
-                                                const uint8_t* __restrict__ p1,
-                                                const uint8_t* __restrict__ p0,
-                                                const Q8KBlock* __restrict__ x,
+static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
     const int nb = K >> 8;
     const __m256i mask2 = _mm256_set1_epi8(0x03);
@@ -1039,11 +1396,11 @@ static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* __restrict__
 }
 
 template <typename Q8KBlock>
-static inline float dot1_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* __restrict__ w,
-                                           const uint8_t* __restrict__ p1,
-                                           const uint8_t* __restrict__ p0,
+static inline float dot1_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                           const uint8_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
                                            int depth,
-                                           const Q8KBlock* __restrict__ x,
+                                           const Q8KBlock* STRATA_RESTRICT x,
                                            int K) {
     if (depth == 4 && p1 && p0) return dot1_bp_q6_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
     if (depth >= 3 && p1)       return dot1_bp_q6_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
@@ -1051,12 +1408,12 @@ static inline float dot1_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* __restrict__ w,
 }
 
 template <int DEPTH, typename Q8KBlock>
-static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* __restrict__ b0,
-                                          const uint8_t* __restrict__ p1_0,
-                                          const uint8_t* __restrict__ p0_0,
+static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT b0,
+                                          const uint8_t* STRATA_RESTRICT p1_0,
+                                          const uint8_t* STRATA_RESTRICT p0_0,
                                           size_t blk_stride,
-                                          const Q8KBlock* __restrict__ x,
-                                          float* __restrict__ out4,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
                                           int K) {
     const int nb = K >> 8;
     const size_t p_stride = blk_stride * 64;
@@ -1129,12 +1486,12 @@ static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* __restrict__ b0,
 }
 
 template <typename Q8KBlock>
-static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* __restrict__ w,
-                                                const uint8_t* __restrict__ p1,
-                                                const uint8_t* __restrict__ p0,
+static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
                                                 int depth,
-                                                const Q8KBlock* const* __restrict__ xs,
-                                                float* __restrict__ out4,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
                                                 int K) {
     const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -1186,25 +1543,136 @@ static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* __restrict__
     }
     hsum4_store(acc0, acc1, acc2, acc3, 0.0f, 0.0f, 0.0f, 0.0f, out4);
 }
+#else // ARM64 NEON / Portable Scalar (MSB-Q6_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    const int nb = K >> 8;
+    constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+    float acc = 0.0f;
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ6K& wb = w[b];
+        const float d_eff = x[b].d * f16_to_f32(wb.d);
+        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
+        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        int32_t sumi = 0, bs = 0;
+        for (int j = 0; j < 16; ++j) bs += (int32_t)x[b].bsums[j] * (int32_t)wb.scales[j];
+        for (int ch = 0; ch < 8; ++ch) {
+            unpack_hi2_32_arr(wb.hi2 + ch * 8, u);
+            if constexpr (DEPTH >= 3) add_hi2_32_arr(p1_b + ch * 8, u);
+            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + ch * 8, u);
+            const int8_t* qx = x[b].qs + ch * 32;
+            sumi += (int32_t)wb.scales[2 * ch + 0] * dot_u8_i8_16(u,      qx)
+                  + (int32_t)wb.scales[2 * ch + 1] * dot_u8_i8_16(u + 16, qx + 16);
+        }
+        if constexpr (DEPTH == 4) {
+            acc += d_eff * (float)(sumi - (bs << 5));
+        } else {
+            acc += d_eff * (sc_mul * (float)sumi + bias * (float)bs);
+        }
+    }
+    return acc;
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                           const uint8_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q6_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q6_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q6_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT b0,
+                                          const uint8_t* STRATA_RESTRICT p1_0,
+                                          const uint8_t* STRATA_RESTRICT p0_0,
+                                          size_t blk_stride,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
+                                          int K) {
+    const size_t p_stride = blk_stride * 64;
+    for (int r = 0; r < 4; ++r) {
+        out4[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(
+            b0 + r * blk_stride,
+            p1_0 ? (p1_0 + r * p_stride) : nullptr,
+            p0_0 ? (p0_0 + r * p_stride) : nullptr,
+            x, K);
+    }
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    const int nb = K >> 8;
+    const float sc_mul = (depth == 4) ? 1.0f   : (depth == 3) ? 4.0f   : 15.60f;
+    const float bias   = (depth == 4) ? -32.0f : (depth == 3) ? -30.5f : -24.35f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ6K& wb = w[b];
+        const float wd = f16_to_f32(wb.d);
+        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
+        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        int32_t sumi[4] = {0, 0, 0, 0}, bs[4] = {0, 0, 0, 0};
+        for (int t = 0; t < 4; ++t) {
+            for (int j = 0; j < 16; ++j) bs[t] += (int32_t)xs[t][b].bsums[j] * (int32_t)wb.scales[j];
+        }
+        for (int ch = 0; ch < 8; ++ch) {
+            unpack_hi2_32_arr(wb.hi2 + ch * 8, u);
+            if (depth >= 3) add_hi2_32_arr(p1_b + ch * 8, u);
+            if (depth >= 4) add_hi2_32_arr(p0_b + ch * 8, u);
+            int32_t sc0 = wb.scales[2 * ch + 0], sc1 = wb.scales[2 * ch + 1];
+            for (int t = 0; t < 4; ++t) {
+                const int8_t* qx = xs[t][b].qs + ch * 32;
+                sumi[t] += sc0 * dot_u8_i8_16(u, qx) + sc1 * dot_u8_i8_16(u + 16, qx + 16);
+            }
+        }
+        for (int t = 0; t < 4; ++t) {
+            const float d_eff = xs[t][b].d * wd;
+            if (depth == 4) acc[t] += d_eff * (float)(sumi[t] - (bs[t] << 5));
+            else            acc[t] += d_eff * (sc_mul * (float)sumi[t] + bias * (float)bs[t]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+#endif // STRATAMOE_USE_AVX2 (Q6_K)
 
 // ============================================================================
-// MSB-MXFP4: Lossless 3-Plane Bitplane Format & AVX2 Kernels (32w / block)
+// MSB-MXFP4: Lossless 3-Plane Bitplane Format & Kernels (32w / block)
 //   Raw GGML block_mxfp4 = 17 B (4.25 bpw; used by gpt-oss-20b / gpt-oss-120b!)
 //   -> BlockBaseMXFP4 (9 B = 2.25 bpw, [sign, exp_hi])
 //    + P1             (4 B = 1.00 bpw, [exp_lo]   -> 3-bit E2M0!)
 //    + P0             (4 B = 1.00 bpw, [mantissa] -> 100% BIT-EXACT MXFP4 E2M1!)
-//   Total = 17 B (0% disk overhead, sign-free vpshufb + vpmaddubsw!)
+//   Total = 17 B (0% disk overhead)
 // ============================================================================
-struct __attribute__((packed)) BlockMXFP4 {
+#pragma pack(push, 1)
+struct BlockMXFP4 {
     uint8_t e;      // E8M0 shared exponent
     uint8_t qs[16]; // 32x 4-bit FP4 (E2M1): qs[j]&0xF = w[j], qs[j]>>4 = w[j+16]
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockMXFP4) == 17, "BlockMXFP4 must be 17 bytes");
 
-struct __attribute__((packed)) BlockBaseMXFP4 {
+#pragma pack(push, 1)
+struct BlockBaseMXFP4 {
     uint8_t e;      // Exact E8M0 exponent
     uint8_t hi2[8]; // 4-lane 2-bit layout for [sign, exp_hi]
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockBaseMXFP4) == 9, "BlockBaseMXFP4 must be 9 bytes");
 
 static inline float e8m0_to_fp32_half_bp(uint8_t x) {
@@ -1214,10 +1682,10 @@ static inline float e8m0_to_fp32_half_bp(uint8_t x) {
     return res;
 }
 
-inline void mxfp4_to_bitplane(const BlockMXFP4* __restrict__ src,
-                              BlockBaseMXFP4* __restrict__ base_out,
-                              uint32_t* __restrict__ p1_out,
-                              uint32_t* __restrict__ p0_out,
+inline void mxfp4_to_bitplane(const BlockMXFP4* STRATA_RESTRICT src,
+                              BlockBaseMXFP4* STRATA_RESTRICT base_out,
+                              uint32_t* STRATA_RESTRICT p1_out,
+                              uint32_t* STRATA_RESTRICT p0_out,
                               size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
         const BlockMXFP4& sb = src[b];
@@ -1240,6 +1708,7 @@ inline void mxfp4_to_bitplane(const BlockMXFP4* __restrict__ src,
     }
 }
 
+#if defined(STRATAMOE_USE_AVX2)
 static inline __m256i mxfp4_lut_vec(int depth) {
     if (depth == 4) {
         // Exact kvalues_mxfp4 + 12 (unsigned [0..24], scale=1.0, bias=-12.0)
@@ -1258,11 +1727,11 @@ static inline __m256i mxfp4_lut_vec(int depth) {
 }
 
 template <int DEPTH, typename Q8Block>
-static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* __restrict__ w,
-                                               const uint32_t* __restrict__ p1,
-                                               const uint32_t* __restrict__ p0,
-                                               const Q8Block* __restrict__ x,
-                                               const float* __restrict__ x_sums,
+static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
+                                               const Q8Block* STRATA_RESTRICT x,
+                                               const float* STRATA_RESTRICT x_sums,
                                                int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -1294,12 +1763,12 @@ static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* __restrict_
 }
 
 template <typename Q8Block>
-static inline float dot1_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* __restrict__ w,
-                                          const uint32_t* __restrict__ p1,
-                                          const uint32_t* __restrict__ p0,
+static inline float dot1_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                          const uint32_t* STRATA_RESTRICT p1,
+                                          const uint32_t* STRATA_RESTRICT p0,
                                           int depth,
-                                          const Q8Block* __restrict__ x,
-                                          const float* __restrict__ x_sums,
+                                          const Q8Block* STRATA_RESTRICT x,
+                                          const float* STRATA_RESTRICT x_sums,
                                           int K) {
     if (depth == 4 && p1 && p0) return dot1_bp_mxfp4_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
     if (depth >= 3 && p1)       return dot1_bp_mxfp4_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
@@ -1307,13 +1776,13 @@ static inline float dot1_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* __restrict__ w,
 }
 
 template <int DEPTH, typename Q8Block>
-static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* __restrict__ b0,
-                                         const uint32_t* __restrict__ p1_0,
-                                         const uint32_t* __restrict__ p0_0,
+static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT b0,
+                                         const uint32_t* STRATA_RESTRICT p1_0,
+                                         const uint32_t* STRATA_RESTRICT p0_0,
                                          size_t blk_stride,
-                                         const Q8Block* __restrict__ x,
-                                         const float* __restrict__ x_sums,
-                                         float* __restrict__ out4,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
+                                         float* STRATA_RESTRICT out4,
                                          int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -1372,13 +1841,13 @@ static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* __restrict__ b0,
 }
 
 template <typename Q8Block>
-static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* __restrict__ w,
-                                               const uint32_t* __restrict__ p1,
-                                               const uint32_t* __restrict__ p0,
+static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
                                                int depth,
-                                               const Q8Block* const* __restrict__ xs,
-                                               const float* const* __restrict__ xsums,
-                                               float* __restrict__ out4,
+                                               const Q8Block* const* STRATA_RESTRICT xs,
+                                               const float* const* STRATA_RESTRICT xsums,
+                                               float* STRATA_RESTRICT out4,
                                                int K) {
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -1419,5 +1888,98 @@ static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* __restrict_
     }
     hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
 }
+#else // ARM64 NEON / Portable Scalar (MSB-MXFP4)
+static inline const uint8_t* mxfp4_lut_table(int depth) {
+    static constexpr uint8_t k_lut4[16] = { 12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0 };
+    static constexpr uint8_t k_lut3[16] = { 21, 25, 30, 40, 19, 15, 10,  0,  0,  0,  0, 0, 0, 0, 0, 0 };
+    static constexpr uint8_t k_lut2[16] = { 18, 30, 12,  0,  0,  0,  0,  0,  0,  0,  0, 0, 0, 0, 0, 0 };
+    return (depth == 4) ? k_lut4 : (depth == 3) ? k_lut3 : k_lut2;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
+                                               const Q8Block* STRATA_RESTRICT x,
+                                               const float* STRATA_RESTRICT x_sums,
+                                               int K) {
+    const int nb = K >> 5;
+    const uint8_t* lut = mxfp4_lut_table(DEPTH);
+    constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
+    constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
+    float acc = 0.0f;
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        for (int k = 0; k < 32; ++k) u[k] = lut[u[k] & 15u];
+        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
+        acc += wd * (sc * f16_to_f32(x[b].d) * (float)sumi + bias * x_sums[b]);
+    }
+    return acc;
+}
+
+template <typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                          const uint32_t* STRATA_RESTRICT p1,
+                                          const uint32_t* STRATA_RESTRICT p0,
+                                          int depth,
+                                          const Q8Block* STRATA_RESTRICT x,
+                                          const float* STRATA_RESTRICT x_sums,
+                                          int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_mxfp4_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
+    if (depth >= 3 && p1)       return dot1_bp_mxfp4_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
+    return dot1_bp_mxfp4_q8_tmpl_avx2<2>(w, nullptr, nullptr, x, x_sums, K);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT b0,
+                                         const uint32_t* STRATA_RESTRICT p1_0,
+                                         const uint32_t* STRATA_RESTRICT p0_0,
+                                         size_t blk_stride,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
+                                         float* STRATA_RESTRICT out4,
+                                         int K) {
+    for (int r = 0; r < 4; ++r) {
+        out4[r] = dot1_bp_mxfp4_q8_tmpl_avx2<DEPTH>(
+            b0 + r * blk_stride,
+            p1_0 ? (p1_0 + r * blk_stride) : nullptr,
+            p0_0 ? (p0_0 + r * blk_stride) : nullptr,
+            x, x_sums, K);
+    }
+}
+
+template <typename Q8Block>
+static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
+                                               int depth,
+                                               const Q8Block* const* STRATA_RESTRICT xs,
+                                               const float* const* STRATA_RESTRICT xsums,
+                                               float* STRATA_RESTRICT out4,
+                                               int K) {
+    const int nb = K >> 5;
+    const uint8_t* lut = mxfp4_lut_table(depth);
+    const float sc   = (depth == 4) ? 1.0f   : 0.5f;
+    const float bias = (depth == 4) ? -12.0f : (depth == 3) ? -10.0f : -7.5f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if (depth >= 3) add_bitplane_32_arr(p1[b], u);
+        if (depth >= 4) add_bitplane_32_arr(p0[b], u);
+        for (int k = 0; k < 32; ++k) u[k] = lut[u[k] & 15u];
+        for (int t = 0; t < 4; ++t) {
+            int32_t sumi = dot_u8_i8_32(u, xs[t][b].qs);
+            acc[t] += wd * (sc * f16_to_f32(xs[t][b].d) * (float)sumi + bias * xsums[t][b]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+#endif // STRATAMOE_USE_AVX2 (MXFP4)
 
 } // namespace stratamoe

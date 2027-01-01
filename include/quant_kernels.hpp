@@ -6,20 +6,22 @@
 //  - Fast Q4_0 -> Q2_S inline shadow-tier requantizer
 //  - Gemma 4 exact RMSNorm, GeLU-tanh, and Parallel MoE Router Top-K
 
+#include "strata_platform.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
 #include <vector>
 
 namespace stratamoe {
 
 // GGML Q4_0: 32 weights, low nibbles = [0..15], high nibbles = [16..31], signed = q - 8
-struct __attribute__((packed)) BlockQ4_0 {
+#pragma pack(push, 1)
+struct BlockQ4_0 {
     uint16_t d;      // IEEE 754 fp16 scale
     uint8_t qs[16];
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
 
 // StrataMoE Q2_S: 64 weights, asymmetric 2-bit [0..3]: w = min + d * q
@@ -30,11 +32,13 @@ static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
 //     bits [5:4] = weight i + 32   (32..47)
 //     bits [7:6] = weight i + 48   (48..63)
 // Exact size: 20 bytes / 64 weights = 2.50 bpw -> 1.773 MiB per Gemma 4 26B expert!
-struct __attribute__((packed)) BlockQ2_S {
+#pragma pack(push, 1)
+struct BlockQ2_S {
     uint16_t d;      // IEEE 754 fp16 step scale (max - min) / 3.0
     uint16_t m;      // IEEE 754 fp16 offset (min)
     uint8_t qs[16];  // 64 x 2-bit unsigned quants in [0..3]
 };
+#pragma pack(pop)
 static_assert(sizeof(BlockQ2_S) == 20, "BlockQ2_S must be 20 bytes");
 
 // Quantized activation block (32 weights per block)
@@ -44,16 +48,8 @@ struct BlockQ8_0 {
     int8_t qs[32];
 };
 
-inline uint16_t f32_to_f16(float x) {
-    return (uint16_t)_cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT);
-}
-
-inline float f16_to_f32(uint16_t h) {
-    return _cvtsh_ss(h);
-}
-
 // Quantize float32 vector x[K] to BlockQ8_0[K/32]
-inline void quantize_q8_0(const float* __restrict__ x, BlockQ8_0* __restrict__ out, int K) {
+inline void quantize_q8_0(const float* STRATA_RESTRICT x, BlockQ8_0* STRATA_RESTRICT out, int K) {
     const int nb = K >> 5;
     for (int b = 0; b < nb; ++b) {
         const float* xb = x + (b << 5);
@@ -78,7 +74,7 @@ inline void quantize_q8_0(const float* __restrict__ x, BlockQ8_0* __restrict__ o
 }
 
 // Quantize float32 vector w[K] to GGML-exact BlockQ4_0[K/32]
-inline void quantize_q4_0(const float* __restrict__ w, BlockQ4_0* __restrict__ out, int K) {
+inline void quantize_q4_0(const float* STRATA_RESTRICT w, BlockQ4_0* STRATA_RESTRICT out, int K) {
     const int nb = K >> 5;
     for (int b = 0; b < nb; ++b) {
         const float* wb = w + (b << 5);
@@ -158,8 +154,10 @@ inline void requantize_q4_0_to_q2_s(const BlockQ4_0* src, BlockQ2_S* dst, size_t
 }
 
 // ============================================================================
-// AVX2 Horizontal Sum helper
+// SIMD / Portable Q4_0 & Q2_S Dot Products
 // ============================================================================
+#if defined(STRATAMOE_USE_AVX2)
+
 static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -169,11 +167,9 @@ static inline float hsum256_ps(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-// ============================================================================
 // AVX2/FMA Q4_0 x Q8_0 Dot Product (Single Token B=1)
-// ============================================================================
-static inline float dot_q4_0_q8_0_avx2(const BlockQ4_0* __restrict__ w,
-                                       const BlockQ8_0* __restrict__ x,
+static inline float dot_q4_0_q8_0_avx2(const BlockQ4_0* STRATA_RESTRICT w,
+                                       const BlockQ8_0* STRATA_RESTRICT x,
                                        int K) {
     const int nb = K >> 5;
     const __m256i mask_lo = _mm256_set1_epi8(0x0F);
@@ -198,13 +194,11 @@ static inline float dot_q4_0_q8_0_avx2(const BlockQ4_0* __restrict__ w,
     return hsum256_ps(acc);
 }
 
-// ============================================================================
 // AVX2/FMA Batched Q4_0 x Q8_0 Dot Product (B tokens share 1 weight load!)
-// ============================================================================
 template <int B>
-static inline void dot_q4_0_q8_0_batch_avx2(const BlockQ4_0* __restrict__ w,
-                                            const BlockQ8_0* const* __restrict__ xs,
-                                            float* __restrict__ out,
+static inline void dot_q4_0_q8_0_batch_avx2(const BlockQ4_0* STRATA_RESTRICT w,
+                                            const BlockQ8_0* const* STRATA_RESTRICT xs,
+                                            float* STRATA_RESTRICT out,
                                             int K) {
     const int nb = K >> 5;
     const __m256i mask_lo = _mm256_set1_epi8(0x0F);
@@ -233,13 +227,9 @@ static inline void dot_q4_0_q8_0_batch_avx2(const BlockQ4_0* __restrict__ w,
     for (int t = 0; t < B; ++t) out[t] = hsum256_ps(acc[t]);
 }
 
-// ============================================================================
 // AVX2/FMA Q2_S x Q8_0 Dot Product (K must be multiple of 64)
-// w_i = m + d * q_i (q_i in {0,1,2,3} unsigned -> direct maddubs without sign!)
-// dot(w, x) = m * sum(x) + d * x_d * sum(q_i * qx_i)
-// ============================================================================
-static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* __restrict__ w,
-                                       const BlockQ8_0* __restrict__ x,
+static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* STRATA_RESTRICT w,
+                                       const BlockQ8_0* STRATA_RESTRICT x,
                                        int K) {
     const int nb64 = K >> 6;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -256,17 +246,14 @@ static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* __restrict__ w,
         m_acc += wm * (x0.sum + x1.sum);
 
         __m128i qbytes = _mm_loadu_si128((const __m128i*)w[b].qs);
-        // First 32 weights: bits [1:0] (0..15) and bits [3:2] (16..31)
         __m256i q0 = _mm256_set_m128i(_mm_srli_epi16(qbytes, 2), qbytes);
         q0 = _mm256_and_si256(q0, mask2);
-        // Second 32 weights: bits [5:4] (32..47) and bits [7:6] (48..63)
         __m256i q1 = _mm256_set_m128i(_mm_srli_epi16(qbytes, 6), _mm_srli_epi16(qbytes, 4));
         q1 = _mm256_and_si256(q1, mask2);
 
         __m256i qx0 = _mm256_loadu_si256((const __m256i*)x0.qs);
         __m256i qx1 = _mm256_loadu_si256((const __m256i*)x1.qs);
 
-        // q0, q1 are unsigned in [0..3], qx0, qx1 are signed int8 -> direct maddubs!
         __m256i p0_16 = _mm256_maddubs_epi16(q0, qx0);
         __m256i p0_32 = _mm256_madd_epi16(p0_16, ones16);
         acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * x0.d), _mm256_cvtepi32_ps(p0_32), acc);
@@ -279,9 +266,9 @@ static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* __restrict__ w,
 }
 
 template <int B>
-static inline void dot_q2_s_q8_0_batch_avx2(const BlockQ2_S* __restrict__ w,
-                                            const BlockQ8_0* const* __restrict__ xs,
-                                            float* __restrict__ out,
+static inline void dot_q2_s_q8_0_batch_avx2(const BlockQ2_S* STRATA_RESTRICT w,
+                                            const BlockQ8_0* const* STRATA_RESTRICT xs,
+                                            float* STRATA_RESTRICT out,
                                             int K) {
     const int nb64 = K >> 6;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
@@ -310,6 +297,66 @@ static inline void dot_q2_s_q8_0_batch_avx2(const BlockQ2_S* __restrict__ w,
     for (int t = 0; t < B; ++t) out[t] = hsum256_ps(acc[t]) + m_acc[t];
 }
 
+#else // ARM64 NEON / Portable Scalar fallback
+
+static inline float dot_q4_0_q8_0_avx2(const BlockQ4_0* STRATA_RESTRICT w,
+                                       const BlockQ8_0* STRATA_RESTRICT x,
+                                       int K) {
+    const int nb = K >> 5;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        int32_t sumi = 0;
+        for (int i = 0; i < 16; ++i) {
+            int q0 = (int)(w[b].qs[i] & 0x0Fu) - 8;
+            int q1 = (int)(w[b].qs[i] >> 4)    - 8;
+            sumi += q0 * (int)x[b].qs[i] + q1 * (int)x[b].qs[i + 16];
+        }
+        acc += (f16_to_f32(w[b].d) * x[b].d) * (float)sumi;
+    }
+    return acc;
+}
+
+template <int B>
+static inline void dot_q4_0_q8_0_batch_avx2(const BlockQ4_0* STRATA_RESTRICT w,
+                                            const BlockQ8_0* const* STRATA_RESTRICT xs,
+                                            float* STRATA_RESTRICT out,
+                                            int K) {
+    for (int t = 0; t < B; ++t) out[t] = dot_q4_0_q8_0_avx2(w, xs[t], K);
+}
+
+static inline float dot_q2_s_q8_0_avx2(const BlockQ2_S* STRATA_RESTRICT w,
+                                       const BlockQ8_0* STRATA_RESTRICT x,
+                                       int K) {
+    const int nb64 = K >> 6;
+    float acc = 0.0f;
+    float m_acc = 0.0f;
+    for (int b = 0; b < nb64; ++b) {
+        float wd = f16_to_f32(w[b].d);
+        float wm = f16_to_f32(w[b].m);
+        const BlockQ8_0& x0 = x[2 * b];
+        const BlockQ8_0& x1 = x[2 * b + 1];
+        m_acc += wm * (x0.sum + x1.sum);
+        int32_t s0 = 0, s1 = 0;
+        for (int i = 0; i < 16; ++i) {
+            uint8_t v = w[b].qs[i];
+            s0 += (int)(v & 3u) * (int)x0.qs[i] + (int)((v >> 2) & 3u) * (int)x0.qs[i + 16];
+            s1 += (int)((v >> 4) & 3u) * (int)x1.qs[i] + (int)((v >> 6) & 3u) * (int)x1.qs[i + 16];
+        }
+        acc += wd * (x0.d * (float)s0 + x1.d * (float)s1);
+    }
+    return acc + m_acc;
+}
+
+template <int B>
+static inline void dot_q2_s_q8_0_batch_avx2(const BlockQ2_S* STRATA_RESTRICT w,
+                                            const BlockQ8_0* const* STRATA_RESTRICT xs,
+                                            float* STRATA_RESTRICT out,
+                                            int K) {
+    for (int t = 0; t < B; ++t) out[t] = dot_q2_s_q8_0_avx2(w, xs[t], K);
+}
+
+#endif // STRATAMOE_USE_AVX2
+
 // ============================================================================
 // Gemma 4 Exact Activations, RMSNorm, and Router Top-K
 // ============================================================================
@@ -320,9 +367,9 @@ inline float gelu_pytorch_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(inner));
 }
 
-inline void rmsnorm_f32(const float* __restrict__ x,
-                        const float* __restrict__ weight, // nullable for no-weight RMSNorm
-                        float* __restrict__ out,
+inline void rmsnorm_f32(const float* STRATA_RESTRICT x,
+                        const float* STRATA_RESTRICT weight, // nullable for no-weight RMSNorm
+                        float* STRATA_RESTRICT out,
                         int n,
                         float eps = 1e-6f) {
     float ss = 0.0f;
@@ -345,10 +392,10 @@ struct RoutedExpert {
 //  1) RMSNorm (no weight) * hidden_size^-0.5 * router_scale
 //  2) logits = W_router @ h_scaled  (W_router: [E x H] F32)
 //  3) softmax over E experts -> top_k -> renormalize top_k -> multiply per_expert_scale
-inline void gemma4_route(const float* __restrict__ h,
-                         const float* __restrict__ router_scale,
-                         const float* __restrict__ W_router,
-                         const float* __restrict__ per_expert_scale,
+inline void gemma4_route(const float* STRATA_RESTRICT h,
+                         const float* STRATA_RESTRICT router_scale,
+                         const float* STRATA_RESTRICT W_router,
+                         const float* STRATA_RESTRICT per_expert_scale,
                          int H, int E, int top_k,
                          RoutedExpert* out_topk) {
     thread_local std::vector<float> h_norm;
@@ -363,10 +410,11 @@ inline void gemma4_route(const float* __restrict__ h,
         h_norm[i] = h[i] * scale_base * (router_scale ? router_scale[i] : 1.0f);
     }
 
-    // AVX2 F32 dot product [E x H]
+    // F32 dot product [E x H]
     float max_l = -1e30f;
     for (int e = 0; e < E; ++e) {
         const float* row = W_router + (size_t)e * H;
+#if defined(STRATAMOE_USE_AVX2)
         __m256 acc = _mm256_setzero_ps();
         int i = 0;
         for (; i + 7 < H; i += 8) {
@@ -374,6 +422,10 @@ inline void gemma4_route(const float* __restrict__ h,
         }
         float v = hsum256_ps(acc);
         for (; i < H; ++i) v += row[i] * h_norm[i];
+#else
+        float v = 0.0f;
+        for (int i = 0; i < H; ++i) v += row[i] * h_norm[i];
+#endif
         logits[e] = v;
         if (v > max_l) max_l = v;
     }

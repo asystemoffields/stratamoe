@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/mman.h>
 #include <vector>
 
 namespace stratamoe {
@@ -89,8 +88,8 @@ public:
         // Pool A: persistent Base cache + transient DMA Base slabs
         uint32_t tot_a = max_base_slots_ + transient_experts;
         arena_a_bytes_ = (size_t)tot_a * base_bytes_;
-        arena_a_ = mmap(nullptr, arena_a_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (arena_a_ == MAP_FAILED) { arena_a_ = nullptr; return false; }
+        arena_a_ = strata_vm_alloc(arena_a_bytes_);
+        if (!arena_a_) return false;
 
         pool_a_ptrs_.resize(tot_a);
         for (uint32_t i = 0; i < tot_a; ++i) {
@@ -104,8 +103,8 @@ public:
             uint32_t trans_b = transient_experts * 2;
             uint32_t tot_b = max_suffix_slots_ + trans_b;
             arena_b_bytes_ = (size_t)tot_b * plane_bytes_;
-            arena_b_ = mmap(nullptr, arena_b_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (arena_b_ == MAP_FAILED) { arena_b_ = nullptr; destroy(); return false; }
+            arena_b_ = strata_vm_alloc(arena_b_bytes_);
+            if (!arena_b_) { destroy(); return false; }
 
             pool_b_ptrs_.resize(tot_b);
             for (uint32_t i = 0; i < tot_b; ++i) {
@@ -118,8 +117,8 @@ public:
     }
 
     void destroy() {
-        if (arena_a_) { munmap(arena_a_, arena_a_bytes_); arena_a_ = nullptr; }
-        if (arena_b_) { munmap(arena_b_, arena_b_bytes_); arena_b_ = nullptr; }
+        if (arena_a_) { strata_vm_free(arena_a_, arena_a_bytes_); arena_a_ = nullptr; }
+        if (arena_b_) { strata_vm_free(arena_b_, arena_b_bytes_); arena_b_ = nullptr; }
         pool_a_ptrs_.clear(); pool_b_ptrs_.clear();
         free_cache_a_.clear(); free_trans_a_.clear();
         free_cache_b_.clear(); free_trans_b_.clear();
@@ -514,7 +513,7 @@ private:
                 uint32_t vk = cached_p0_keys_[vpos];
                 int32_t sid = meta_[vk].p0_slab;
                 meta_[vk].p0_slab = INVALID_SLOT;
-                madvise(pool_b_ptrs_[sid], plane_bytes_, MADV_DONTNEED);
+                strata_vm_release_pages(pool_b_ptrs_[sid], plane_bytes_);
                 free_cache_b_.push_back(sid);
                 cached_p0_keys_[vpos] = cached_p0_keys_.back();
                 cached_p0_keys_.pop_back();
@@ -527,7 +526,7 @@ private:
                 if (meta_[vk].p0_slab != INVALID_SLOT) break;
                 int32_t sid = meta_[vk].p1_slab;
                 meta_[vk].p1_slab = INVALID_SLOT;
-                madvise(pool_b_ptrs_[sid], plane_bytes_, MADV_DONTNEED);
+                strata_vm_release_pages(pool_b_ptrs_[sid], plane_bytes_);
                 free_cache_b_.push_back(sid);
                 cached_p1_keys_[vpos] = cached_p1_keys_.back();
                 cached_p1_keys_.pop_back();
@@ -548,7 +547,7 @@ private:
             release_suffix_for_key(vk);
             int32_t sid = meta_[vk].base_slab;
             meta_[vk].base_slab = INVALID_SLOT;
-            madvise(pool_a_ptrs_[sid], base_bytes_, MADV_DONTNEED);
+            strata_vm_release_pages(pool_a_ptrs_[sid], base_bytes_);
             free_cache_a_.push_back(sid);
             cached_base_keys_[vpos] = cached_base_keys_.back();
             cached_base_keys_.pop_back();
