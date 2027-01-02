@@ -43,11 +43,10 @@ This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` +
 
 ## Why choose this model?
 
-If you want a **lightweight, fast-loading 16B private general chat and English/Chinese assistant** that stays out of the way on an everyday 8 GB laptop:
+If you want a **minimal-footprint 16B general chat and English/Chinese MoE** that leaves maximum RAM free on an 8 GB machine:
 
-- **Maximum multitasking headroom (`799 MiB` Spine, `10.36 GB` total):** Leaves **`~2.7–3.1 GiB` of RAM free for your OS** while actively generating on an 8 GB machine — ideal for running alongside browsers, spreadsheets, and email on constrained office laptops without swap stalls.
-- **16B knowledge at 2.4B active compute:** `27` layers (Layer 0 dense + `26` MoE layers × `64` routed experts `top-6` + `2` shared experts) deliver broader factual recall and cleaner bilingual EN/ZH conversation than small dense laptop models, completely offline with zero cloud API fees.
-- **MLA compact KV cache + native `BitAudit`:** Multi-head Latent Attention keeps 32K context memory tight and supports full `--preset bitaudit` dynamic lossless token certification.
+- **Maximum multitasking headroom (`799 MiB` Spine, `10.36 GB` total):** Leaves **`~2.7–3.1 GiB` of RAM free for your OS** while actively generating on an 8 GB laptop — easy to keep running in the background without swap stalls.
+- **Fast prefill & compact MLA KV cache (`18.50 t/s` `pp128`):** `27` layers (Layer 0 dense + `26` MoE layers × `64` routed experts `top-6` + `2` shared experts) with Multi-head Latent Attention keep 32K context tight and support full `--preset bitaudit` dynamic lossless token certification.
 - **Near-native speed on 16 GB+ laptops & 4 GB VRAM GPUs:** With just `8.87 GiB` of routed experts, a **16 GB machine**, **Apple Silicon Mac**, or **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `799 MiB` Spine + KV into VRAM) holds nearly the whole model hot in RAM automatically.
 
 > **Comparing the collection:** Focused primarily on software engineering? Try [DeepSeek-Coder-V2-Lite-Instruct](https://huggingface.co/Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE). Have `15–21 GB` of disk space and want newer-generation quality and faster decode? Try [Gemma 4 26B](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE) or [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE).

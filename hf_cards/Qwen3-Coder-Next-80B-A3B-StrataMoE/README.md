@@ -42,13 +42,12 @@ This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` +
 
 ## Why choose this model?
 
-When **code quality, architectural reasoning, and multi-file refactoring depth** matter more than maximum token speed — and you want an 80B-class coding model running completely privately without renting cloud GPUs:
+When **code quality, architectural reasoning, and multi-file refactoring depth** matter more than maximum tok/s — and you want an 80B coding heavyweight running locally without a multi-GPU rig:
 
-- **True 80B coding capacity on consumer hardware:** `Qwen3-Coder-Next` packs `79.67B` parameters across `48` layers (`512` routed experts/layer, `top-10` active + shared expert) with direct, non-thinking code output — no waiting through long verbose reasoning blocks before code starts streaming.
+- **Direct non-thinking 80B coder:** `Qwen3-Coder-Next` packs `79.67B` parameters across `48` layers (`512` routed experts/layer, `top-10` active + shared expert) with direct code output — no waiting through long `<think>` traces before code starts streaming.
 - **Surprisingly tiny `1.60 GiB` Resident Spine:** `36` of its `48` layers use constant-memory O(1) Gated DeltaNet state and only `12` layers hold 2-head Gated Attention KV cache. That leaves **`~3 GiB` free for your OS** on an 8 GB laptop and lets you push **`32K–64K+` context** with `--kv-type q4_0` for multi-file coding sessions.
-- **Built for local agentic coding:** Drop straight into **`stratamoe serve --agent`** (OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` for **Claude Code**), **`stratamoe code`** (built-in terminal coding agent), or IDE extensions like Continue and Cline. Add `--spec ngram` (`0 MiB` extra RAM) to accelerate code edits and refactoring.
-- **Massive scaling on 16–32 GB laptops & 4–8 GB VRAM desktops:** On 8 GB RAM it already achieves a `68.8%` Base cache hit rate from just `5.3%` of experts cached (`4.40 t/s`). Give it **16–32 GB RAM** or a **4–8 GB VRAM GPU** (`--ngl auto` moves the `1.60 GiB` Spine + KV to VRAM) and `--cache auto` expands into free RAM to cache `25–60%` of experts, pushing decode to **`8–15+ tok/s`** on an 80B model.
-- **Apache-2.0 license:** Clean for commercial and proprietary codebases — zero telemetry, zero external API calls.
+- **Built for local coding agents:** Drop straight into **`stratamoe serve --agent`** (OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` for **Claude Code**), **`stratamoe code`** (built-in terminal coding agent), or IDE extensions like Continue and Cline. Add `--spec ngram` (`0 MiB` extra RAM) to accelerate code edits and refactoring.
+- **Huge scaling on 16–32 GB RAM & 4–8 GB VRAM:** On 8 GB RAM it already achieves a `68.8%` Base cache hit rate from just `5.3%` of experts cached (`4.40 t/s`). Give it **16–32 GB RAM** or a **4–8 GB VRAM GPU** (`--ngl auto` moves the `1.60 GiB` Spine + KV to VRAM) and `--cache auto` expands into free RAM to cache `25–60%` of experts, pushing decode to **`8–15+ tok/s`** on an 80B model.
 
 > **Comparing the collection:** Need `2×` faster interactive decode or a smaller `21.2 GB` download? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) (`8.51 t/s` on 8 GB). Want a next-gen Qwen4 agent fine-tune with built-in `MTP-3`? Try [Kvark-Sparkle-2.2-35B](https://huggingface.co/Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE).
 

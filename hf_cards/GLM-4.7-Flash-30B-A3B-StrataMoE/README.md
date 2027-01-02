@@ -44,9 +44,9 @@ This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` +
 
 ## Why choose this model?
 
-If you need **strong math, analytical reasoning, coding, and tool use** under a **permissive MIT license** on ordinary local hardware:
+If you want a **MIT-licensed 30B reasoning, math, coding, and tool-use MoE** with compact MLA context and native `BitAudit` lossless rollback:
 
-- **Frontier-class 30B reasoning benchmarks under MIT:** Upstream scores `91.6` AIME 25, `75.2` GPQA, `59.2` SWE-bench Verified, and `79.5` τ²-Bench — all under an unrestricted **MIT license**, making it an easy compliance fit for commercial software, small businesses, and internal tooling.
+- **Strong upstream reasoning benchmarks (`MIT` license):** Scores `91.6` AIME 25, `75.2` GPQA, `59.2` SWE-bench Verified, and `79.5` τ²-Bench under an unrestricted MIT license.
 - **Compact `1.44 GiB` Spine + Multi-Head Latent Attention (MLA):** `47` layers (dense Layer 0 + `46` MoE layers × `64` routed experts, `top-4` active + shared expert) with MLA's compressed KV cache keep memory footprint lean — leaving **`>2.5 GiB` free OS RAM** on an 8 GB laptop and supporting long context (`32K–64K+` with `--kv-type q4_0`, 131K native).
 - **Full native `BitAudit` lossless rollback:** Because MLA uses standard rewindable KV cache, `--preset bitaudit` verifies logit margins dynamically and rolls back uncertain tokens to lossless 4-bit/6-bit automatically.
 - **Big jump on 16 GB+ laptops & 4–8 GB VRAM desktops:** Because GLM-4.7-Flash has only `64` experts per layer (`15.62 GiB` total), a **16 GB laptop**, **Apple Silicon Mac**, or **4–8 GB VRAM GPU hybrid** (`--ngl auto` offloads the `1.44 GiB` Spine + KV to VRAM) caches **`>60%` of all experts in RAM** automatically (`--cache auto`), pushing decode well past **`10–18+ tok/s`**.

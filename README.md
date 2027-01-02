@@ -1,6 +1,6 @@
 # StrataMoE
 
-**Run private 16B–80B+ Mixture-of-Experts LLMs locally on ordinary 8 GB Windows, macOS, and Linux laptops — no discrete GPU, no dedicated server, no OS freezes, and zero extra disk space.**
+**Run 16B–80B+ Mixture-of-Experts LLMs locally on 8–16 GB Windows, macOS, and Linux machines — without `mmap` swap thrashing, disk duplication, or needing a 24+ GB GPU.**
 
 [![Latest Release v0.4.0](https://img.shields.io/github/v/release/asystemoffields/stratamoe?label=Pre-Built%20Releases)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 [![Hugging Face Collection](https://img.shields.io/badge/Hugging%20Face-StrataMoE%20Collection%20(8%20Models)-ffd21e)](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
@@ -9,20 +9,18 @@ Measured live on an **8 GB RAM consumer laptop with no dGPU** (AMD Ryzen 5 7530U
 
 ---
 
-## Why StrataMoE?
+## Why StrataMoE (instead of stock `mmap` offloading)?
 
-Most laptops in the wild — including everyday developer ultrabooks, 8 GB MacBook Airs, and standard small-business Windows machines — are stuck with 8–16 GB of RAM and no workstation GPU. Historically, that left teams with two bad choices: pay recurring cloud API fees (and send sensitive code or documents off-premise) or settle for tiny 3B–7B dense models that hallucinate on real engineering and business tasks.
+If you've ever tried running a 26B–80B MoE GGUF in stock `llama.cpp`, Ollama, or LM Studio on an 8–16 GB laptop or a modest 4–8 GB VRAM desktop, you know what happens: `mmap` fills the OS page cache until your browser and desktop swap out, speeds collapse to 1–2 tok/s (or the machine OOM-hangs), and new PLE/Engram models like `Qwen4-35B` won't even boot on 8 GB RAM.
 
-**Sparse Mixture-of-Experts (MoE)** models break that tradeoff on paper: a 26B–80B MoE holds the coding fluency, reasoning depth, and domain knowledge of a large model while activating only **2.4B–3.8B parameters per token**. The bottleneck isn't CPU compute — it's memory and storage. Standard `llama.cpp` `mmap` loads a 15–48 GB GGUF through the OS page cache, which evicts your browser and IDE into swap, stalls around 1–2 tok/s, or freezes an 8 GB machine outright.
+StrataMoE is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`) built specifically around how NVMe SSDs, system RAM, and sparse MoEs actually behave:
 
-StrataMoE fixes this at the runtime and storage layer as a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) paired with a zero-dependency CLI (`stratamoe`):
-
-- **Real 16B–80B capability on existing hardware:** Keep only the compact **~0.8–3.0 GB Resident Spine** (attention, routers, embeddings, shared layers) in RAM — or in VRAM if you have a modest GPU — while streaming cold expert weights straight from NVMe in progressive bitplanes.
-- **No OS freezes, no background swap thrashing:** Direct storage I/O bypasses the OS page cache on every OS (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS). An Elastic OS Memory Governor yields cache RAM back immediately if you open heavy apps, browsers, or builds.
-- **1× disk footprint, lossless precision:** Pre-packed bundles take the exact same disk space as the original GGUF (0% duplication) and reconstruct the original weights bit-for-bit (`--preset exact` or margin-certified `--preset bitaudit`), or trade tail precision dynamically for speed without skipping a single routed expert (`--preset adaptive`).
-- **Scales cleanly up your hardware:** Starts smoothly on an 8 GB laptop with integrated graphics; automatically expands its RAM cache on 16–32 GB machines for `10–25+ tok/s`; and shifts the Spine + KV cache onto any **4–8 GB VRAM GPU** (Apple Metal, CUDA, Vulkan, ROCm) in 3-tier hybrid mode.
-- **Ready to use in real workflows:** Ships with a built-in **Web Chat UI**, **OpenAI `/v1/chat/completions`**, **Anthropic `/v1/messages`** (point **Claude Code** directly at localhost), and **`stratamoe code`** (a built-in terminal coding agent).
-- **Zero-server, zero-compiler deployment:** Download a pre-built `10–13 MiB` release archive from **[GitHub Releases (`v0.4.0`)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)**, pull a pre-packed model, and run locally — completely offline once downloaded.
+- **2–3× faster streaming with zero OS page-cache bloat:** Keeps only the compact **~0.8–3.0 GB Resident Spine** (attention, routers, embeddings, shared layers) in RAM — or in VRAM if you have a GPU — while streaming cold expert weights straight from NVMe via direct OS-bypass I/O (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS). Swap stays flat (`0 MiB` delta) and an Elastic Memory Governor releases cache pages immediately if you open heavy apps.
+- **Zero disk duplication, lossless bitplanes:** Pre-packed bundles match the original GGUF file size (1× disk, 0s pack wait). Pick `--preset exact` for 100% bit-exact reconstruction of the upstream GGUF, `--preset bitaudit` for logit-margin certified lossless rollback (100% token-identical on coding), or `--preset adaptive` for maximum speed with **zero skipped experts**.
+- **Unlocks PLE/Engram architectures on 8 GB RAM:** Offloads giant `per_layer_token_embd.weight` tables (`10.73 GiB` on `Qwen4-35B` / `Kvark-Sparkle-2.2`, `194.9 GiB` on `DeepSeek-V4.1`) to NVMe behind a bounded `64 MiB` direct page cache (`~0.3 ms/tok` overhead).
+- **Scales cleanly with better hardware:** Starts smoothly on an 8 GB laptop with no dGPU; automatically expands its hot-expert RAM cache on 16–32 GB machines (`10–25+ tok/s`); and puts the Spine + KV cache onto any **4–8 GB VRAM GPU** (Apple Metal, CUDA, Vulkan, ROCm) in 3-tier hybrid mode while freeing system RAM for experts.
+- **Works with the tools you already use:** Built-in **Web Chat UI**, **OpenAI `/v1/chat/completions`**, **Anthropic `/v1/messages`** (point **Claude Code** directly at localhost), **`stratamoe code`** (built-in terminal coding agent), and `--kv-type q4_0` long context (32K–256K).
+- **Pre-built releases — no compiler required:** Grab a `10–13 MiB` binary bundle from **[GitHub Releases (`v0.4.0`)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)**, pull a pre-packed model, and run.
 
 ---
 
@@ -30,13 +28,13 @@ StrataMoE fixes this at the runtime and storage layer as a drop-in **`CPU_STRATA
 
 Pre-built, CI-tested bundles (no C++ compiler, Visual Studio, or `sudo` required — only Python 3 for the `stratamoe` CLI wrapper) are available on the **[`v0.4.0` Releases page](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)**:
 
-| Platform | Pre-Built Archive (`v0.4.0`) | Direct Storage Engine | CPU / GPU Compute | Best For |
+| Platform | Pre-Built Archive (`v0.4.0`) | Direct Storage Engine | CPU / GPU Compute | Target Hardware |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `stratamoe-windows-x64-avx2.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | AVX2/FMA (optional CUDA/Vulkan via `install.ps1`) | Modern Intel/AMD Windows laptops & desktops |
-| **Windows 10/11 (Budget / Older x64)** | `stratamoe-windows-x64-compat.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | SSE4.2 / scalar (no AVX2 required) | Office Celeron, Pentium, Atom, and older x64 PCs |
+| **Windows 10/11 (x64)** | `stratamoe-windows-x64-avx2.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | AVX2/FMA (optional CUDA/Vulkan via `install.ps1`) | Standard Intel/AMD Windows laptops & desktops |
+| **Windows 10/11 (No-AVX2 Compat)** | `stratamoe-windows-x64-compat.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | SSE4.2 / scalar (no AVX2 required) | Budget Celeron, Pentium, Atom, and older x64 PCs |
 | **macOS Apple Silicon (`M1`–`M4`)** | `stratamoe-macos-arm64-metal.tar.gz` | `fcntl(F_NOCACHE)` + parallel `pread` pool | **Apple Metal Spine + ARM64 NEON (`SDOT`)** | 8 GB / 16 GB MacBook Air, MacBook Pro, Mac mini |
-| **Linux (`x86_64`)** | `stratamoe-linux-x64-avx2.tar.gz` | Native `io_uring` + `O_DIRECT` (auto-fallback for Docker/WSL2/old kernels) | AVX2/FMA (optional CUDA/Vulkan/ROCm via `install.sh`) | Linux laptops, workstations, WSL2, headless boxes |
-| **Linux (`ARM64`)** | `stratamoe-linux-arm64.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `pread` fallback) | ARM64 NEON (`SDOT`) | ARM64 SBCs, Linux on Apple Silicon, ARM servers |
+| **Linux (`x86_64`)** | `stratamoe-linux-x64-avx2.tar.gz` | Native `io_uring` + `O_DIRECT` (auto-fallback for Docker/WSL2/old kernels) | AVX2/FMA (optional CUDA/Vulkan/ROCm via `install.sh`) | Linux laptops, desktops, WSL2, headless boxes |
+| **Linux (`ARM64`)** | `stratamoe-linux-arm64.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `pread` fallback) | ARM64 NEON (`SDOT`) | ARM64 SBCs, Linux on Apple Silicon, ARM boxes |
 
 > **Have a 4–8 GB discrete GPU on Windows or Linux?** Build from source with `./install.sh --cuda` / `--vulkan` / `--rocm` (Linux) or `.\install.ps1 -Cuda` / `-Vulkan` (Windows) to enable automatic **3-Tier VRAM + RAM + NVMe Hybrid** mode. On **macOS Apple Silicon**, Metal GPU Spine offloading is already built into `stratamoe-macos-arm64-metal.tar.gz`.
 

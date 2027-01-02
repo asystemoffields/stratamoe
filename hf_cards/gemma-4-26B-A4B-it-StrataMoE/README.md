@@ -41,13 +41,12 @@ This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` +
 
 ## Why choose this model?
 
-If you want a **compact, dependable 26B all-rounder** for writing, analysis, Q&A, and coding on a constrained laptop — especially machines with tight 256 GB SSDs — Gemma 4 26B is the standout balance of footprint, speed, and reliability:
+If you want a **compact, fast 26B all-rounder** for general chat, writing, and single-shot coding — especially on a tight 256 GB SSD — Gemma 4 26B hits the sweet spot of footprint, speed, and certified lossless precision:
 
-- **26B QAT quality in a `14.46 GB` footprint:** Built directly from Google's Quantization-Aware Trained (QAT) `Q4_0` weights (`25.2B` total / `3.8B` active). It delivers vastly cleaner prose, reasoning, and single-shot code generation than 3B–8B dense laptop models while keeping downloads and disk use compact.
+- **Official Google QAT `Q4_0` in `14.46 GB`:** Repacked directly from Google's Quantization-Aware Trained `Q4_0` weights (`25.2B` total / `3.8B` active) with pre-baked `CLIQ0001` co-activation cliques that cut NVMe disk runs `-42%`.
 - **Native `BitAudit` certified lossless mode:** Because Gemma 4 uses standard rewindable attention, `--preset bitaudit` runs progressive bitplanes and transparently rolls back only low-margin uncertain tokens (`2.2–4.9%` on real code) to lossless 4-bit — giving **100% token-identical output to full `exact` `Q4_0` at `6.5–7.2 t/s`**.
-- **Exceptional long-context efficiency on 8 GB RAM:** `25` of Gemma 4's `30` layers use Sliding-Window Attention (`159 MiB` fixed O(1) at `q8_0` / `84 MiB` at `q4_0`) and only `5` layers hold global 2-head KV cache. On an 8 GB laptop, **`32K–64K` (`--kv-type q8_0`)** or **`128K–256K` (`--kv-type q4_0`)** fits cleanly in RAM *(never pass `--swa-full`)*.
-- **Fast on 8 GB, blazing on 16 GB+ or 4 GB VRAM:** Pre-baked `CLIQ0001` cliques cut NVMe disk runs `-42%`. On a **16 GB laptop**, an **8–16 GB Apple Silicon Mac**, or a **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `1.48 GiB` Spine + KV cache in VRAM), almost the entire active expert working set stays in RAM for **`15–25+ tok/s`**.
-- **Apache-2.0 license:** Clean fit for commercial, internal business, and offline deployments.
+- **Huge context headroom on 8 GB RAM:** `25` of Gemma 4's `30` layers use Sliding-Window Attention (`159 MiB` fixed O(1) at `q8_0` / `84 MiB` at `q4_0`) and only `5` layers hold global 2-head KV cache. On an 8 GB laptop, **`32K–64K` (`--kv-type q8_0`)** or **`128K–256K` (`--kv-type q4_0`)** fits cleanly in RAM *(never pass `--swa-full`)*.
+- **Fast on 8 GB, blazing on 16 GB+ or 4 GB VRAM:** On a **16 GB laptop**, an **8–16 GB Apple Silicon Mac**, or a **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `1.48 GiB` Spine + KV cache in VRAM), almost the entire active expert working set stays pinned in RAM for **`15–25+ tok/s`**.
 
 > **Comparing the collection:** Want even faster 35B agentic coding? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) (`21.2 GB`). Need an even smaller `10.4 GB` download for tight RAM/SSD multitasking? Try [DeepSeek-Coder-V2-Lite](https://huggingface.co/Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE) or [DeepSeek-V2-Lite-Chat](https://huggingface.co/Asystemoffields/DeepSeek-V2-Lite-Chat-StrataMoE).
 

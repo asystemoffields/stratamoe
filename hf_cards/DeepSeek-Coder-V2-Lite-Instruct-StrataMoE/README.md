@@ -44,10 +44,10 @@ This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` +
 
 ## Why choose this model?
 
-If you need a **dedicated local coding assistant with the smallest disk and RAM footprint in the collection** — leaving maximum headroom for your IDE, browser tabs, Docker, or older 8 GB office laptops:
+If you want a **dedicated local coding model with the smallest disk and RAM footprint in the collection** — leaving maximum headroom for your IDE, browser tabs, Docker, or older 8 GB machines:
 
-- **Ultra-light `10.36 GB` total download & `799 MiB` Resident Spine:** Fits comfortably even on tight 128–256 GB SSDs. While running on an 8 GB laptop, it leaves **`~2.4–2.9 GiB` of OS RAM untouched**, so your editor and dev servers stay snappy (`0 MiB` swap growth).
-- **16B coding specialist across 338 programming languages:** Activates only `2.4B` parameters per token (`27` layers: dense Layer 0 + `26` MoE layers with `64` routed experts `top-6` + `2` shared experts), giving crisp autocomplete, debugging, and fill-in-the-middle coding quality well above 3B–7B dense models.
+- **Ultra-light `10.36 GB` total download & `799 MiB` Resident Spine:** Fits easily on tight 128–256 GB SSDs. Even on an 8 GB laptop, it leaves **`~2.4–2.9 GiB` of OS RAM untouched**, so your editor and local dev servers stay snappy (`0 MiB` swap growth).
+- **16B coding specialist across 338 programming languages:** Activates only `2.4B` parameters per token (`27` layers: dense Layer 0 + `26` MoE layers with `64` routed experts `top-6` + `2` shared experts), tuned for code completion, fill-in-the-middle, and debugging.
 - **128K MLA context & native `BitAudit` certification:** Multi-head Latent Attention keeps long-context KV cache compact and rewindable — enabling `--preset bitaudit` dynamic lossless certification (`95.7%` single-pass certified on real coding prompts).
 - **Nearly fully RAM-resident on 16 GB+ machines or 4 GB VRAM GPUs:** At just `8.87 GiB` of routed experts, a **16 GB laptop**, **Apple Silicon Mac**, or **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `799 MiB` Spine + KV into VRAM) pins almost the entire model in RAM for near-native speed.
 
