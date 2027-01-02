@@ -20,6 +20,10 @@ tags:
   - lossless
   - 8gb-ram
   - io-uring
+  - windows
+  - macos
+  - apple-silicon
+  - local-llm
 language:
   - en
   - zh
@@ -27,22 +31,35 @@ language:
 
 # DeepSeek-Coder-V2-Lite-Instruct 16B-A2.4B · StrataMoE Zero-Duplication Bundle
 
-Run **DeepSeek's 16B coding MoE (`deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct`, `15.71B` total / `2.4B` active, Multi-head Latent Attention, 128K context)** at **4.76–5.97 tok/s decode (`17.37 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **0 MiB of OS page-cache bloat**, **0 MiB swap growth**, **0.00% weight duplication**, and **100% bit-exact lossless `Q4_K`/`Q5_0`/`Q8_0` reconstruction**.
+Run **DeepSeek's 16B coding MoE (`deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct`, `15.71B` total / `2.4B` active, 338 programming languages, 128K context)** locally at **`4.76–5.97 tok/s` decode (`17.37 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **`2.4–2.9 GiB` RAM still free for your IDE and browser**, **0 MiB page-cache bloat**, **0 MiB swap growth**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K`/`Q5_0`/`Q8_0` reconstruction**.
 
-This repository ships the **zero-duplication StrataMoE v3 pair** (`.spine.gguf` + `.v2.stmoe`): **`10.36 GB` total** — matching the upstream `Q4_K_M` GGUF with **zero local repacking wait**.
+This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` + `.v2.stmoe`): **`10.36 GB` total** — matching the upstream `Q4_K_M` GGUF with **zero local repacking wait**.
 
+- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 - **Runtime & source code:** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
+- **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF`](https://huggingface.co/bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF) (`DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf`) from [`deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct`](https://huggingface.co/deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct)
 
 ---
 
-## The model
+## Why choose this model?
 
-**DeepSeek-Coder-V2-Lite-Instruct** is DeepSeek-AI's lightweight sparse MoE coding model (**15.71B total / 2.4B active parameters**, **27 layers**: Layer 0 dense + 26 MoE layers with **64 routed experts (`top-6`) + 2 shared experts**, **Multi-head Latent Attention (MLA)**, **128K context**, 338 programming languages):
+If you need a **dedicated local coding assistant with the smallest disk and RAM footprint in the collection** — leaving maximum headroom for your IDE, browser tabs, Docker, or older 8 GB office laptops:
 
-- **Ultra-lean Resident Spine (`0.78 GiB`):** Layer 0 dense FFN, all 27 MLA attention layers, shared experts, routers, norms, and embeddings fit in just `799 MiB` of `CPU_REPACK` RAM — leaving **`~2.3 GiB`** for the hot-expert `BitplaneCache` (`21.5%` of all experts pinned in RAM!) plus **`~2.5+ GiB`** free for the OS on an 8 GB laptop.
-- **Universal v3 Mixed-Quant Container:** Handles DeepSeek-V2's mixed expert quantization seamlessly — `52 × Q4_K` tensors (`gate`/`up`) in lossless 3-plane `MSB-Q4_K` bitplanes (`2.5 / 3.5 / 4.5 bpw`) + `14 × Q5_0` and `12 × Q8_0` (`down` projections) in bit-exact lossless `RAW` streaming.
-- **True `bitaudit` Logit-Margin Certification:** Because MLA uses standard rewindable KV cache, `--preset bitaudit` certifies lossless top-1 tokens dynamically (`95.7%` single-pass certified on real coding prompts!).
+- **Ultra-light `10.36 GB` total download & `799 MiB` Resident Spine:** Fits comfortably even on tight 128–256 GB SSDs. While running on an 8 GB laptop, it leaves **`~2.4–2.9 GiB` of OS RAM untouched**, so your editor and dev servers stay snappy (`0 MiB` swap growth).
+- **16B coding specialist across 338 programming languages:** Activates only `2.4B` parameters per token (`27` layers: dense Layer 0 + `26` MoE layers with `64` routed experts `top-6` + `2` shared experts), giving crisp autocomplete, debugging, and fill-in-the-middle coding quality well above 3B–7B dense models.
+- **128K MLA context & native `BitAudit` certification:** Multi-head Latent Attention keeps long-context KV cache compact and rewindable — enabling `--preset bitaudit` dynamic lossless certification (`95.7%` single-pass certified on real coding prompts).
+- **Nearly fully RAM-resident on 16 GB+ machines or 4 GB VRAM GPUs:** At just `8.87 GiB` of routed experts, a **16 GB laptop**, **Apple Silicon Mac**, or **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `799 MiB` Spine + KV into VRAM) pins almost the entire model in RAM for near-native speed.
+
+> **Comparing the collection:** Have `15–21 GB` of disk space and want a newer, stronger coding & agentic model? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) or [Gemma 4 26B](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE). Prefer general conversation over coding? Try [DeepSeek-V2-Lite-Chat](https://huggingface.co/Asystemoffields/DeepSeek-V2-Lite-Chat-StrataMoE).
+
+---
+
+## How StrataMoE runs it cleanly on 8 GB hardware
+
+- **Ultra-lean Resident Spine (`0.78 GiB`):** Layer 0 dense FFN, all 27 MLA attention layers, shared experts, routers, norms, and embeddings stay in RAM (or VRAM in GPU-hybrid mode) — leaving **`~2.3 GiB`** for the hot-expert `BitplaneCache` (`21.5%` of all experts pinned in RAM) plus **`~2.5+ GiB`** free for the OS.
+- **Universal Mixed-Quant Container:** Handles DeepSeek-V2's mixed expert quantization seamlessly — `52 × Q4_K` tensors (`gate`/`up`) in lossless 3-plane `MSB-Q4_K` bitplanes (`2.5 / 3.5 / 4.5 bpw`) + `14 × Q5_0` and `12 × Q8_0` (`down` projections) in bit-exact lossless `RAW` streaming.
+- **Direct OS-bypass storage I/O + Elastic Memory Governor:** Streams cold weights directly from NVMe (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS) with zero OS page-cache bloat and automatic RAM shedding under desktop load.
 
 ---
 
@@ -75,32 +92,44 @@ Both files belong in the **same directory** (zero duplication — `10.36 GB` tot
 
 ---
 
-## Quick start
+## Supported systems & quick start
 
-### 1. Install StrataMoE (Linux x86_64 AVX2, builds patched `llama.cpp` in ~2 min)
+### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-```bash
-git clone https://github.com/asystemoffields/stratamoe.git
-cd stratamoe
-./install.sh
-```
+Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+
+- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
+- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
+- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
+- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
 ```bash
-stratamoe pull Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE --dir ./models
+# macOS / Linux (inside the extracted release folder, or after ./install.sh)
+./stratamoe pull Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE --dir ./models
+```
+
+```powershell
+# Windows (PowerShell / Command Prompt inside the extracted release folder)
+.\stratamoe.bat pull Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE --dir .\models
 ```
 
 ### 3. Run or serve locally (zero packing wait!)
 
 ```bash
-# OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve ./models/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.spine.gguf \
-  --preset adaptive --ctx 8192 --reserve 900
+# Built-in Web Chat UI + OpenAI /v1/chat/completions + Anthropic /v1/messages at http://127.0.0.1:8080
+./stratamoe serve ./models/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.spine.gguf \
+  --preset adaptive --ctx 16384 --reserve 900
 
 # Interactive terminal chat (certified lossless bitaudit or 100% exact)
-stratamoe run ./models/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.spine.gguf \
-  --preset bitaudit --ctx 8192 --reserve 900
+./stratamoe run ./models/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.spine.gguf \
+  --preset bitaudit --ctx 16384 --reserve 900
+```
+
+```powershell
+# Windows equivalent
+.\stratamoe.bat serve .\models\DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.spine.gguf --preset adaptive --ctx 16384
 ```
 
 ---

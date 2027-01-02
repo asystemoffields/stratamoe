@@ -20,6 +20,10 @@ tags:
   - conversational
   - code-generation
   - reasoning
+  - windows
+  - macos
+  - apple-silicon
+  - local-llm
 language:
   - en
   - zh
@@ -27,35 +31,40 @@ language:
 
 # GLM-4.7-Flash 30B-A3B · StrataMoE Zero-Duplication 3-Plane Bundle
 
-Run **Zhipu's 30B-A3B frontier reasoning & coding MoE (`zai-org/GLM-4.7-Flash`, 29.94B total / 3B active, MIT license, `91.6` AIME 25 / `59.2` SWE-bench Verified)** at **3.0–3.3 tok/s decode (`11.84 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **0 MiB of OS page-cache bloat**, **0.00% weight duplication**, and **100% bit-exact lossless `Q4_K` / `Q6_K` reconstruction**.
+Run **Zhipu's MIT-licensed 30B-A3B reasoning & coding MoE (`zai-org/GLM-4.7-Flash`, `29.94B` total / `3B` active, `91.6` AIME 25 / `59.2` SWE-bench Verified, 131K context)** locally at **`3.0–3.3 tok/s` decode (`11.84 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **`>2.5 GiB` RAM still free for your OS**, **0 MiB page-cache bloat**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K`/`Q6_K` reconstruction**.
 
-This repository ships the **zero-duplication StrataMoE v3 pair** (`.spine.gguf` + `.v2.stmoe`): **18.31 GB total** — byte-for-byte the exact same disk & download footprint as the upstream `Q4_K_M` GGUF, with **zero local repacking wait**.
+This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` + `.v2.stmoe`): **`18.31 GB` total** — byte-for-byte the exact same disk & download footprint as the upstream `Q4_K_M` GGUF, with **zero local repacking wait**.
 
+- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 - **Runtime & source code:** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
+- **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`unsloth/GLM-4.7-Flash-GGUF`](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) (`GLM-4.7-Flash-Q4_K_M.gguf`, MIT) from [`zai-org/GLM-4.7-Flash`](https://huggingface.co/zai-org/GLM-4.7-Flash)
 
 ---
 
-## The model
+## Why choose this model?
 
-**GLM-4.7-Flash** is Zhipu AI's MIT-licensed 30B-A3B Mixture-of-Experts model (**29.94B total / 3B active parameters**, **47 layers** — dense Layer 0 + **46 MoE layers × 64 routed experts, `top-4` active + shared expert**, **Multi-Head Latent Attention (MLA)** for compact KV cache, **131K context**).
+If you need **strong math, analytical reasoning, coding, and tool use** under a **permissive MIT license** on ordinary local hardware:
 
-- **Ultra-light Resident Spine (`1.44 GiB`):** Embeddings, dense Layer 0, MLA attention, norms, shared experts, and routers all fit cleanly in `CPU_REPACK` RAM with **`> 2.5 GiB` OS RAM still free** on an 8 GB laptop.
-- **100% native 3-plane lossless coverage:** Every single routed expert tensor (`116 × Q4_K` + `22 × Q6_K` = `138 / 138` tensors) slices cleanly into progressive 3-plane bitplanes (`MSB-Q4_K` + `MSB-Q6_K`).
-- **Strong reasoning & agentic benchmarks (upstream):** `91.6` AIME 25, `75.2` GPQA, `59.2` SWE-bench Verified, `79.5` τ²-Bench.
+- **Frontier-class 30B reasoning benchmarks under MIT:** Upstream scores `91.6` AIME 25, `75.2` GPQA, `59.2` SWE-bench Verified, and `79.5` τ²-Bench — all under an unrestricted **MIT license**, making it an easy compliance fit for commercial software, small businesses, and internal tooling.
+- **Compact `1.44 GiB` Spine + Multi-Head Latent Attention (MLA):** `47` layers (dense Layer 0 + `46` MoE layers × `64` routed experts, `top-4` active + shared expert) with MLA's compressed KV cache keep memory footprint lean — leaving **`>2.5 GiB` free OS RAM** on an 8 GB laptop and supporting long context (`32K–64K+` with `--kv-type q4_0`, 131K native).
+- **Full native `BitAudit` lossless rollback:** Because MLA uses standard rewindable KV cache, `--preset bitaudit` verifies logit margins dynamically and rolls back uncertain tokens to lossless 4-bit/6-bit automatically.
+- **Big jump on 16 GB+ laptops & 4–8 GB VRAM desktops:** Because GLM-4.7-Flash has only `64` experts per layer (`15.62 GiB` total), a **16 GB laptop**, **Apple Silicon Mac**, or **4–8 GB VRAM GPU hybrid** (`--ngl auto` offloads the `1.44 GiB` Spine + KV to VRAM) caches **`>60%` of all experts in RAM** automatically (`--cache auto`), pushing decode well past **`10–18+ tok/s`**.
+
+> **Comparing the collection:** Prioritize raw 8 GB decode speed (`7.7–8.5 t/s`) over MIT licensing / GLM's reasoning style? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) or [Gemma 4 26B](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE).
 
 ---
 
-## Why this build (StrataMoE v3)
+## How StrataMoE runs it cleanly on 8 GB hardware
 
-Instead of thrashing Linux `mmap` page cache on an 8 GB laptop, **StrataMoE v3** strips all `15.62 GiB` of routed experts out of the GGUF into a 4 KiB-aligned progressive bitplane container (`.v2.stmoe`) with **0.00% disk overhead**:
+Instead of thrashing OS `mmap` page cache on an 8 GB laptop, **StrataMoE** strips all `15.62 GiB` of routed experts (`138 / 138` tensors) into a 4 KiB-aligned progressive bitplane container (`.v2.stmoe`) with **0.00% disk overhead**:
 
 | Expert Tensor Format | Tensors | `Base` (`b=2`) | `+ P1` (`b=3`) | `+ P0` (`b=4`, Lossless) |
 |---|---:|---|---|---|
 | **`MSB-Q4_K`** (`gate/up/down`) | `116` | `2.5 bpw` (`10.48 dB` SNR) | `3.5 bpw` (`17.49 dB` SNR) | **`4.5 bpw` bit-exact `Q4_K`** (`err < 1e-4`) |
 | **`MSB-Q6_K`** (`down` layers) | `22` | `2.56 bpw` (`10.15 dB` SNR) | `4.56 bpw` (`22.70 dB` SNR) | **`6.56 bpw` bit-exact `Q6_K`** (`err < 1e-4`) |
 
-Combined with **Linux `io_uring` `READV` + `O_DIRECT`** (zero OS page-cache bloat), **`top_k`-normalized bitplane allocation** (calibrated specifically so `top-4` MoEs achieve full progressive savings!), **Dual-Pool Suffix-First `BitplaneCache`**, **zero-reread sparse-coalesced prefill**, and **`BitAudit` certified lossless rollback** (fully supported on GLM's MLA KV cache), GLM-4.7-Flash runs smoothly on 8 GB laptops without freezing the desktop.
+Combined with **direct OS-bypass storage I/O** (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS), **`top_k`-normalized bitplane allocation** (calibrated so `top-4` MoEs get full progressive savings), **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor**, **zero-reread sparse-coalesced prefill**, and **`BitAudit`**, GLM-4.7-Flash runs smoothly on 8 GB laptops without freezing the desktop.
 
 ---
 
@@ -91,35 +100,47 @@ Both files belong in the **same directory** (zero duplication — total size is 
 
 ---
 
-## Quick start
+## Supported systems & quick start
 
-### 1. Install StrataMoE (Linux x86_64 AVX2, builds patched `llama.cpp` in ~2 min)
+### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-```bash
-git clone https://github.com/asystemoffields/stratamoe.git
-cd stratamoe
-./install.sh
-```
+Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+
+- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
+- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
+- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
+- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
 ```bash
-stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE --dir ./models
+# macOS / Linux (inside the extracted release folder, or after ./install.sh)
+./stratamoe pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE --dir ./models
+```
+
+```powershell
+# Windows (PowerShell / Command Prompt inside the extracted release folder)
+.\stratamoe.bat pull Asystemoffields/GLM-4.7-Flash-30B-A3B-StrataMoE --dir .\models
 ```
 
 ### 3. Chat or serve locally (zero packing wait!)
 
 ```bash
-# OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve ./models/GLM-4.7-Flash-Q4_K_M.spine.gguf \
-  --preset adaptive --ctx 8192 --reserve 900 --temp 0.7 --top-p 0.95
+# Built-in Web Chat UI + OpenAI /v1/chat/completions + Anthropic /v1/messages at http://127.0.0.1:8080
+./stratamoe serve ./models/GLM-4.7-Flash-Q4_K_M.spine.gguf \
+  --preset adaptive --ctx 16384 --reserve 900 --temp 0.7 --top-p 0.95
 
-# Or margin-certified lossless BitAudit mode in CLI
-stratamoe run ./models/GLM-4.7-Flash-Q4_K_M.spine.gguf \
-  --preset bitaudit --ctx 8192 --reserve 900
+# Margin-certified lossless BitAudit mode in CLI
+./stratamoe run ./models/GLM-4.7-Flash-Q4_K_M.spine.gguf \
+  --preset bitaudit --ctx 16384 --reserve 900
 ```
 
-> **Tip for 16 GB+ laptops:** leave `--cache auto` — StrataMoE automatically expands Pool A + Pool B to cache >60% of the 64 experts per layer in RAM, pushing decode well past **`10–18+ tok/s`**!
+```powershell
+# Windows equivalent
+.\stratamoe.bat serve .\models\GLM-4.7-Flash-Q4_K_M.spine.gguf --preset adaptive --ctx 16384 --temp 0.7 --top-p 0.95
+```
+
+> **Tip for 16 GB+ laptops & 4–8 GB VRAM desktops:** leave `--cache auto` and `--ngl auto` — StrataMoE offloads the `1.44 GiB` Spine + KV to VRAM (if GPU-enabled / macOS Metal) and expands RAM cache to hold `>60%` of experts, pushing decode well past **`10–18+ tok/s`**.
 
 ---
 
@@ -133,7 +154,7 @@ stratamoe run ./models/GLM-4.7-Flash-Q4_K_M.spine.gguf \
 
 - **Spine tensors:** `706` (including dense Layer 0, exact bytes from `unsloth/GLM-4.7-Flash-GGUF`)
 - **Routed expert tensors:** `138` (`46 × [gate, up, down]`, `64` experts/layer, `116 × MSB-Q4_K` + `22 × MSB-Q6_K`, 100% 3-plane lossless)
-- **Verified against:** StrataMoE v3 (`llama.cpp` base `d2b107c`)
+- **Verified against:** StrataMoE v3+ (`llama.cpp` base `d2b107c`)
 
 ---
 

@@ -18,40 +18,54 @@ tags:
   - io-uring
   - conversational
   - code-generation
+  - windows
+  - macos
+  - apple-silicon
+  - local-llm
 language:
   - en
 ---
 
 # Gemma 4 26B-A4B-it · StrataMoE Zero-Duplication 3-Plane Bundle
 
-Run **Google DeepMind's 26B sparse MoE (`gemma-4-26B-A4B-it`, 128 experts, 3.8B active)** at **4.7–7.7 tok/s** on a plain **8 GB RAM laptop with no discrete GPU** — with **0 MiB of OS page-cache bloat**, **0% weight duplication**, and **100% bit-exact lossless `Q4_0` reconstruction**.
+Run **Google DeepMind's 26B sparse MoE (`gemma-4-26B-A4B-it`, 128 experts, 3.8B active, 256K context, Apache-2.0)** locally at **`6.05–7.66 tok/s` (`17.73 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **0 MiB OS page-cache bloat**, **0% disk duplication**, and **100% bit-exact lossless `Q4_0` reconstruction**.
 
-This repository ships the **zero-duplication StrataMoE v2/v3 pair** (`.spine.gguf` + `.v2.stmoe` with pre-baked `CLIQ0001` co-activation cliques): **14.46 GB total** — the exact same disk & download footprint as the upstream QAT `Q4_0` GGUF, with **zero local repacking wait**.
+This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` + `.v2.stmoe` with pre-baked `CLIQ0001` co-activation disk ordering): **`14.46 GB` total** — matching the upstream official Google QAT `Q4_0` GGUF footprint with **zero local repacking wait**.
 
+- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 - **Runtime & source code:** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
+- **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf) (official Google QAT `Q4_0`, Apache-2.0)
 
 ---
 
-## The model
+## Why choose this model?
 
-**Gemma 4 26B-A4B-it** is Google DeepMind's 26B Mixture-of-Experts model (**30 layers, 128 routed experts, top-8 active + parallel shared MLP**, 256K context window, 262K vocab). Normally, a `14.44 GB` GGUF cannot run smoothly on an 8 GB laptop: `mmap` thrashes Linux page cache, swaps out the desktop, and stalls around `1–2 tok/s` (or OOM-freezes the OS).
+If you want a **compact, dependable 26B all-rounder** for writing, analysis, Q&A, and coding on a constrained laptop — especially machines with tight 256 GB SSDs — Gemma 4 26B is the standout balance of footprint, speed, and reliability:
 
-> **Scope of this artifact:** text generation & coding stack in StrataMoE-patched `llama.cpp` (`CPU_STRATAMOE`). All non-expert weights are byte-exact copies from Google's official QAT `Q4_0` GGUF; all routed expert weights are stored in exact-lossless progressive 3-plane `MSB-Q4_0`.
+- **26B QAT quality in a `14.46 GB` footprint:** Built directly from Google's Quantization-Aware Trained (QAT) `Q4_0` weights (`25.2B` total / `3.8B` active). It delivers vastly cleaner prose, reasoning, and single-shot code generation than 3B–8B dense laptop models while keeping downloads and disk use compact.
+- **Native `BitAudit` certified lossless mode:** Because Gemma 4 uses standard rewindable attention, `--preset bitaudit` runs progressive bitplanes and transparently rolls back only low-margin uncertain tokens (`2.2–4.9%` on real code) to lossless 4-bit — giving **100% token-identical output to full `exact` `Q4_0` at `6.5–7.2 t/s`**.
+- **Exceptional long-context efficiency on 8 GB RAM:** `25` of Gemma 4's `30` layers use Sliding-Window Attention (`159 MiB` fixed O(1) at `q8_0` / `84 MiB` at `q4_0`) and only `5` layers hold global 2-head KV cache. On an 8 GB laptop, **`32K–64K` (`--kv-type q8_0`)** or **`128K–256K` (`--kv-type q4_0`)** fits cleanly in RAM *(never pass `--swa-full`)*.
+- **Fast on 8 GB, blazing on 16 GB+ or 4 GB VRAM:** Pre-baked `CLIQ0001` cliques cut NVMe disk runs `-42%`. On a **16 GB laptop**, an **8–16 GB Apple Silicon Mac**, or a **4 GB VRAM GPU hybrid** (`--ngl auto` puts the `1.48 GiB` Spine + KV cache in VRAM), almost the entire active expert working set stays in RAM for **`15–25+ tok/s`**.
+- **Apache-2.0 license:** Clean fit for commercial, internal business, and offline deployments.
+
+> **Comparing the collection:** Want even faster 35B agentic coding? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) (`21.2 GB`). Need an even smaller `10.4 GB` download for tight RAM/SSD multitasking? Try [DeepSeek-Coder-V2-Lite](https://huggingface.co/Asystemoffields/DeepSeek-Coder-V2-Lite-Instruct-StrataMoE) or [DeepSeek-V2-Lite-Chat](https://huggingface.co/Asystemoffields/DeepSeek-V2-Lite-Chat-StrataMoE).
 
 ---
 
-## Why this build (StrataMoE)
+## How StrataMoE runs it cleanly on 8 GB hardware
 
-Instead of keeping a 14.4 GB file in `mmap` or storing lossy duplicate lower-bit copies, **StrataMoE** decomposes every `Q4_0` expert weight nibble `[b3 b2 b1 b0]` into **3 progressive bitplanes** on 4 KiB-aligned NVMe blocks (**0.0% disk bloat**):
+Normally, a `14.44 GB` GGUF cannot run smoothly on an 8 GB laptop: OS `mmap` fills the page cache, pushes desktop apps to swap, and stalls around `1–2 tok/s` (or freezes the OS). StrataMoE keeps only the `1.48 GiB` Resident Spine in RAM (or VRAM) and decomposes every `Q4_0` expert weight nibble `[b3 b2 b1 b0]` into **3 lossless progressive bitplanes** on 4 KiB-aligned NVMe blocks (**0% disk duplication**):
 
 | Bitplane | Storage per Block | Cumulative Bits | Purpose |
 |---|---:|---:|---|
 | **`Base(2b)`** | 10 B (FP16 scale + `b3, b2`) | **2-bit** | Cached in Pool A; read first for cold/tail experts |
-| **`P1(1b)`** | 4 B (`b1`) | **3-bit** | Cached in Pool B; streamed on demand via `io_uring READV` |
+| **`P1(1b)`** | 4 B (`b1`) | **3-bit** | Cached in Pool B; streamed on demand via direct async I/O |
 | **`P0(1b)`** | 4 B (`b0`) | **4-bit (bit-exact `Q4_0`)** | Reconstructs the **100% lossless** original Q4_0 weight (`max_err < 1e-6`) |
 
-Combined with **Linux `io_uring` + `O_DIRECT`** (zero OS page-cache pollution), a **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor**, **`CLIQ0001` co-activation cliques** (co-locating co-firing experts on NVMe), and **`BitAudit`** (logit-margin verification with automatic full-precision rollback on ambiguous tokens), an 8 GB laptop streams cold experts straight from NVMe while keeping the desktop completely responsive.
+Combined with **direct OS-bypass storage I/O** (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS), a **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor**, **`CLIQ0001` co-activation cliques**, and **`BitAudit`**, the desktop stays completely responsive while streaming cold experts from NVMe.
+
+> **Scope of this artifact:** text generation & coding stack in StrataMoE-patched `llama.cpp` (`CPU_STRATAMOE`). All non-expert weights are byte-exact copies from Google's official QAT `Q4_0` GGUF; all routed expert weights are stored in exact-lossless progressive 3-plane `MSB-Q4_0`.
 
 ---
 
@@ -61,10 +75,10 @@ Measured on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t Zen
 
 | Mode / Workload | Prompt (`pp`) | Decode (`tg`) | NVMe Read/tok | Quality / Fidelity | Desktop RAM Safety |
 |---|---:|---:|---:|---|---|
-| **StrataMoE `adaptive`** (`llama-bench`, `tg64`) | **17.73 t/s** | **7.66 t/s** | `107.4 MiB` | 0 skipped experts (`2.5–3.0b` avg) | `0` OOM, `0 MiB` page-cache bloat |
-| **StrataMoE `bitaudit` + `ngram-simple` (`m=6`)** (coding) | — | **7.1–7.3 t/s** | — | **100% token-identical** to `exact` | `0 MiB` extra drafter RAM |
-| **StrataMoE `bitaudit`** (`M=1` coding) | — | **6.5 t/s** | `~115 MiB` | **Margin-certified lossless** (`2.2–4.9%` rollbacks) | `GovShrinks=0` |
-| **StrataMoE `exact`** (100% 4-bit lossless) | **17.7 t/s** | **~5.4 t/s** | — | **100% bit-exact** `Q4_0` | `0 MiB` page-cache bloat |
+| **StrataMoE `adaptive`** (`llama-bench`, `tg64`) | **17.73 t/s** | **7.66 t/s** | `107.4 MiB` | 0 skipped experts (`2.5–3.2b` avg) | `0` OOM, `0 MiB` swap Δ |
+| **StrataMoE `exact`** (`llama-bench`, `tg64`, 100% 4-bit) | **17.10 t/s** | **6.05 t/s** | `203.4 MiB` | **100% bit-exact** `Q4_0` | `0` OOM, `0 MiB` swap Δ |
+| **StrataMoE `bitaudit` + `ngram-simple` (`m=6`)** (refactoring) | `14.4–16.3 t/s` | **7.1–7.2 t/s** | `126.7 MiB` | **100% token-identical** to `exact` | `0 MiB` extra drafter RAM |
+| **StrataMoE `bitaudit`** (`M=1` coding) | **8.2 t/s** | **6.5 t/s** | `137.7 MiB` | **Margin-certified lossless** (`2.2–4.9%` rollbacks) | `GovShrinks=0` |
 | **Live Web Chat UI** (`stratamoe serve`, browser open, 2,311-tok coding gen) | — | **4.66–5.38 t/s** | — | Complete responsive live HTML editor in 1 shot | `Swap` flat, zero desktop lag |
 
 ---
@@ -80,35 +94,51 @@ Both files belong in the **same directory** (zero duplication — total size is 
 
 ---
 
-## Quick start
+## Supported systems & quick start
 
-### 1. Install StrataMoE (Linux x86_64 AVX2, builds patched `llama.cpp` in ~2 min)
+### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-```bash
-git clone https://github.com/asystemoffields/stratamoe.git
-cd stratamoe
-./install.sh
-```
+Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+
+- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
+- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
+- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
+- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
 ```bash
-stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir ./models
+# macOS / Linux (inside the extracted release folder, or after ./install.sh)
+./stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir ./models
 ```
 
-### 3. Chat in your browser or terminal (zero packing wait!)
+```powershell
+# Windows (PowerShell / Command Prompt inside the extracted release folder)
+.\stratamoe.bat pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir .\models
+```
+
+### 3. Chat in your browser, API, or terminal (zero packing wait!)
 
 ```bash
-# OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf \
-  --preset adaptive --ctx 4096 --reserve 900 --reasoning off --temp 0.6
+# Built-in Web Chat UI + OpenAI /v1/chat/completions + Anthropic /v1/messages at http://127.0.0.1:8080
+./stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf \
+  --preset adaptive --ctx 32768 --reserve 900 --reasoning off --temp 0.6
 
-# Or margin-certified lossless coding mode in CLI
-stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf \
-  --preset bitaudit --ctx 8192 --reserve 900
+# Long context (128K–256K cleanly on 8 GB RAM / 4 GB VRAM with q4_0 KV + auto Flash Attention)
+./stratamoe serve ./models/gemma-4-26B_q4_0-it.spine.gguf \
+  --preset bitaudit --ctx 131072 --kv-type q4_0 --reserve 900
+
+# Margin-certified lossless coding mode in CLI (100% token-identical to exact Q4_0)
+./stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf \
+  --preset bitaudit --ctx 32768 --reserve 900
 ```
 
-> **Tip for 16 GB+ laptops:** leave `--cache auto` — StrataMoE automatically expands Pool A + Pool B to cache nearly the entire active working set in RAM for `15–25+ tok/s`.
+```powershell
+# Windows equivalent
+.\stratamoe.bat serve .\models\gemma-4-26B_q4_0-it.spine.gguf --preset bitaudit --ctx 32768 --reasoning off --temp 0.6
+```
+
+> **Tip for 16 GB+ laptops & 4–8 GB VRAM desktops:** leave `--cache auto` and `--ngl auto` — StrataMoE offloads the `1.48 GiB` Spine + KV cache to VRAM (if built with GPU support / macOS Metal) and expands `BitplaneCache` across available system RAM for `15–25+ tok/s`.
 
 ---
 
@@ -123,7 +153,7 @@ stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf \
 - **Spine tensors:** `598` (exact bytes from `google/gemma-4-26B-A4B-it-qat-q4_0-gguf`)
 - **Routed expert tensors:** `60` (`30 × ffn_gate_up_exps.weight` + `30 × ffn_down_exps.weight`, `128` experts/layer, `MSB-Q4_0` 3-plane lossless)
 - **Bit-exact reconstruction error (`b=4` vs stock `Q4_0`):** `< 1e-6`
-- **Verified against:** StrataMoE v3 (`llama.cpp` base `d2b107c`)
+- **Verified against:** StrataMoE v3+ (`llama.cpp` base `d2b107c`)
 
 ---
 

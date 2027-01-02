@@ -18,6 +18,10 @@ tags:
   - lossless
   - 8gb-ram
   - io-uring
+  - windows
+  - macos
+  - apple-silicon
+  - local-llm
 language:
   - en
   - zh
@@ -25,23 +29,38 @@ language:
 
 # Qwen4-35B-A3B · StrataMoE v4 Zero-Duplication Bundle (NVMe PLE Offload + 3-Plane Experts)
 
-Run **Alibaba's flagship `Qwen4-35B-A3B` (`55.52B` total parameters including its `160M`-row Per-Layer Embedding table / `3B` active)** at **2.84–3.75 tok/s decode (`15.31 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **0 MiB OS page-cache bloat**, **0 MiB swap growth**, **0.00% weight duplication**, and **100% bit-exact lossless `Q4_K` + `IQ4_NL` reconstruction**.
+Run **Alibaba's flagship `Qwen4-35B-A3B` (`55.52B` total parameters including its `160M`-row Per-Layer Embedding table / `3B` active, Apache-2.0)** locally at **`2.84–3.75 tok/s` decode (`15.31 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **0 MiB OS page-cache bloat**, **0 MiB swap growth**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K` + `IQ4_NL` reconstruction**.
 
-This repository ships the **zero-duplication StrataMoE v4 pair** (`.spine.gguf` + `.v2.stmoe` in a single `< 50 GB` file): **`32.90 GB` total** — matching the upstream 3-shard `Q4_K_M` GGUF with **zero local repacking wait**.
+This repository ships the **zero-duplication StrataMoE v4 bundle** (`.spine.gguf` + `.v2.stmoe` in a single `< 50 GB` file): **`32.90 GB` total** — matching the upstream 3-shard `Q4_K_M` GGUF with **zero local repacking wait**.
 
+- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 - **Runtime & source code (StrataMoE v4):** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
+- **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`ggml-org/Qwen4-35B-A3B-GGUF`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (`Qwen4-35B-A3B-Q4_K_M-0000{1..3}-of-00003.gguf`, Apache-2.0) from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
 ---
 
-## Why Qwen4-35B-A3B couldn't fit on 8 GB RAM — and how StrataMoE v4 solves it
+## Why choose this model?
 
-Unlike Qwen3 MoEs (whose Resident Spine is `~1.5 GiB`), **`Qwen4-35B-A3B`** introduces a massive **`per_layer_token_embd.weight` PLE (Per-Layer Embedding / Engram) lookup table**: **`160,003,584 rows × 128 elements` (`10.73 GiB` in `IQ4_NL`)**. On stock runtimes (and earlier MoE offloaders that only offload routed FFN experts), that single lookup table bloats the "non-expert" Spine to **`13.75 GiB`**, making 8 GB laptops OOM immediately at model load.
+`Qwen4-35B-A3B` is Alibaba's next-generation hybrid MoE architecture — pairing a `35B` sparse expert backbone with a massive `160M`-row Per-Layer Embedding (PLE / Engram) lookup table (`55.52B` total parameters, `3.0B` active per token):
 
-**StrataMoE v4** offloads **both** routed experts **and** `per_layer_token_embd.weight` out of RAM into 4 KiB-aligned zones inside `.v2.stmoe`:
+- **Next-generation Qwen4 reasoning & coding without a 16+ GB RAM floor:** Because its `10.73 GiB` PLE lookup table sits outside the routed experts, stock runtimes and conventional MoE offloaders demand `13.75 GiB` just to boot the model — crashing 8 GB machines instantly. StrataMoE v4 offloads both routed experts *and* the PLE table to NVMe (`0.35 ms/tok` lookup overhead), bringing stock Alibaba Qwen4 to everyday 8 GB laptops with zero cloud API fees.
+- **Zero-wait single-pull deployment:** Upstream `Qwen4-35B-A3B` ships as a 3-shard split GGUF; this bundle merges and pre-packs everything into one `.spine.gguf` + `.v2.stmoe` pair at identical 1× disk size.
+- **Ready for local chat, APIs, and coding tools:** Serves a built-in Web Chat UI, OpenAI `/v1/chat/completions`, and Anthropic `/v1/messages` (`--agent`) out of the box, with native `<think>` reasoning and Apache-2.0 licensing for commercial or internal workloads.
+- **Scales cleanly on 16 GB+ laptops & 4–8 GB VRAM desktops:** On an 8 GB laptop, use `--ctx 2048` to `--ctx 4096` to leave headroom alongside the `3.03 GiB` Spine. On **16 GB+ RAM**, **Apple Silicon Macs**, or **4–8 GB VRAM GPU-hybrid desktops** (`--ngl auto` puts the `3.03 GiB` Spine + KV into VRAM), `--cache auto` expands expert caching dramatically and unlocks large context windows.
 
-1. **Resident Spine slashed `13.75 GiB → 3.03 GiB`:** Only attention/recurrent layers, norms, routers, shared experts, and token embeddings live in `CPU_REPACK` RAM (`761` tensors).
-2. **Zone 3 NVMe PLE/Engram Offload (`GGML_OP_GET_ROWS`):** All `10.73 GiB` of `per_layer_token_embd.weight` stays on NVMe and streams through a **bounded `64 MiB` 4-way set-associative `O_DIRECT` + `io_uring` 4 KiB page cache** (with exact 2-page boundary straddle reconstruction). Across 8,322 page lookups in `llama-bench`, total PLE NVMe wait is just **`103.5 ms` (`~0.35 ms/tok` during real decode = 0.1% of step time!)** — eliminating `10.73 GiB` of RAM at practically zero latency cost.
+> **Comparing the collection:** Want a Qwen4 coding-agent fine-tune with higher-bit `UD-Q4_K_XL` weights and built-in `MTP-3` acceleration (`+24.3%` faster coding)? Try [Kvark-Sparkle-2.2-35B-A3B](https://huggingface.co/Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE). Want `2×` higher speed and `32K–128K` context on 8 GB RAM? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE).
+
+---
+
+## How StrataMoE v4 runs `Qwen4-35B-A3B` in 8 GB RAM
+
+Unlike Qwen3 MoEs (whose Resident Spine is `~1.5 GiB`), **`Qwen4-35B-A3B`** introduces **`per_layer_token_embd.weight`** (`160,003,584 rows × 128 elements`, `10.73 GiB` in `IQ4_NL`). On stock runtimes, that single lookup table bloats the "non-expert" Spine to **`13.75 GiB`**, making 8 GB laptops OOM immediately at model load.
+
+**StrataMoE v4** offloads **both** routed experts **and** `per_layer_token_embd.weight` out of RAM into 4 KiB-aligned zones inside `.v2.stmoe` using direct OS-bypass storage I/O (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS):
+
+1. **Resident Spine slashed `13.75 GiB → 3.03 GiB`:** Only attention/recurrent layers, norms, routers, shared experts, and token embeddings live in RAM (`761` tensors) — or in VRAM in GPU-hybrid mode.
+2. **Zone 3 NVMe PLE/Engram Offload (`GGML_OP_GET_ROWS`):** All `10.73 GiB` of `per_layer_token_embd.weight` stays on NVMe and streams through a **bounded `64 MiB` 4-way set-associative direct 4 KiB page cache** (with exact 2-page boundary straddle reconstruction). Across 8,322 page lookups in `llama-bench`, total PLE NVMe wait is just **`103.5 ms` (`~0.35 ms/tok` during real decode = ~0.1% of step time)** — eliminating `10.73 GiB` of RAM at virtually zero latency cost.
 3. **100% Native 3-Plane Lossless Experts (`120 / 120` tensors):** Every routed expert tensor across all 40 MoE layers (`256` experts/layer, `top-8`, `16.88 GiB`) slices losslessly into progressive `MSB-Q4_K` bitplanes (`Base 2.5 bpw | P1 +1.0 bpw | P0 +1.0 bpw`).
 
 ---
@@ -63,7 +82,7 @@ Measured live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12
 - **Coding prompt (`adaptive`, 128 toks):** **`5.8 t/s` prefill | `3.3 t/s` decode** — coherent `<think>` reasoning + clean Python binary tree code; PLE I/O **`47.2 ms` across 135 tokens (`0.35 ms/tok`)**, `13.0%` PLE page hit rate, `GovShrinks=0`, **`0 MiB` swap growth**.
 - **Factual prompt (`exact`, 100% lossless):** **`5.6 t/s` prefill | `2.6 t/s` decode** — coherent `<think>` + exact answer; PLE I/O **`45.9 ms` across 71 tokens**, `GovShrinks=0`, **`0 MiB` swap growth**.
 
-> **RAM tip for 8 GB laptops:** Because the Resident Spine is `3.03 GiB`, close heavy browser tabs before launching or use `--ctx 2048` / `--ctx 4096` with `--reserve 900` so the hot expert cache and `64 MiB` PLE cache have comfortable headroom. On 16 GB+ laptops, StrataMoE automatically expands the hot expert cache (`--cache auto`) and scales even faster.
+> **RAM tip for 8 GB laptops:** Because the Resident Spine is `3.03 GiB`, close heavy browser tabs before launching or use `--ctx 2048` / `--ctx 4096` with `--reserve 900` so the hot expert cache and `64 MiB` PLE cache have comfortable headroom. On 16 GB+ laptops or 4–8 GB VRAM desktops (`--ngl auto`), StrataMoE automatically expands the hot expert cache (`--cache auto`) and scales even faster.
 
 ---
 
@@ -74,36 +93,48 @@ Both files belong in the **same directory** (zero duplication — `32.90 GB` tot
 1. **`Qwen4-35B-A3B-Q4_K_M.spine.gguf`** (`3.034 GiB` / `3.258 GB`) — Merged GGUF v3 header, tokenizer, embeddings, hybrid recurrent/attention layers, norms, routers, and shared experts (`761` tensors), tagged `stratamoe.spine_only = true`.
 2. **`Qwen4-35B-A3B-Q4_K_M.v2.stmoe`** (`27.604 GiB` / `29.640 GB`) — All `40 × 256` routed experts (`120 × MSB-Q4_K`, `16.88 GiB`) in Zone 1 + verbatim 4 KiB-aligned `per_layer_token_embd.weight` (`160,003,584 × 128` `IQ4_NL`, `10.73 GiB`) in Zone 3.
 
-> **Requires StrataMoE v4+:** Because both routed experts and `per_layer_token_embd.weight` live in `.v2.stmoe`, run `.spine.gguf` via **StrataMoE v4+** (standard `llama.cpp` without `CPU_STRATAMOE` cannot load `.spine.gguf`).
+> **Requires StrataMoE v0.4.0+ (v4 PLE engine):** Because both routed experts and `per_layer_token_embd.weight` live in `.v2.stmoe`, run `.spine.gguf` via **StrataMoE v0.4.0+** (standard `llama.cpp` without `CPU_STRATAMOE` cannot load `.spine.gguf`).
 
 ---
 
-## Quick start
+## Supported systems & quick start
 
-### 1. Install StrataMoE v4 (Linux x86_64 AVX2, builds patched `llama.cpp` in ~2 min)
+### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-```bash
-git clone https://github.com/asystemoffields/stratamoe.git
-cd stratamoe
-./install.sh
-```
+Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+
+- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
+- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
+- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
+- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
 ```bash
-stratamoe pull Asystemoffields/Qwen4-35B-A3B-StrataMoE --dir ./models
+# macOS / Linux (inside the extracted release folder, or after ./install.sh)
+./stratamoe pull Asystemoffields/Qwen4-35B-A3B-StrataMoE --dir ./models
+```
+
+```powershell
+# Windows (PowerShell / Command Prompt inside the extracted release folder)
+.\stratamoe.bat pull Asystemoffields/Qwen4-35B-A3B-StrataMoE --dir .\models
 ```
 
 ### 3. Run or serve locally (zero packing wait!)
 
 ```bash
-# OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve ./models/Qwen4-35B-A3B-Q4_K_M.spine.gguf \
+# Built-in Web Chat UI + OpenAI /v1/chat/completions + Anthropic /v1/messages at http://127.0.0.1:8080
+./stratamoe serve ./models/Qwen4-35B-A3B-Q4_K_M.spine.gguf \
   --preset adaptive --ctx 4096 --reserve 900
 
-# Interactive terminal chat (100% lossless exact mode)
-stratamoe run ./models/Qwen4-35B-A3B-Q4_K_M.spine.gguf \
+# Interactive terminal chat (100% lossless exact mode, or add --spec ngram for faster code edits)
+./stratamoe run ./models/Qwen4-35B-A3B-Q4_K_M.spine.gguf \
   --preset exact --ctx 4096 --reserve 900
+```
+
+```powershell
+# Windows equivalent
+.\stratamoe.bat serve .\models\Qwen4-35B-A3B-Q4_K_M.spine.gguf --preset adaptive --ctx 4096
 ```
 
 ---

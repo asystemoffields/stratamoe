@@ -19,41 +19,51 @@ tags:
   - 8gb-ram
   - 80b
   - io-uring
+  - windows
+  - macos
+  - apple-silicon
+  - local-llm
 language:
   - en
 ---
 
 # Qwen3-Coder-Next 80B-A3B · StrataMoE Zero-Duplication 3-Plane Bundle
 
-Run **Alibaba's 80B frontier coding MoE (`Qwen/Qwen3-Coder-Next`, 79.67B total / 3B active, 512 experts/layer, 256K context)** at **3.0–4.4 tok/s decode (`8.96 tok/s` prefill)** on a plain **8 GB RAM laptop with no discrete GPU** — with **0 MiB of OS page-cache bloat**, **0.00% weight duplication** (`+65 KB` across `48.53 GB`!), and **100% bit-exact lossless `Q4_K` / `Q6_K` reconstruction**.
+Run **Alibaba's 80B frontier coding MoE (`Qwen/Qwen3-Coder-Next`, `79.67B` total / `3B` active, 512 experts/layer, 256K context, Apache-2.0)** locally at **`2.96–4.40 tok/s` decode (`8.96 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **`~3 GiB` RAM still free for your OS**, **0 MiB page-cache bloat**, **0.00% disk duplication** (`+65 KB` across `48.53 GB`), and **100% bit-exact lossless `Q4_K`/`Q6_K` reconstruction**.
 
-This repository ships the **zero-duplication StrataMoE v3 pair** (`.spine.gguf` + `.v2.stmoe` in a single `< 50 GB` file): **48.53 GB total** — byte-for-byte the exact same disk & download footprint as the upstream `Q4_K_M` GGUF, with **zero local repacking wait**.
+This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` + `.v2.stmoe` in a single `< 50 GB` file): **`48.53 GB` total** — matching the upstream `Q4_K_M` GGUF footprint with **zero local repacking wait**.
 
+- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
 - **Runtime & source code:** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
+- **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`unsloth/Qwen3-Coder-Next-GGUF`](https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF) (`Qwen3-Coder-Next-Q4_K_M.gguf`, Apache-2.0) from [`Qwen/Qwen3-Coder-Next`](https://huggingface.co/Qwen/Qwen3-Coder-Next)
 
 ---
 
-## The model
+## Why choose this model?
 
-**Qwen3-Coder-Next** is Alibaba's open-weight 80B agentic coding model (**79.67B total / 3B active parameters**, **48 layers**, **512 routed experts per layer with top-10 active + 1 shared expert**, **262,144 native context**, non-thinking direct-code output). Its hybrid architecture (`12 × [3 × Gated DeltaNet → MoE + 1 × Gated Attention (2 KV heads) → MoE]`) makes it uniquely suited for constrained RAM:
+When **code quality, architectural reasoning, and multi-file refactoring depth** matter more than maximum token speed — and you want an 80B-class coding model running completely privately without renting cloud GPUs:
 
-- **Tiny Resident Spine (`1.60 GiB`):** Embeddings, norms, routers, shared experts, Gated DeltaNet, and Gated Attention all stay permanently resident in `CPU_REPACK` RAM with **`~3 GiB` still free for the OS** on an 8 GB laptop.
-- **Tiny per-expert footprint (`1.82 MiB` full / `0.945 MiB` Base):** 36 of 48 layers use O(1) constant-memory linear Gated DeltaNet state, and only 12 layers hold 2-head Gated Attention KV cache.
-- **100% native 3-plane lossless coverage:** Every single routed expert tensor (`120 × Q4_K` + `24 × Q6_K` = `144 / 144` tensors) slices cleanly into exact-lossless progressive 3-plane bitplanes (`MSB-Q4_K` + `MSB-Q6_K`).
+- **True 80B coding capacity on consumer hardware:** `Qwen3-Coder-Next` packs `79.67B` parameters across `48` layers (`512` routed experts/layer, `top-10` active + shared expert) with direct, non-thinking code output — no waiting through long verbose reasoning blocks before code starts streaming.
+- **Surprisingly tiny `1.60 GiB` Resident Spine:** `36` of its `48` layers use constant-memory O(1) Gated DeltaNet state and only `12` layers hold 2-head Gated Attention KV cache. That leaves **`~3 GiB` free for your OS** on an 8 GB laptop and lets you push **`32K–64K+` context** with `--kv-type q4_0` for multi-file coding sessions.
+- **Built for local agentic coding:** Drop straight into **`stratamoe serve --agent`** (OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` for **Claude Code**), **`stratamoe code`** (built-in terminal coding agent), or IDE extensions like Continue and Cline. Add `--spec ngram` (`0 MiB` extra RAM) to accelerate code edits and refactoring.
+- **Massive scaling on 16–32 GB laptops & 4–8 GB VRAM desktops:** On 8 GB RAM it already achieves a `68.8%` Base cache hit rate from just `5.3%` of experts cached (`4.40 t/s`). Give it **16–32 GB RAM** or a **4–8 GB VRAM GPU** (`--ngl auto` moves the `1.60 GiB` Spine + KV to VRAM) and `--cache auto` expands into free RAM to cache `25–60%` of experts, pushing decode to **`8–15+ tok/s`** on an 80B model.
+- **Apache-2.0 license:** Clean for commercial and proprietary codebases — zero telemetry, zero external API calls.
+
+> **Comparing the collection:** Need `2×` faster interactive decode or a smaller `21.2 GB` download? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) (`8.51 t/s` on 8 GB). Want a next-gen Qwen4 agent fine-tune with built-in `MTP-3`? Try [Kvark-Sparkle-2.2-35B](https://huggingface.co/Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE).
 
 ---
 
-## Why this build (StrataMoE v3)
+## How StrataMoE runs an 80B model in 8 GB RAM
 
-Standard `llama.cpp` `mmap` cannot run a `48.53 GB` GGUF on an 8 GB laptop without thrashing kernel page cache and locking up the OS. **StrataMoE v3** strips all `43.59 GiB` of routed experts out of the GGUF into a 4 KiB-aligned progressive bitplane container (`.v2.stmoe`) with **0.00% storage overhead**:
+Standard `llama.cpp` `mmap` cannot run a `48.53 GB` GGUF on an 8 GB laptop without thrashing kernel page cache and locking up the OS. **StrataMoE** strips all `43.59 GiB` of routed experts (`144 / 144` tensors) into a 4 KiB-aligned progressive bitplane container (`.v2.stmoe`) with **0.00% storage overhead**:
 
 | Expert Tensor Format | Tensors | `Base` (`b=2`) | `+ P1` (`b=3`) | `+ P0` (`b=4`, Lossless) |
 |---|---:|---|---|---|
 | **`MSB-Q4_K`** (`gate/up/down`) | `120` | `2.5 bpw` (`10.48 dB` SNR) | `3.5 bpw` (`17.49 dB` SNR) | **`4.5 bpw` bit-exact `Q4_K`** (`err < 1e-4`) |
 | **`MSB-Q6_K`** (`down` layers) | `24` | `2.56 bpw` (`10.15 dB` SNR) | `4.56 bpw` (`22.70 dB` SNR) | **`6.56 bpw` bit-exact `Q6_K`** (`err < 1e-4`) |
 
-At runtime, **Linux `io_uring` `READV` + `O_DIRECT`** bypasses the OS page cache entirely, a **Dual-Pool Suffix-First `BitplaneCache`** exploits extreme MoE power-law skew (caching just **`5.3%`** of the 24,576 experts delivers **`68.8%` Base hit rate**!), and **zero-reread sparse-coalesced Path B prefill** reads only active experts once per prompt.
+At runtime, **direct OS-bypass storage I/O** (`io_uring`+`O_DIRECT` on Linux, Win32 IOCP+`FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS) keeps the OS page cache untouched, a **Dual-Pool Suffix-First `BitplaneCache`** exploits MoE power-law skew (`5.3%` cached → `68.8%` Base hit rate), **zero-reread sparse-coalesced prefill** reads active experts once per prompt, and the **Elastic OS Memory Governor** yields RAM immediately under desktop pressure.
 
 ---
 
@@ -95,35 +105,48 @@ Both files belong in the **same directory** (zero duplication — total size is 
 
 ---
 
-## Quick start
+## Supported systems & quick start
 
-### 1. Install StrataMoE (Linux x86_64 AVX2, builds patched `llama.cpp` in ~2 min)
+### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-```bash
-git clone https://github.com/asystemoffields/stratamoe.git
-cd stratamoe
-./install.sh
-```
+Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+
+- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
+- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
+- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
+- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
 ```bash
-stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE --dir ./models
+# macOS / Linux (inside the extracted release folder, or after ./install.sh)
+./stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE --dir ./models
+```
+
+```powershell
+# Windows (PowerShell / Command Prompt inside the extracted release folder)
+.\stratamoe.bat pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE --dir .\models
 ```
 
 ### 3. Run or serve an 80B coding agent locally (zero packing wait!)
 
 ```bash
-# OpenAI-compatible API + built-in Web Chat UI at http://127.0.0.1:8080
-stratamoe serve ./models/Qwen3-Coder-Next-Q4_K_M.spine.gguf \
-  --preset adaptive --ctx 8192 --reserve 900 --temp 0.6 --top-p 0.95
+# Built-in Web Chat UI + OpenAI /v1/chat/completions + Anthropic /v1/messages at http://127.0.0.1:8080
+./stratamoe serve ./models/Qwen3-Coder-Next-Q4_K_M.spine.gguf \
+  --preset adaptive --agent --ctx 32768 --kv-type q4_0 --reserve 900 --temp 0.6 --top-p 0.95
 
-# Or 100% bit-exact lossless Q4_K/Q6_K in CLI
-stratamoe run ./models/Qwen3-Coder-Next-Q4_K_M.spine.gguf \
-  --preset exact --ctx 8192 --reserve 900
+# Launch StrataCode (built-in Claude-Code-style terminal coding agent) against the running server:
+./stratamoe code --workspace /path/to/your/repo
+
+# Or 100% bit-exact lossless Q4_K/Q6_K in CLI (+ zero-RAM --spec ngram for faster code edits)
+./stratamoe run ./models/Qwen3-Coder-Next-Q4_K_M.spine.gguf \
+  --preset exact --spec ngram --ctx 16384 --reserve 900
 ```
 
-> **Tip for 16 GB–32 GB laptops:** leave `--cache auto` — Pool A + Pool B automatically expand into your available RAM to cache 25–60% of the 512 experts, pushing decode well past **`8–15+ tok/s`** on an 80B model!
+```powershell
+# Windows equivalent
+.\stratamoe.bat serve .\models\Qwen3-Coder-Next-Q4_K_M.spine.gguf --preset adaptive --agent --ctx 32768 --kv-type q4_0
+```
 
 ---
 
@@ -137,7 +160,7 @@ stratamoe run ./models/Qwen3-Coder-Next-Q4_K_M.spine.gguf \
 
 - **Spine tensors:** `699` (exact bytes from `unsloth/Qwen3-Coder-Next-GGUF`)
 - **Routed expert tensors:** `144` (`48 × [gate, up, down]`, `512` experts/layer, `120 × MSB-Q4_K` + `24 × MSB-Q6_K`, 100% 3-plane lossless)
-- **Verified against:** StrataMoE v3 (`llama.cpp` base `d2b107c`)
+- **Verified against:** StrataMoE v3+ (`llama.cpp` base `d2b107c`)
 
 ---
 
