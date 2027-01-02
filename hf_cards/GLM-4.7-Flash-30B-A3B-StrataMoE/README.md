@@ -31,11 +31,11 @@ language:
 
 # GLM-4.7-Flash 30B-A3B · StrataMoE Zero-Duplication 3-Plane Bundle
 
-Run **Zhipu's MIT-licensed 30B-A3B reasoning & coding MoE (`zai-org/GLM-4.7-Flash`, `29.94B` total / `3B` active, `91.6` AIME 25 / `59.2` SWE-bench Verified, 131K context)** locally at **`3.0–3.3 tok/s` decode (`11.84 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **`>2.5 GiB` RAM still free for your OS**, **0 MiB page-cache bloat**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K`/`Q6_K` reconstruction**.
+Run **Zhipu's MIT-licensed 30B-A3B reasoning & coding MoE (`zai-org/GLM-4.7-Flash`, `29.94B` total / `3B` active, `91.6` AIME 25 / `59.2` SWE-bench Verified, 131K context)** locally at **`3.0–3.3 tok/s` decode (`11.84 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — with pre-built bundles for **Windows 10/11 (Vulkan GPU, AVX2, & Celeron/Pentium compat)**, **macOS Apple Silicon (embedded Metal + NEON)**, and **Linux (Vulkan GPU, `x86_64`, & `ARM64`)**, **`>2.5 GiB` RAM still free for your OS**, **0 MiB page-cache bloat**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K`/`Q6_K` reconstruction**.
 
 This repository ships the **zero-duplication StrataMoE bundle** (`.spine.gguf` + `.v2.stmoe`): **`18.31 GB` total** — byte-for-byte the exact same disk & download footprint as the upstream `Q4_K_M` GGUF, with **zero local repacking wait**.
 
-- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
+- **Pre-built releases (`v0.5.0`, no compiler needed — incl. Vulkan GPU & Metal):** [github.com/asystemoffields/stratamoe/releases/tag/v0.5.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)
 - **Runtime & source code:** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
 - **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`unsloth/GLM-4.7-Flash-GGUF`](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) (`GLM-4.7-Flash-Q4_K_M.gguf`, MIT) from [`zai-org/GLM-4.7-Flash`](https://huggingface.co/zai-org/GLM-4.7-Flash)
@@ -51,7 +51,7 @@ If you want a **MIT-licensed 30B reasoning, math, coding, and tool-use MoE** wit
 - **Full native `BitAudit` lossless rollback:** Because MLA uses standard rewindable KV cache, `--preset bitaudit` verifies logit margins dynamically and rolls back uncertain tokens to lossless 4-bit/6-bit automatically.
 - **Big jump on 16 GB+ laptops & 4–8 GB VRAM desktops:** Because GLM-4.7-Flash has only `64` experts per layer (`15.62 GiB` total), a **16 GB laptop**, **Apple Silicon Mac**, or **4–8 GB VRAM GPU hybrid** (`--ngl auto` offloads the `1.44 GiB` Spine + KV to VRAM) caches **`>60%` of all experts in RAM** automatically (`--cache auto`), pushing decode well past **`10–18+ tok/s`**.
 
-> **Comparing the collection:** Prioritize raw 8 GB decode speed (`7.7–8.5 t/s`) over MIT licensing / GLM's reasoning style? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) or [Gemma 4 26B](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE).
+> **Comparing the collection:** Prioritize raw 8 GB decode speed (`7.7–8.75 t/s`) over MIT licensing / GLM's reasoning style? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE) or [Gemma 4 26B](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE).
 
 ---
 
@@ -104,12 +104,14 @@ Both files belong in the **same directory** (zero duplication — total size is 
 
 ### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+Download the matching bundle from **[GitHub Release `v0.5.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)** (no compiler, CUDA Toolkit, or VC++ Redistributable required — only Python 3.9+ for the CLI wrapper):
 
-- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
-- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
-- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
-- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
+- **Windows 10/11 + GPU (NVIDIA / AMD / Intel):** `stratamoe-windows-x64-vulkan.zip` *(3-tier Vulkan GPU Spine + AVX2 experts out of the box with `--ngl auto`)*
+- **Windows 10/11 (CPU):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2/BMI2)*
+- **macOS 13.3+ Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(embedded Apple Metal GPU Spine + vectorized NEON experts out of the box)*
+- **Linux x64 + GPU (NVIDIA / AMD RADV / Intel):** `stratamoe-linux-x64-vulkan.tar.gz` *(3-tier Vulkan GPU Spine + AVX2 experts, `GLIBC <= 2.35`)*
+- **Linux (CPU `x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz` *(`GLIBC <= 2.35`, vectorized NEON on ARM64)*
+- **Prefer native CUDA or ROCm?** Clone the repo and run `./install.sh --cuda` / `--rocm` (Linux) or `.\install.ps1 -Cuda` (Windows).
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
@@ -140,7 +142,7 @@ Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](http
 .\stratamoe.bat serve .\models\GLM-4.7-Flash-Q4_K_M.spine.gguf --preset adaptive --ctx 16384 --temp 0.7 --top-p 0.95
 ```
 
-> **Tip for 16 GB+ laptops & 4–8 GB VRAM desktops:** leave `--cache auto` and `--ngl auto` — StrataMoE offloads the `1.44 GiB` Spine + KV to VRAM (if GPU-enabled / macOS Metal) and expands RAM cache to hold `>60%` of experts, pushing decode well past **`10–18+ tok/s`**.
+> **Tip for 16 GB+ laptops & 4–8 GB VRAM desktops:** leave `--cache auto` and `--ngl auto` — StrataMoE offloads the `1.44 GiB` Spine + KV to VRAM (on pre-built Vulkan GPU / macOS Metal / CUDA builds) and expands RAM cache to hold `>60%` of experts, pushing decode well past **`10–18+ tok/s`**.
 
 ---
 

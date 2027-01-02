@@ -2,10 +2,10 @@
 
 **Run 16B–80B+ Mixture-of-Experts LLMs locally on 8–16 GB Windows, macOS, and Linux machines — without `mmap` swap thrashing, disk duplication, or needing a 24+ GB GPU.**
 
-[![Latest Release v0.4.0](https://img.shields.io/github/v/release/asystemoffields/stratamoe?label=Pre-Built%20Releases)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
+[![Latest Release v0.5.0](https://img.shields.io/github/v/release/asystemoffields/stratamoe?label=Pre-Built%20Releases)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)
 [![Hugging Face Collection](https://img.shields.io/badge/Hugging%20Face-StrataMoE%20Collection%20(8%20Models)-ffd21e)](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 
-Measured live on an **8 GB RAM consumer laptop with no dGPU** (AMD Ryzen 5 7530U, `7.03 GiB` usable RAM, PCIe Gen3 NVMe): up to **`8.51 tok/s`** (`Qwen3.6-35B`), **`7.66 tok/s`** (`Gemma 4 26B`), **`4.70 tok/s`** (`Kvark-Sparkle-2.2 56.4B` w/ NVMe PLE + built-in `MTP-3`), **`4.40 tok/s`** (`Qwen3-Coder-Next 80B`), and **`3.75 tok/s`** (`Qwen4-35B 55.5B`) — with **`0 MiB` swap growth**, **0% disk duplication**, and **lossless weight reconstruction**.
+Measured live on an **8 GB RAM consumer laptop with no dGPU** (AMD Ryzen 5 7530U, `7.03 GiB` usable RAM, PCIe Gen3 NVMe): up to **`8.75 tok/s`** (`Qwen3.6-35B` `adaptive`, **`6.59 tok/s`** 100% `exact`, **`21.51 tok/s`** Vulkan iGPU prefill), **`7.66 tok/s`** (`Gemma 4 26B`), **`4.70 tok/s`** (`Kvark-Sparkle-2.2 56.4B` w/ NVMe PLE + built-in `MTP-3`), **`4.40 tok/s`** (`Qwen3-Coder-Next 80B`), and **`3.75 tok/s`** (`Qwen4-35B 55.5B`) — with **`0 MiB` swap growth**, **0% disk duplication**, and **lossless weight reconstruction**.
 
 ---
 
@@ -20,23 +20,25 @@ StrataMoE is a drop-in **`CPU_STRATAMOE` `ggml-cpu` backend** for [`llama.cpp`](
 - **Unlocks PLE/Engram architectures on 8 GB RAM:** Offloads giant `per_layer_token_embd.weight` tables (`10.73 GiB` on `Qwen4-35B` / `Kvark-Sparkle-2.2`, `194.9 GiB` on `DeepSeek-V4.1`) to NVMe behind a bounded `64 MiB` direct page cache (`~0.3 ms/tok` overhead).
 - **Scales cleanly with better hardware:** Starts smoothly on an 8 GB laptop with no dGPU; automatically expands its hot-expert RAM cache on 16–32 GB machines (`10–25+ tok/s`); and puts the Spine + KV cache onto any **4–8 GB VRAM GPU** (Apple Metal, CUDA, Vulkan, ROCm) in 3-tier hybrid mode while freeing system RAM for experts.
 - **Works with the tools you already use:** Built-in **Web Chat UI**, **OpenAI `/v1/chat/completions`**, **Anthropic `/v1/messages`** (point **Claude Code** directly at localhost), **`stratamoe code`** (built-in terminal coding agent), and `--kv-type q4_0` long context (32K–256K).
-- **Pre-built releases — no compiler required:** Grab a `10–13 MiB` binary bundle from **[GitHub Releases (`v0.4.0`)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)**, pull a pre-packed model, and run.
+- **Pre-built releases — including Vulkan GPU & Apple Metal (no compiler required):** Grab a standalone binary bundle from **[GitHub Releases (`v0.5.0`)](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)** (zero VC++ redistributables on Windows, `GLIBC <= 2.35` on Linux, `macOS 13.3+` embedded Metal), pull a pre-packed model, and run.
 
 ---
 
-## Supported Systems & Pre-Built Releases (`v0.4.0`)
+## Supported Systems & Pre-Built Releases (`v0.5.0`)
 
-Pre-built, CI-tested bundles (no C++ compiler, Visual Studio, or `sudo` required — only Python 3 for the `stratamoe` CLI wrapper) are available on the **[`v0.4.0` Releases page](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)**:
+Pre-built, CI-verified bundles (no C++ compiler, Visual Studio, CUDA Toolkit, VC++ Redistributable, or `sudo` required — only Python 3.9+ for the `stratamoe` CLI wrapper) are on the **[`v0.5.0` Releases page](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)**:
 
-| Platform | Pre-Built Archive (`v0.4.0`) | Direct Storage Engine | CPU / GPU Compute | Target Hardware |
+| Platform | Pre-Built Archive (`v0.5.0`) | Direct Storage Engine | CPU / GPU Compute | Target Hardware |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `stratamoe-windows-x64-avx2.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | AVX2/FMA (optional CUDA/Vulkan via `install.ps1`) | Standard Intel/AMD Windows laptops & desktops |
-| **Windows 10/11 (No-AVX2 Compat)** | `stratamoe-windows-x64-compat.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | SSE4.2 / scalar (no AVX2 required) | Budget Celeron, Pentium, Atom, and older x64 PCs |
-| **macOS Apple Silicon (`M1`–`M4`)** | `stratamoe-macos-arm64-metal.tar.gz` | `fcntl(F_NOCACHE)` + parallel `pread` pool | **Apple Metal Spine + ARM64 NEON (`SDOT`)** | 8 GB / 16 GB MacBook Air, MacBook Pro, Mac mini |
-| **Linux (`x86_64`)** | `stratamoe-linux-x64-avx2.tar.gz` | Native `io_uring` + `O_DIRECT` (auto-fallback for Docker/WSL2/old kernels) | AVX2/FMA (optional CUDA/Vulkan/ROCm via `install.sh`) | Linux laptops, desktops, WSL2, headless boxes |
-| **Linux (`ARM64`)** | `stratamoe-linux-arm64.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `pread` fallback) | ARM64 NEON (`SDOT`) | ARM64 SBCs, Linux on Apple Silicon, ARM boxes |
+| **Windows 10/11 + GPU (Vulkan)** | `stratamoe-windows-x64-vulkan.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | **3-Tier Vulkan GPU Spine + AVX2 Experts** (static `/MT`, zero DLLs) | **NVIDIA, AMD Radeon, & Intel Arc/iGPU** Windows PCs (zero CUDA Toolkit!) |
+| **Windows 10/11 (CPU AVX2)** | `stratamoe-windows-x64-avx2.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | AVX2/FMA (static `/MT`, zero VC++/OpenMP DLLs) | Standard Intel/AMD Windows laptops & desktops |
+| **Windows 10/11 (No-AVX2 Compat)** | `stratamoe-windows-x64-compat.zip` | Win32 IOCP + `FILE_FLAG_NO_BUFFERING` | SSE4.2 / scalar (`AVX=OFF`, `BMI2=OFF`, static `/MT`) | Budget Celeron, Pentium, Atom, and pre-2013 x64 PCs |
+| **macOS 13.3+ Apple Silicon (`M1`–`M4`)** | `stratamoe-macos-arm64-metal.tar.gz` | `fcntl(F_NOCACHE)` + QD=8 `preadv` pool | **Embedded Apple Metal Spine + Vectorized NEON (`SDOT`)** | 8 GB / 16 GB+ MacBook Air, MacBook Pro, Mac mini |
+| **Linux x64 + GPU (Vulkan)** | `stratamoe-linux-x64-vulkan.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `preadv` fallback) | **3-Tier Vulkan GPU Spine + AVX2 Experts** (`GLIBC <= 2.35`, `$ORIGIN`) | **NVIDIA, AMD RADV (incl. Ryzen iGPU / Steam Deck), & Intel** Linux boxes |
+| **Linux x64 (CPU AVX2)** | `stratamoe-linux-x64-avx2.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `preadv` fallback) | AVX2/FMA (`GLIBC <= 2.35`, `$ORIGIN`, zero `libgomp`) | Ubuntu 22.04+, Debian 12+, Arch, Fedora, WSL2, SteamOS |
+| **Linux ARM64 (NEON)** | `stratamoe-linux-arm64.tar.gz` | Native `io_uring` + `O_DIRECT` (auto `preadv` fallback) | **Vectorized ARM64 NEON (`SDOT`)** (`GLIBC <= 2.35`, `$ORIGIN`) | Raspberry Pi 5, ARM SBCs, Linux on Apple Silicon, ARM servers |
 
-> **Have a 4–8 GB discrete GPU on Windows or Linux?** Build from source with `./install.sh --cuda` / `--vulkan` / `--rocm` (Linux) or `.\install.ps1 -Cuda` / `-Vulkan` (Windows) to enable automatic **3-Tier VRAM + RAM + NVMe Hybrid** mode. On **macOS Apple Silicon**, Metal GPU Spine offloading is already built into `stratamoe-macos-arm64-metal.tar.gz`.
+> **Have a GPU on Windows or Linux?** Start with **`stratamoe-windows-x64-vulkan.zip`** or **`stratamoe-linux-x64-vulkan.tar.gz`** — works out of the box on NVIDIA, AMD, and Intel GPUs with `--ngl auto` and zero SDK install. Prefer native CUDA or ROCm? Build from source with `./install.sh --cuda` / `--rocm` (Linux) or `.\install.ps1 -Cuda` (Windows). On **macOS Apple Silicon**, embedded Metal GPU offloading is already included in `stratamoe-macos-arm64-metal.tar.gz`.
 
 ---
 
@@ -46,7 +48,7 @@ Every model below is pre-packed as a 1×-size `.spine.gguf` + `.v2.stmoe` pair (
 
 | Model | Params (Active) | License | Bundle Size (Spine + Pack) | Live 8 GB Laptop Speed (`pp128` / `tg64`) | Best For & Realistic 8 GB Context | One-Command Pull |
 |---|---:|---|---:|---|---|---|
-| **[Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE)** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`) | **`18.94` / `8.51 t/s`** (`5.97` exact, `82.6%` hit) | **Best daily driver & coding agent.** Fast, Apache-2.0, supports `--spec ngram` (+28% code edits), **32K–128K** ctx (`q4_0` KV) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
+| **[Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE)** | **`34.7B / 3.0B`** | `Apache-2.0` | **`21.17 GB`** (`1.55` + `18.16 GiB`) | **`18.98` / `8.75 t/s`** (`6.59` exact, `21.51` Vulkan `pp128`) | **Best daily driver & coding agent.** Fast, Apache-2.0, supports `--spec ngram` (+28% code edits), **32K–128K** ctx (`q4_0` KV) | `stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE` |
 | **[Gemma 4 26B-A4B-it](https://huggingface.co/Asystemoffields/gemma-4-26B-A4B-it-StrataMoE)** | `25.2B / 3.8B` | `Apache-2.0` | **`14.46 GB`** (`1.48` + `11.98 GiB`, `CLIQ0001`) | **`17.73` / `7.66 t/s`** (`6.05` exact, `6.5–7.2` `bitaudit`) | **Best compact all-rounder.** Official Google QAT `Q4_0`, native `bitaudit` lossless certification, **32K–64K (`q8_0`) / 128K–256K (`q4_0`)** ctx | `stratamoe pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE` |
 | **[Qwen3-Coder-Next 80B-A3B](https://huggingface.co/Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE)** | **`79.7B / 3.0B`** | `Apache-2.0` | **`48.53 GB`** (`1.60` + `43.59 GiB`) | **`8.96` / `4.40 t/s`** (`2.96` exact) | **Maximum coding depth.** Direct non-thinking 80B coder; tiny `1.60 GiB` Spine leaves ~3 GiB free on 8 GB and scales to `8–15+ t/s` on 16–32 GB | `stratamoe pull Asystemoffields/Qwen3-Coder-Next-80B-A3B-StrataMoE` |
 | **[Kvark-Sparkle-2.2-35B-A3B](https://huggingface.co/Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE)** | **`56.4B / 3.0B`** | `Apache-2.0` | **`36.62 GB`** (`2.94` + `31.17 GiB`, PLE + `MTP-3`) | **`15.04` / `4.70 t/s`** (**`4.6 t/s` coding w/ `--spec mtp` (+24.3%)**) | **Next-gen Qwen4 agent fine-tune.** Higher-bit `UD-Q4_K_XL` (`Q5_K`/`Q6_K`), built-in zero-RAM `MTP-3`, `1M` native ctx, optional vision (`--mmproj`); 4K ctx on 8 GB, huge on 16 GB+ | `stratamoe pull Asystemoffields/Kvark-Sparkle-2.2-35B-A3B-StrataMoE` |
@@ -61,22 +63,23 @@ Every model below is pre-packed as a 1×-size `.spine.gguf` + `.v2.stmoe` pair (
 
 ## Quick Start (No Sudo Required)
 
-### Option A — Pre-Built Zero-Compiler Download (Fastest, All OSes)
+### Option A — Pre-Built Zero-Compiler Download (Fastest, All OSes + Vulkan/Metal GPU)
 
-Download the matching archive from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** and extract it (only Python 3 is needed for the `stratamoe` CLI):
+Download the matching archive from **[GitHub Release `v0.5.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)** and extract it (only Python 3.9+ is needed for the `stratamoe` CLI):
 
 **Windows (PowerShell or Command Prompt):**
 ```powershell
-# Unzip stratamoe-windows-x64-avx2.zip (or stratamoe-windows-x64-compat.zip for Celeron/Pentium)
-cd stratamoe-windows-x64-avx2
+# Unzip stratamoe-windows-x64-vulkan.zip (any NVIDIA/AMD/Intel GPU),
+# stratamoe-windows-x64-avx2.zip (CPU), or stratamoe-windows-x64-compat.zip (Celeron/Pentium)
+cd stratamoe-windows-x64-vulkan
 .\stratamoe.bat doctor
 .\stratamoe.bat pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE --dir .\models
 .\stratamoe.bat serve .\models\Qwen3.6-35B-A3B-Q4_K_M.spine.gguf --preset adaptive --port 8080
 ```
 
-**macOS (Apple Silicon — Metal GPU Spine + NEON) & Linux (`x86_64` / `ARM64`):**
+**macOS (Apple Silicon — Metal GPU Spine + NEON) & Linux (`x86_64` Vulkan/AVX2 & `ARM64`):**
 ```bash
-tar -xzf stratamoe-macos-arm64-metal.tar.gz   # or stratamoe-linux-x64-avx2.tar.gz / stratamoe-linux-arm64.tar.gz
+tar -xzf stratamoe-macos-arm64-metal.tar.gz   # or stratamoe-linux-x64-vulkan.tar.gz / stratamoe-linux-x64-avx2.tar.gz / stratamoe-linux-arm64.tar.gz
 cd stratamoe-macos-arm64-metal
 ./stratamoe doctor
 ./stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE --dir ./models
@@ -92,7 +95,7 @@ cd stratamoe
 ./install.sh              # Linux: CPU-only | macOS Apple Silicon: Metal Spine + NEON auto-enabled
 # Optional 3-tier GPU+RAM+NVMe hybrid (offloads ~1.5 GB Spine + KV to 4 GB+ VRAM):
 #   ./install.sh --cuda   # NVIDIA GPU (requires nvcc)
-#   ./install.sh --vulkan # NVIDIA / AMD / Intel GPU (requires glslc)
+#   ./install.sh --vulkan # NVIDIA / AMD / Intel GPU (or use pre-built *-vulkan release)
 #   ./install.sh --rocm   # AMD ROCm GPU (requires hipcc)
 
 # Windows PowerShell (requires CMake + Visual Studio Build Tools):
@@ -134,19 +137,19 @@ stratamoe bench ./models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf
 
 ---
 
-## 3-Tier GPU + RAM + NVMe Hybrid (4–8 GB VRAM Desktops & Apple Silicon)
+## 3-Tier GPU + RAM + NVMe Hybrid (4–8 GB VRAM Desktops, Ryzen iGPUs, & Apple Silicon)
 
-Have a modest discrete GPU (e.g., **GTX 1650 4 GB**, RTX 3050 6–8 GB, AMD Radeon, or Intel Arc) paired with **16 GB+ RAM**, or an **8–16 GB Apple Silicon Mac**? StrataMoE splits inference cleanly across all three memory tiers:
+Have a discrete GPU (e.g., **GTX 1650 4 GB**, RTX 3050/4060 6–8 GB, AMD Radeon, or Intel Arc), a **Ryzen iGPU / Steam Deck**, or an **8–16 GB Apple Silicon Mac**? StrataMoE `v0.5.0` ships **pre-built Vulkan GPU bundles** for Windows and Linux (`stratamoe-windows-x64-vulkan.zip`, `stratamoe-linux-x64-vulkan.tar.gz`) and **embedded Metal** for macOS (`stratamoe-macos-arm64-metal.tar.gz`) — zero CUDA Toolkit or compiler required — and splits inference across all three memory tiers:
 
-- **Tier 1 — VRAM (`--ngl auto` or `--ngl 99`):** Holds the compact **~1.5–1.6 GB Resident Spine** (embeddings, attention, shared MLPs, routers, `lm_head`) **+ KV cache** — accelerating prompt prefill and taking non-expert compute off the CPU.
-- **Tier 2 — System RAM (`CPU_STRATAMOE`):** With the Spine and KV cache moved to VRAM, nearly all free system RAM feeds StrataMoE's dual-pool `BitplaneCache` — pinning almost the entire active expert working set of 26B–35B MoEs in RAM.
+- **Tier 1 — VRAM (`--ngl auto` or `--ngl 99`):** Holds the compact **~1.5–1.6 GB Resident Spine** (embeddings, attention, shared MLPs, routers, `lm_head`) **+ KV cache** — accelerating prompt prefill (**`21.51 t/s`** `pp128` on `Qwen3.6-35B` even on an integrated AMD Radeon Vega iGPU) while pinning only the tiny MoE router tail and post-`down` weighted sum to CPU (8× less PCIe upload, real router probabilities on every GPU backend, and true **GPU Shared-MLP ∥ NVMe DMA overlap**, cutting exposed NVMe wait to **`22.4 ms/tok`**).
+- **Tier 2 — System RAM (`CPU_STRATAMOE`):** With the Spine and KV cache moved to VRAM, nearly all free system RAM feeds StrataMoE's dual-pool `BitplaneCache` — automatically scaling its RAM ceiling from `62%` on 8 GB hosts up to **`78–85%`** on 16–32 GB machines to pin almost the entire active expert working set in RAM.
 - **Tier 3 — NVMe SSD (Direct I/O):** Streams only cold tail bitplanes (or cold experts on 80B+ MoEs) with zero OS page-cache bloat.
 
 Packed `.v2.stmoe` experts and v4 PLE tables automatically route to `CPU_STRATAMOE` — no manual `--cpu-moe` or `--no-host` flags needed:
 
 ```bash
-# Example: 4 GB VRAM GPU + 16 GB RAM desktop (after ./install.sh --cuda or --vulkan, or macOS Metal release)
-stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto --ctx 32768
+# Example: any 4 GB+ NVIDIA/AMD/Intel GPU (using pre-built *-vulkan release, macOS Metal, or ./install.sh --cuda)
+./stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf --ngl auto --ctx 32768
 ```
 
 ### Realistic Context Windows on 8 GB RAM (`--kv-type`)
@@ -162,13 +165,13 @@ Modern hybrid/SWA MoEs (`Gemma 4 26B`, `Qwen3.6-35B`, `Qwen3-Coder-Next`, `GLM-4
 
 ### Presets
 - **`--preset bitaudit`** *(default on standard-attention models)*: Runs progressive `b=2/3/4` bitplanes first, inspects the top-1/top-2 logit margin (`--audit-tau 1.20`), and transparently rolls back uncertain tokens (`2.2–4.9%` on real code) to lossless `b=4` — delivering **100% token-for-token exactness** on coding and math (`6.5–7.2 t/s` on Gemma 4). *(Hybrid DeltaNet models automatically run `adaptive` when `bitaudit` is requested.)*
-- **`--preset adaptive`** *(fastest, 0 skipped experts)*: Allocates progressive `b=2/3/4` bitplanes by routing weight without dropping a single routed expert — cuts NVMe traffic roughly in half (`71–107 MiB/tok`) for maximum interactive throughput (`8.51 t/s` on Qwen3.6-35B, `7.66 t/s` on Gemma 4 26B).
-- **`--preset exact`**: Always executes 100% bit-exact lossless `b=4` (`Base+P1+P0`) matching the original upstream GGUF weights with zero bitplane truncation.
+- **`--preset adaptive`** *(fastest, 0 skipped experts)*: Allocates progressive `b=2/3/4` bitplanes by routing weight without dropping a single routed expert — cuts NVMe traffic roughly in half (`71–107 MiB/tok`) for maximum interactive throughput (`8.75 t/s` on Qwen3.6-35B, `7.66 t/s` on Gemma 4 26B).
+- **`--preset exact`**: Always executes 100% bit-exact lossless `b=4` (`Base+P1+P0`) matching the original upstream GGUF weights with zero bitplane truncation (`6.59 t/s` on Qwen3.6-35B, `6.05 t/s` on Gemma 4 26B).
 - **Legacy v1 presets (`--preset hobbit` / `--preset turbo`)**: Still supported on legacy v1 `.stmoe` packs (`stratamoe pack --v1`).
 
 ### Memory Safety
-- `--cache auto` (default) sizes `BitplaneCache` dynamically from available RAM while enforcing `--reserve` (`900 MiB` default OS headroom floor + `140 MiB` live safety cushion) and automatically deducting MTP drafter memory when `--mtp` is enabled.
-- The **Suffix-First Elastic Memory Governor** polls OS available memory (`MemAvailable` / `GlobalMemoryStatusEx` / `host_statistics64`) every 8 tokens and sheds `P0 → P1 → Base` slabs (`madvise(MADV_DONTNEED)` / `VirtualAlloc(MEM_RESET)`) immediately if desktop memory tightens.
+- `--cache auto` (default) sizes `BitplaneCache` dynamically from available RAM (`62%` cap on 8 GB hosts, scaling to `78%` on 16 GB and `85%` on 32 GB+) while enforcing `--reserve` (`900 MiB` default OS headroom floor + `140 MiB` live safety cushion) and automatically deducting MTP drafter memory when `--mtp` is enabled.
+- The **Suffix-First Elastic Memory Governor** polls OS available memory (`MemAvailable` / `GlobalMemoryStatusEx` / `host_statistics64`) every 8 tokens and sheds `P0 → P1 → Base` slabs (`madvise(MADV_DONTNEED)` on Linux, `MADV_FREE_REUSABLE` on macOS, `DiscardVirtualMemory` on Windows) immediately if desktop memory tightens.
 - `stratamoe` automatically blocks `--no-repack` / `-nr` (which disables `ggml` extra buffer types including `CPU_STRATAMOE`) so an 8 GB host can never accidentally try to load a 14–48 GB model directly into RAM.
 
 ---
@@ -187,8 +190,8 @@ For systems and ML engineers looking at how StrataMoE v4 achieves these numbers:
   - **`Q6_K` (`MSB-Q6_K`, `2.56/4.56/6.56 bpw`):** **`10.15 dB`** (`b=2`) → **`22.70 dB`** (`b=3`, 4-bit) → **`∞ dB` lossless (`b=4`, 6-bit)** — unlocks full 3-plane streaming on mixed `Q4_K_M` / `UD-Q4_K_XL` `down_exps` tensors.
   - **`MXFP4` (`MSB-MXFP4`, `2.25/3.25/4.25 bpw`):** 2-bit → 3-bit E2M0 → **`∞ dB` lossless E2M1** (`err = 0.00e+00`) — OpenAI `gpt-oss-20b` / `gpt-oss-120b`.
   - **All Other 30+ GGML Quant Types (`RAW` Lossless Fallback):** `IQ4_XS`, `IQ4_NL`, `Q3_K`, `Q2_K`, `Q8_0`, `Q5_0`, `F16`, `BF16`, and custom mixed quants stream losslessly via direct I/O + `BitplaneCache` + Elastic OS Memory Governor (even mixed per-layer alongside 3-plane tensors).
-- **All 40+ MoE Architectures in `llama.cpp` + Universal Shared-Expert DMA Overlap:** Automatically hooks `ffn_moe_argsort` and `ffn_moe_weights*` across fused (`gate_up + down`) and separate (`gate + up + down`) MoE models — Gemma 4, Qwen3/3.5/3.6/Next/4, GPT-OSS, OLMoE, DeepSeek V2/V3/R1, Mixtral, Llama 4, GLM-4 MoE, Granite, MiniMax, and more — and overlaps Shared Expert GEMVs behind in-flight expert DMA across `qwen35moe`, `qwen3next`, `qwen4exp`, `deepseek2`, and `glm4-moe`.
-- **Portable Hardware-Tuned Bitplane Microkernels (AVX2, ARM64 NEON, Scalar):** Template-specialized 1-row sequential `<DEPTH>` microkernels across all 5 progressive formats (`Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) with AVX2 3-instruction 2-bit unpack + `vpmaddwd` scale fusion, ARM64 NEON `SDOT` (`vdotq_s32`) acceleration, and portable scalar fallbacks for older no-AVX2 CPUs — cutting pure MoE compute by **`-41.6%` on `Qwen3.6-35B-A3B`** (`31.7 → 18.5 ms/tok`, **`7.45 → 8.51 t/s`**) and **`-54.1%` on `OLMoE-1B-7B`** (`30.5 → 14.0 ms/tok`, **`14.14 → 17.53 t/s`**).
+- **All 40+ MoE Architectures in `llama.cpp` + Universal Shared-Expert DMA Overlap (CPU & GPU):** Automatically hooks `ffn_moe_argsort` and `ffn_moe_weights*` across fused (`gate_up + down`) and separate (`gate + up + down`) MoE models — Gemma 4, Qwen3/3.5/3.6/Next/4, GPT-OSS, OLMoE, DeepSeek V2/V3/R1, Mixtral, Llama 4, GLM-4 MoE, Granite, MiniMax, and more — and overlaps Shared-Expert / Shared-MLP GEMVs behind in-flight expert DMA across `gemma4`, `qwen35moe`, `qwen3next`, `qwen4exp`, `deepseek2`, and `glm4-moe` (on both CPU and GPU hybrid backends).
+- **Portable Hardware-Tuned Bitplane Microkernels (AVX2, ARM64 NEON, Scalar):** Template-specialized 2-row sequential `dot2` `<DEPTH>` microkernels across all 5 progressive formats (`Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) with AVX2 memory-form 2-bit unpack + `vpshufb`/`vpmaddwd` scale fusion, fused decode `UP+GATE` dispatch, true vectorized 128-bit ARM64 NEON (`vqtbl1q_u8` + `SDOT` `vdotq_s32`) kernels, and portable scalar fallbacks for older no-AVX2 CPUs — pushing **`Qwen3.6-35B-A3B` to `8.75 t/s` (`adaptive`) / `6.59 t/s` (`exact`)** and **`OLMoE-1B-7B` (`--cache 900`) to `20.06 t/s` (`adaptive`) / `10.58 t/s` (`exact`)**.
 - **Dual-Pool Suffix-First `BitplaneCache` + Elastic OS Memory Governor:** Splits RAM into **Pool A (`Base`)** and **Pool B (`P1/P0` suffixes)** with a strict prefix invariant (`P0 ⇒ P1 ⇒ Base`). Holding `Base` planes (`1.77 MiB` vs `3.19 MiB`) expands RAM expert capacity by **+30% (`~935` experts = `24.3%` of a 26B model in ~1.6 GiB)**, driving **`74–83%` Base hit rates** and cutting NVMe reads down to **`71–107 MiB/tok`**.
 - **Co-Activation Clique Disk Ordering (`CLIQ0001`):** Optional routing-trace clique builder (`scripts/build_cliques.py`) reorders experts on disk so co-activated experts sit adjacent, cutting contiguous disk runs/layer by **`-42.2%` (`7.60 → 4.39`)** and tightening LBA span **`2.31×`**.
 - **Speculative Decoding (DeltaNet O(1) `rs_replay` + Zero-RAM `--spec ngram` + `MissStop`):** Extends `llama.cpp` bounded recurrent snapshot rollback (`rs_replay`) to `ngram-*` and `draft-simple` across hybrid DeltaNet models (`Qwen3.6-35B`, `Qwen3-Coder-Next`, `Qwen4-35B`) and raises batch-verify decode limits (`n_tokens <= 12`, `MAX_DECODE_UNIQUE=60`). Pass `--spec ngram` (`0 MiB` extra RAM) for **`+28.3%` (`6.0 → 7.7 t/s`)** on `Qwen3.6-35B` code edits, `--spec mtp` for built-in MTP heads (`+24.3%` on `Kvark-Sparkle-2.2`), or `--mtp <file>` + live miss-rate **`MissStop`** for external Gemma 4 MTP drafters (`+20.5%` to `+67%` over naive MTP).
@@ -234,7 +237,7 @@ Tested live on a **Dell Inspiron 14 7435 2-in-1** (**AMD Ryzen 5 7530U** 6c/12t 
 
 | Real GGUF Format / Layout | v3 Encoding (0% Dup) | Pack Time | `exact` | `bitaudit` | `adaptive` | Exactness / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Q4_K_M`** *(mixed `Q4_K` + `Q6_K`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | `8.89 t/s` | **`9.4 t/s`** | **`17.53 t/s`** | `53.3 t/s` `pp128` (`14.0 ms/tok` MoE compute); `64.7 MiB/tok` NVMe (`adaptive`) |
+| **`Q4_K_M`** *(mixed `Q4_K` + `Q6_K`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | **`10.58 t/s`** | **`12.1 t/s`** *(code)* | **`20.06 t/s`** | `56.46 t/s` `pp128` (`14.5 ms/tok` MoE compute); `61.8 MiB/tok` NVMe (`adaptive`) |
 | **`MXFP4`** *(`gpt-oss` format)* | `MXFP4(3p)x48` | `7.8 s` | `11.4 t/s` | **`13.1 t/s`** | **`16.0 t/s`** | **100% char-identical to stock** (`exact` & `bitaudit`); `-46%` to `-53%` NVMe (`54–63 MiB/tok`) |
 | **`IQ4_XS` + `Q5_K`** *(universal `RAW`)* | `IQ4_XS(raw)x46, Q5_K(raw)x2` | `6.6 s` | — | **`12.4 t/s`** | — | Auto 100% Pool A (`PoolB=0`), `GovShrinks=0`, lossless native `ggml` SIMD |
 | **2-Shard Split GGUF** *(`-00001-of-00002`)* | `Q4_K(3p)x40, Q6_K(3p)x8` | `7.5 s` | — | **`11.0 t/s`** | — | Auto-merges all shards into one `.v2.stmoe` sidecar (`97 MiB/tok`) |
@@ -268,7 +271,7 @@ stratamoe run ./models/gemma-4-26B_q4_0-it.spine.gguf --preset adaptive \
 | [scripts/strata_code.py](scripts/strata_code.py) | StrataCode — zero-dependency Claude-Code-style local terminal coding agent (`CLAUDE.md`, 6 tools, diffs, `/undo`, `/compact`) |
 | [install.sh](install.sh) / [install.ps1](install.ps1) | One-command no-sudo source installers for Linux, macOS (Metal auto-enabled), and Windows (AVX2 / compat / CUDA / Vulkan) |
 | [CMakeLists.txt](CMakeLists.txt) | Cross-platform CMake build for `stmoe_pack` and `test_correctness` (MSVC, Clang, GCC) |
-| [.github/workflows/build.yml](.github/workflows/build.yml) | 5-target CI matrix building and verifying Windows (AVX2 + compat), macOS Apple Silicon (Metal), and Linux (x64 + ARM64) releases |
+| [.github/workflows/build.yml](.github/workflows/build.yml) | 7-target CI matrix building and verifying Windows (Vulkan + AVX2 + compat), macOS Apple Silicon (Metal), and Linux (Vulkan + x64 AVX2 + ARM64) releases |
 | [patches/llama-cpp-stratamoe.patch](patches/llama-cpp-stratamoe.patch) | Clean upstream `llama.cpp` patch (`stratamoe.h` + `stratamoe.cpp` v4 + GPU hybrid + `BitAudit`, 0-fuzz apply) |
 | [include/strata_platform.hpp](include/strata_platform.hpp) | Cross-platform OS abstraction (VM alloc/reset, OS RAM queries, 64-bit file I/O, portable FP16/SIMD helpers) |
 | [include/stmoe_format.hpp](include/stmoe_format.hpp) | `.stmoe` v1/v2/v3/v4 universal container (`MSB-Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`/`MXFP4` + `RAW` + `CLIQ0001` + Zone 3 PLE/Engram) |

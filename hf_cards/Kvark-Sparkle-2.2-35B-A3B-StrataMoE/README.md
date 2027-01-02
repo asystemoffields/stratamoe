@@ -38,11 +38,11 @@ language:
 
 # Kvark-Sparkle-2.2-35B-A3B · StrataMoE v4 Zero-Duplication Bundle (100% 3-Plane `Q4_K`/`Q5_K`/`Q6_K` + NVMe PLE + Built-in `MTP-3`)
 
-Run **Egzakta AI Lab's `Kvark-Sparkle-2.2-35B-A3B` (`56.38B` total parameters including its `160M`-row Per-Layer Embedding table / `3B` active, `1M` native context, coding-agent fine-tune of `Qwen4-35B-A3B` with built-in `MTP-3`, Apache-2.0)** locally at **`4.6–4.70 tok/s` decode (`15.04 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — across **Windows 10/11 (AVX2 & Celeron/Pentium no-AVX2 compat)**, **macOS Apple Silicon (Metal + NEON)**, and **Linux (`x86_64` / `ARM64`)**, with **0 MiB OS page-cache bloat**, **0 MiB swap growth**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K` + `Q5_K` + `Q6_K` + `IQ4_NL` reconstruction**.
+Run **Egzakta AI Lab's `Kvark-Sparkle-2.2-35B-A3B` (`56.38B` total parameters including its `160M`-row Per-Layer Embedding table / `3B` active, `1M` native context, coding-agent fine-tune of `Qwen4-35B-A3B` with built-in `MTP-3`, Apache-2.0)** locally at **`4.6–4.70 tok/s` decode (`15.04 tok/s` prefill)** on an ordinary **8 GB RAM laptop with no discrete GPU** — with pre-built bundles for **Windows 10/11 (Vulkan GPU, AVX2, & Celeron/Pentium compat)**, **macOS Apple Silicon (embedded Metal + NEON)**, and **Linux (Vulkan GPU, `x86_64`, & `ARM64`)**, **0 MiB OS page-cache bloat**, **0 MiB swap growth**, **0.00% disk duplication**, and **100% bit-exact lossless `Q4_K` + `Q5_K` + `Q6_K` + `IQ4_NL` reconstruction**.
 
 This repository ships the **zero-duplication StrataMoE v4 bundle** (`.spine.gguf` + `.v2.stmoe` in a single `< 50 GB` file): **`36.62 GB` total** — matching the upstream `UD-Q4_K_XL` GGUF byte-for-byte with **zero local repacking wait**.
 
-- **Pre-built releases (`v0.4.0`, no compiler needed):** [github.com/asystemoffields/stratamoe/releases/tag/v0.4.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)
+- **Pre-built releases (`v0.5.0`, no compiler needed — incl. Vulkan GPU & Metal):** [github.com/asystemoffields/stratamoe/releases/tag/v0.5.0](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)
 - **Runtime & source code (StrataMoE v4):** [github.com/asystemoffields/stratamoe](https://github.com/asystemoffields/stratamoe)
 - **All 8 pre-packed models:** [StrataMoE Collection on Hugging Face](https://huggingface.co/collections/Asystemoffields/stratamoe-6b3608edd9d592ee743082ca)
 - **Source weights:** [`Egzakta/Kvark-Sparkle-2.2-35B-A3B-GGUF`](https://huggingface.co/Egzakta/Kvark-Sparkle-2.2-35B-A3B-GGUF) (`Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.gguf`, Apache-2.0) from [`Egzakta/Kvark-Sparkle-2.2-35B-A3B`](https://huggingface.co/Egzakta/Kvark-Sparkle-2.2-35B-A3B) (fine-tune of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))
@@ -58,7 +58,7 @@ This repository ships the **zero-duplication StrataMoE v4 bundle** (`.spine.gguf
 - **1M native context, strong multilingual + optional vision:** Tuned for agentic coding workflows (works directly with `stratamoe serve --agent` / `stratamoe code` / Claude Code), strong across English and South Slavic languages (`sr`, `hr`, `bs`, `bg`, `mk`, `sl`), and supports vision inputs by pairing with upstream `mmproj-Kvark-Sparkle-2.2-35B-A3B-BF16.gguf` (`--mmproj`).
 - **Runs on 8 GB RAM, shines on 16 GB+ RAM & 4–8 GB VRAM:** Because its high-precision `Q8_0` Resident Spine is `2.94 GiB`, use `--ctx 4096 --reserve 900` on 8 GB laptops. On a **16 GB+ laptop**, **Apple Silicon Mac**, or **4–8 GB VRAM GPU hybrid** (`--ngl auto` puts the `2.94 GiB` Spine + KV into VRAM), you unlock much larger context windows and faster expert caching automatically.
 
-> **Comparing the collection:** Want stock Alibaba Qwen4 behavior? Try [Qwen4-35B-A3B](https://huggingface.co/Asystemoffields/Qwen4-35B-A3B-StrataMoE). Need `32K–128K` context and `8.5 t/s` speed specifically on 8 GB RAM? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE).
+> **Comparing the collection:** Want stock Alibaba Qwen4 behavior? Try [Qwen4-35B-A3B](https://huggingface.co/Asystemoffields/Qwen4-35B-A3B-StrataMoE). Need `32K–128K` context and `8.75 t/s` speed specifically on 8 GB RAM? Try [Qwen3.6-35B-A3B](https://huggingface.co/Asystemoffields/Qwen3.6-35B-A3B-StrataMoE).
 
 ---
 
@@ -104,7 +104,7 @@ Both files belong in the **same directory** (zero duplication — `36.62 GB` tot
 1. **`Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.spine.gguf`** (`2.935 GiB` / `3.152 GB`) — GGUF v3 header, tokenizer, `Q8_0` embeddings/attention/DeltaNet/routers/shared experts/`lm_head`, and bundled `MTP-3` head (`930` tensors), tagged `stratamoe.spine_only = true`.
 2. **`Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.v2.stmoe`** (`31.167 GiB` / `33.465 GB`) — All `41 × 256` routed experts (`48 × MSB-Q4_K`, `51 × MSB-Q5_K`, `24 × MSB-Q6_K`, `20.44 GiB`) in Zone 1 + verbatim 4 KiB-aligned `per_layer_token_embd.weight` (`160,003,584 × 128` `IQ4_NL`, `10.73 GiB`) in Zone 3.
 
-> **Requires StrataMoE v0.4.0+ (v4 engine w/ `MSB-Q5_K` & PLE offload):** Because routed experts (including `MSB-Q5_K`) and `per_layer_token_embd.weight` live in `.v2.stmoe`, run `.spine.gguf` via **StrataMoE v0.4.0+** (`commit 531b5a2` or newer). For vision inputs, download `mmproj-Kvark-Sparkle-2.2-35B-A3B-BF16.gguf` from the upstream GGUF repo and pass `--mmproj`.
+> **Requires StrataMoE v4 engine (`v0.5.0` recommended — `MSB-Q5_K` & PLE offload):** Because routed experts (including `MSB-Q5_K`) and `per_layer_token_embd.weight` live in `.v2.stmoe`, run `.spine.gguf` via **StrataMoE `v0.5.0`+**. For vision inputs, download `mmproj-Kvark-Sparkle-2.2-35B-A3B-BF16.gguf` from the upstream GGUF repo and pass `--mmproj`.
 
 ---
 
@@ -112,12 +112,14 @@ Both files belong in the **same directory** (zero duplication — `36.62 GB` tot
 
 ### 1. Get StrataMoE (Pre-built zero-compiler downloads, or build from source)
 
-Download the matching `10–13 MiB` bundle from **[GitHub Release `v0.4.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.4.0)** (only Python 3 needed for the CLI wrapper):
+Download the matching bundle from **[GitHub Release `v0.5.0`](https://github.com/asystemoffields/stratamoe/releases/tag/v0.5.0)** (no compiler, CUDA Toolkit, or VC++ Redistributable required — only Python 3.9+ for the CLI wrapper):
 
-- **Windows 10/11 (x64):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2)*
-- **macOS Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(Apple Metal GPU Spine + NEON experts enabled out of the box)*
-- **Linux (`x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz`
-- **4–8 GB VRAM GPU Hybrid (NVIDIA/AMD/Intel on Linux or Windows):** Clone the repo and run `./install.sh --cuda` (`--vulkan` / `--rocm`) or `.\install.ps1 -Cuda` (`-Vulkan`). Spine + KV offload automatically to VRAM with `--ngl auto`.
+- **Windows 10/11 + GPU (NVIDIA / AMD / Intel):** `stratamoe-windows-x64-vulkan.zip` *(3-tier Vulkan GPU Spine + AVX2 experts out of the box with `--ngl auto`)*
+- **Windows 10/11 (CPU):** `stratamoe-windows-x64-avx2.zip` *(or `stratamoe-windows-x64-compat.zip` for Celeron/Pentium/older x64 CPUs without AVX2/BMI2)*
+- **macOS 13.3+ Apple Silicon (`M1`–`M4`):** `stratamoe-macos-arm64-metal.tar.gz` *(embedded Apple Metal GPU Spine + vectorized NEON experts out of the box)*
+- **Linux x64 + GPU (NVIDIA / AMD RADV / Intel):** `stratamoe-linux-x64-vulkan.tar.gz` *(3-tier Vulkan GPU Spine + AVX2 experts, `GLIBC <= 2.35`)*
+- **Linux (CPU `x86_64` / `ARM64`):** `stratamoe-linux-x64-avx2.tar.gz` / `stratamoe-linux-arm64.tar.gz` *(`GLIBC <= 2.35`, vectorized NEON on ARM64)*
+- **Prefer native CUDA or ROCm?** Clone the repo and run `./install.sh --cuda` / `--rocm` (Linux) or `.\install.ps1 -Cuda` (Windows).
 
 ### 2. Pull this zero-duplication bundle (resumable, zero page-cache bloat)
 
