@@ -591,6 +591,14 @@ static inline int32x4_t dot_s8_32_acc_neon(int32x4_t acc,
 #endif
 }
 
+static inline int32_t dot_u8_i8_32(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
+    int8x16_t a0 = vreinterpretq_s8_u8(vld1q_u8(u));
+    int8x16_t a1 = vreinterpretq_s8_u8(vld1q_u8(u + 16));
+    int8x16_t b0 = vld1q_s8(qx);
+    int8x16_t b1 = vld1q_s8(qx + 16);
+    return vaddvq_s32(dot_s8_32_acc_neon(vdupq_n_s32(0), a0, a1, b0, b1));
+}
+
 template <int DEPTH, typename Q8Block>
 static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const uint32_t* STRATA_RESTRICT p1,
