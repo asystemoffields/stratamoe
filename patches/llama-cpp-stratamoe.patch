@@ -1,3 +1,17 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 80a6e0f..ebd2cef 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1278,6 +1278,9 @@ void common_moe_cache_fit(common_params & params) {
+     if (!params.moe_cache_fit) {
+         return;
+     }
++    if (const char * sp = std::getenv("STRATAMOE_PACK"); sp && *sp) {
++        return;
++    }
+     // once: a second load with the same params (e.g. the server after a sleep) keeps what was picked
+     params.moe_cache_fit = false;
+ 
 diff --git a/common/common.h b/common/common.h
 index 274c3a8..29dd31b 100644
 --- a/common/common.h
@@ -301,6 +315,21 @@ index 1a39ec1..fbf9bb7 100644
      cparams.ctx_other = ctx_tgt;
  
      std::string model_path;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2e7e0ed..bc690f6 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2337,6 +2337,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+         if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer)) {
+             continue;
+         }
++        if (strncmp(ggml_backend_name(backend), "MTL", 3) == 0 &&
++            (((uintptr_t) input_cpy->data & 16383ULL) != 0 || (ggml_nbytes(input) & 16383ULL) != 0)) {
++            continue;
++        }
+ 
+         // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
+         const struct ggml_tensor * base = input->view_src ? input->view_src : input;
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
 index 24f11e8..b3559f4 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
@@ -320,7 +349,7 @@ index 24f11e8..b3559f4 100644
          # upstream repo requires at least cmake 3.16
          if (CMAKE_VERSION VERSION_LESS 3.16)
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index b9f67ba..c7bd586 100644
+index b9f67ba..4c1d518 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -15,6 +15,9 @@
@@ -333,7 +362,39 @@ index b9f67ba..c7bd586 100644
  
  #if defined(_MSC_VER) || defined(__MINGW32__)
  #include <malloc.h> // using malloc.h with MSC/MINGW
-@@ -3361,6 +3364,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3269,6 +3272,13 @@ struct ggml_cplan ggml_graph_plan(
+ // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+ 
++#ifdef GGML_USE_CPU_STRATAMOE
++extern bool ggml_backend_cpu_stratamoe_try_fuse_up_gate(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * node0,
++        struct ggml_tensor * node1);
++#endif
++
+ static int ggml_cpu_try_fuse_ops(
+         const struct ggml_cgraph * cgraph,
+         const int node_n,
+@@ -3281,6 +3291,17 @@ static int ggml_cpu_try_fuse_ops(
+ 
+     struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
++#ifdef GGML_USE_CPU_STRATAMOE
++    if (node->op == GGML_OP_MUL_MAT_ID && node_n + 1 < cgraph->n_nodes) {
++        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
++        if (next->op == GGML_OP_MUL_MAT_ID &&
++            (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
++            ggml_backend_cpu_stratamoe_try_fuse_up_gate(params, node, next)) {
++            return 1;
++        }
++    }
++#endif
++
+     if (node->op == GGML_OP_RMS_NORM) {
+         // RMS_NORM + MUL fusion
+         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+@@ -3361,6 +3382,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (node_n + 1 < cgraph->n_nodes) {
              ggml_barrier(state->threadpool);
          }
@@ -347,7 +408,7 @@ index b9f67ba..c7bd586 100644
  
  #ifdef GGML_USE_OPENMP
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index bd05bfb..cc96a06 100644
+index bd05bfb..2926c67 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -2,6 +2,9 @@
@@ -373,7 +434,47 @@ index bd05bfb..cc96a06 100644
  #ifdef GGML_USE_CPU_REPACK
          if (ggml_backend_cpu_repack_buffer_type()) {
              bufts.push_back(ggml_backend_cpu_repack_buffer_type());
-@@ -743,6 +752,9 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+@@ -187,6 +196,39 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
+     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
+     cplan.use_ref             = cpu_ctx->use_ref;
+ 
++#ifdef GGML_USE_CPU_STRATAMOE
++    if (ggml_backend_cpu_stratamoe_is_enabled()) {
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            const struct ggml_tensor * node = cgraph->nodes[i];
++            for (int j = 0; j < GGML_MAX_SRC; j++) {
++                const struct ggml_tensor * s = node->src[j];
++                if (!s || !s->data || s->type != GGML_TYPE_F32) {
++                    continue;
++                }
++                if (s->buffer && !ggml_backend_buffer_is_host(s->buffer)) {
++                    continue;
++                }
++                if ((s->name[0] == 'C' && strncmp(s->name, "CPU#ffn_moe_weights", 19) == 0) ||
++                    (s->name[0] == 'f' && strncmp(s->name, "ffn_moe_weights", 15) == 0)) {
++                    bool produced_here = false;
++                    if (s->op != GGML_OP_NONE) {
++                        const struct ggml_tensor * base = s->view_src ? s->view_src : s;
++                        for (int k = 0; k < i; k++) {
++                            if (cgraph->nodes[k] == s || cgraph->nodes[k] == base) {
++                                produced_here = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (!produced_here) {
++                        ggml_backend_cpu_stratamoe_on_tensor_done(s);
++                    }
++                }
++            }
++        }
++    }
++#endif
++
+     return ggml_graph_compute(cgraph, &cplan);
+ }
+ 
+@@ -743,6 +785,9 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
      #ifdef GGML_USE_CPU_KLEIDIAI
          features.push_back({ "KLEIDIAI", "1" });
      #endif
@@ -385,10 +486,10 @@ index bd05bfb..cc96a06 100644
      #endif
 diff --git a/ggml/src/ggml-cpu/stratamoe.cpp b/ggml/src/ggml-cpu/stratamoe.cpp
 new file mode 100644
-index 0000000..58d5e5c
+index 0000000..3a75752
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/stratamoe.cpp
-@@ -0,0 +1,2983 @@
+@@ -0,0 +1,3568 @@
 +// StrataMoE v2 Storage-Native Tiered MoE Backend for ggml-cpu (CPU_STRATAMOE)
 +//
 +// Drop-in ggml-cpu extra_buffer_type supporting BOTH:
@@ -520,10 +621,12 @@ index 0000000..58d5e5c
 +// ============================================================================
 +static inline void precompute_ggml_q8_sums(const block_q8_0 * STRATA_RESTRICT x,
 +                                           float * STRATA_RESTRICT sums,
++                                           float * STRATA_RESTRICT x_d,
 +                                           int K) {
 +    const int nb = K >> 5;
 +    for (int b = 0; b < nb; ++b) {
 +        float xd = f16_to_f32(x[b].d);
++        x_d[b] = xd;
 +        int s = 0;
 +        for (int i = 0; i < 32; ++i) s += x[b].qs[i];
 +        sums[b] = xd * (float) s;
@@ -1043,6 +1146,7 @@ index 0000000..58d5e5c
 +    const StrataModeCfg & cfg()  const { return cfg_; }
 +    int  first_moe_layer() const { return first_moe_layer_; }
 +    int  last_moe_layer()  const { return last_moe_layer_; }
++    int  active_layer()    const { return active_layer_; }
 +    uint32_t prefill_chunk_exps() const { return prefill_chunk_exps_; }
 +
 +    const LayerExpertDesc * layer_desc(int layer) const {
@@ -1104,19 +1208,34 @@ index 0000000..58d5e5c
 +        if (cache_mb < 0) {
 +            int64_t ple_mb = ple_engine_.enabled() ? (int64_t)ple_engine_.cache_mib() : 0;
 +            // Tight 140 MiB safety cushion above os_reserve_mb (live Elastic Governor sheds suffixes
-+            // immediately if MemAvailable ever dips below os_reserve_mb) + 52% elastic physical cap!
++            // immediately if MemAvailable ever dips below os_reserve_mb) + RAM-tier elastic physical cap!
 +            int64_t avail_for_cache = (int64_t) m.mem_avail_mib - (int64_t) cfg_.os_reserve_mb - (int64_t) cfg_.mtp_reserve_mb - ple_mb - 140;
-+            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * 52ULL / 100ULL) - (int64_t) cfg_.mtp_reserve_mb - ple_mb : avail_for_cache;
++            uint64_t cap_pct = (m.mem_total_mib <= 10240) ? 62ULL : (m.mem_total_mib <= 20480) ? 78ULL : 85ULL;
++            int64_t phys_cap_mb = (m.mem_total_mib > 0) ? (int64_t)(m.mem_total_mib * cap_pct / 100ULL) - (int64_t) cfg_.mtp_reserve_mb - ple_mb : avail_for_cache;
 +            avail_for_cache = std::min(avail_for_cache, phys_cap_mb);
 +            if (avail_for_cache < 128) avail_for_cache = 128;
-+            int64_t max_model_mb = (int64_t)(hdr_.tier_h_total_bytes / 1048576ULL) + 16;
++            uint64_t slab_total_bytes = hdr_.tier_h_total_bytes;
++            if (is_v2_) {
++                uint64_t base_al  = (max_base_bytes_  + 4095ULL) & ~4095ULL;
++                uint64_t plane_al = max_plane_bytes_ ? ((max_plane_bytes_ + 4095ULL) & ~4095ULL) : 0ULL;
++                uint64_t worst_case = (uint64_t)std::max<uint32_t>(1, n_moe_layers_) *
++                                      (uint64_t)hdr_.n_experts * (base_al + 2ULL * plane_al);
++                slab_total_bytes = std::max<uint64_t>(slab_total_bytes, worst_case);
++            }
++            int64_t max_model_mb = (int64_t)((slab_total_bytes + 1048575ULL) / 1048576ULL) + 16;
 +            cache_mb = (int) std::min(avail_for_cache, max_model_mb);
 +        }
 +
 +        if (is_v2_) {
 +            float br = cfg_.base_ratio;
 +            if (br < 0.0f) {
-+                br = (max_plane_bytes_ == 0) ? 1.0f : ((cfg_.mode == StrataModeCfg::EXACT) ? 0.556f : 0.78f);
++                if (max_plane_bytes_ == 0) {
++                    br = 1.0f;
++                } else {
++                    double spb = (cfg_.mode == StrataModeCfg::EXACT) ? 2.0
++                               : (cfg_.mode == StrataModeCfg::BITAUDIT) ? 0.70 : 0.55;
++                    br = (float)((double)max_base_bytes_ / ((double)max_base_bytes_ + spb * (double)max_plane_bytes_));
++                }
 +            }
 +            if (!bp_cache_.init(hdr_.n_layers, hdr_.n_experts,
 +                                (size_t) max_base_bytes_, (size_t) max_plane_bytes_,
@@ -1208,8 +1327,77 @@ index 0000000..58d5e5c
 +    }
 +
 +    void record_layer_probs(int layer, const float * probs, int n_used, int n_tokens) {
-+        if (!cache_ready_ || layer < 0 || layer >= (int) hdr_.n_layers) return;
-+        layer_probs_[layer].assign(probs, probs + (size_t)n_used * n_tokens);
++        ensure_cache_initialized();
++        if (layer < 0 || layer >= (int) hdr_.n_layers || n_used <= 0 || n_tokens <= 0) return;
++        auto & dst = layer_probs_[layer];
++        dst.resize((size_t)n_used * (size_t)n_tokens);
++        for (int t = 0; t < n_tokens; ++t) {
++            const float * src_t = probs + (size_t)t * (size_t)n_used;
++            float * dst_t = dst.data() + (size_t)t * (size_t)n_used;
++            bool has_neg = false;
++            for (int k = 0; k < n_used; ++k) {
++                if (std::isfinite(src_t[k]) && src_t[k] < -1e-4f) {
++                    has_neg = true;
++                    break;
++                }
++            }
++            if (has_neg) {
++                // Raw logits (e.g. SOFTMAX_WEIGHT before softmax): apply softmax over top-k
++                float max_v = src_t[0];
++                for (int k = 1; k < n_used; ++k) if (src_t[k] > max_v) max_v = src_t[k];
++                float sum = 0.0f;
++                for (int k = 0; k < n_used; ++k) {
++                    float e = std::isfinite(src_t[k]) ? expf(src_t[k] - max_v) : 0.0f;
++                    dst_t[k] = e;
++                    sum += e;
++                }
++                if (sum > 1e-6f) {
++                    float inv = 1.0f / sum;
++                    for (int k = 0; k < n_used; ++k) dst_t[k] *= inv;
++                }
++            } else {
++                // Normalize each token's n_used weights to sum to 1.0 (handles w_scale != 1.0 e.g. DeepSeek 2.5)
++                float sum = 0.0f;
++                for (int k = 0; k < n_used; ++k) {
++                    float v = (std::isfinite(src_t[k]) && src_t[k] > 0.0f) ? src_t[k] : 0.0f;
++                    dst_t[k] = v;
++                    sum += v;
++                }
++                if (sum > 1e-6f) {
++                    float inv = 1.0f / sum;
++                    for (int k = 0; k < n_used; ++k) dst_t[k] *= inv;
++                }
++            }
++        }
++    }
++
++    bool has_pending_prefetch(int layer) const {
++        return pending_prefetch_layer_ == layer && pending_prefetch_n_used_ > 0 && pending_prefetch_n_tok_ > 0;
++    }
++
++    void defer_layer_prefetch(int layer, const int32_t * ids_base, size_t ids_nb1, int n_used, int n_tokens) {
++        if (layer < 0 || layer >= (int) hdr_.n_layers || n_used <= 0 || n_tokens <= 0) return;
++        if (is_v2_ && !layer_descs_[layer].has_moe) return;
++        if (active_layer_ == layer) return;
++        pending_prefetch_layer_  = layer;
++        pending_prefetch_n_used_ = n_used;
++        pending_prefetch_n_tok_  = n_tokens;
++        pending_prefetch_ids_.resize((size_t)n_tokens * (size_t)n_used);
++        for (int t = 0; t < n_tokens; ++t) {
++            const int32_t * row_ids = (const int32_t *)((const char *)ids_base + (size_t)t * ids_nb1);
++            for (int k = 0; k < n_used; ++k) pending_prefetch_ids_[(size_t)t * n_used + k] = row_ids[k];
++        }
++    }
++
++    void flush_pending_prefetch(int layer) {
++        if (!has_pending_prefetch(layer)) return;
++        const int n_used = pending_prefetch_n_used_;
++        const int n_tok  = pending_prefetch_n_tok_;
++        pending_prefetch_layer_ = -1;
++        const float * probs_ptr = (layer >= 0 && layer < (int)layer_probs_.size() &&
++                                   layer_probs_[layer].size() >= (size_t)n_used * (size_t)n_tok)
++                                ? layer_probs_[layer].data() : nullptr;
++        start_layer_decode(layer, pending_prefetch_ids_.data(), probs_ptr, n_used, n_tok);
 +    }
 +
 +    struct ActiveExpert {
@@ -1244,8 +1432,21 @@ index 0000000..58d5e5c
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
 +
-+        std::vector<int32_t> flat_ids((size_t)n_tokens * n_used);
-+        std::vector<float> flat_probs((size_t)n_tokens * n_used, 1.0f / (float)std::max(1, n_used));
++        const size_t total_n = (size_t)n_tokens * (size_t)n_used;
++        int32_t stack_ids[128];
++        float   stack_probs[128];
++        std::vector<int32_t> heap_ids;
++        std::vector<float>   heap_probs;
++        int32_t * flat_ids   = stack_ids;
++        float   * flat_probs = stack_probs;
++        if (total_n > 128) {
++            heap_ids.resize(total_n);
++            heap_probs.resize(total_n);
++            flat_ids   = heap_ids.data();
++            flat_probs = heap_probs.data();
++        }
++        const float init_p = 1.0f / (float)std::max(1, n_used);
++        for (size_t i = 0; i < total_n; ++i) flat_probs[i] = init_p;
 +        for (int t = 0; t < n_tokens; ++t) {
 +            const int32_t * row_ids = (const int32_t *)((const char *)ids_base + (size_t)t * ids_nb1);
 +            for (int k = 0; k < n_used; ++k) flat_ids[t * n_used + k] = row_ids[k];
@@ -1289,12 +1490,13 @@ index 0000000..58d5e5c
 +                }
 +            }
 +        }
-+        layer_probs_[layer] = flat_probs;
-+        start_layer_decode(layer, flat_ids.data(), flat_probs.data(), n_used, n_tokens);
++        layer_probs_[layer].assign(flat_probs, flat_probs + total_n);
++        start_layer_decode(layer, flat_ids, flat_probs, n_used, n_tokens);
 +    }
 +
 +    void start_layer_decode(int layer, const int32_t * ids, const float * probs_opt, int n_used, int n_tokens) {
 +        ensure_cache_initialized();
++        pending_prefetch_layer_ = -1;
 +        if (prefill_down_layer_ >= 0) release_prefill_down_pages();
 +        if (active_layer_ == layer) return;
 +        if (active_layer_ >= 0) finish_active_layer();
@@ -1614,13 +1816,18 @@ index 0000000..58d5e5c
 +    }
 +    void  * cached_src1_wdata()   { return src1_cache_buf_.data(); }
 +    float * cached_src1_q8_sums() { return src1_cache_q8_sums_.data(); }
++    float * cached_src1_q8_d()    { return src1_cache_q8_d_.data(); }
 +    void store_cached_src1(int layer, const void * src_ptr, enum ggml_type vtype, int64_t ne0, int64_t total_rows,
-+                           const void * wdata, size_t wbytes, const float * sums, size_t n_sums) {
++                           const void * wdata, size_t wbytes, const float * sums, const float * x_d, size_t n_sums) {
 +        src1_cache_buf_.resize(wbytes);
 +        memcpy(src1_cache_buf_.data(), wdata, wbytes);
 +        if (sums && n_sums > 0) {
 +            src1_cache_q8_sums_.resize(n_sums);
 +            memcpy(src1_cache_q8_sums_.data(), sums, n_sums * sizeof(float));
++        }
++        if (x_d && n_sums > 0) {
++            src1_cache_q8_d_.resize(n_sums);
++            memcpy(src1_cache_q8_d_.data(), x_d, n_sums * sizeof(float));
 +        }
 +        src1_cache_layer_ = layer;
 +        src1_cache_ptr_   = src_ptr;
@@ -1985,6 +2192,7 @@ index 0000000..58d5e5c
 +
 +        for (int i = 0; i < 16; ++i) surv_probs_[i] = 1.0f;
 +        cq_tmp_.reserve(64);
++        pending_prefetch_ids_.reserve(128);
 +        enabled_ = true;
 +
 +        if (is_v3_) {
@@ -2035,6 +2243,10 @@ index 0000000..58d5e5c
 +    std::vector<std::vector<float>> layer_probs_;
 +
 +    int active_layer_ = -1;
++    int pending_prefetch_layer_ = -1;
++    int pending_prefetch_n_used_ = 0;
++    int pending_prefetch_n_tok_ = 0;
++    std::vector<int32_t> pending_prefetch_ids_;
 +    std::vector<ActiveExpert> active_exps_;
 +    std::vector<int32_t> active_map_;
 +    std::vector<IoCompletion> cq_tmp_;
@@ -2075,6 +2287,7 @@ index 0000000..58d5e5c
 +    int64_t              src1_cache_rows_  = 0;
 +    std::vector<uint8_t> src1_cache_buf_;
 +    std::vector<float>   src1_cache_q8_sums_;
++    std::vector<float>   src1_cache_q8_d_;
 +    int      last_batch_ntok_ = 1;
 +    uint64_t stat_q4_reads_ = 0, stat_q2_reads_ = 0, stat_skipped_ = 0;
 +    uint64_t stat_v2_base_reads_ = 0, stat_v2_p1_reads_ = 0, stat_v2_p0_reads_ = 0;
@@ -2111,6 +2324,7 @@ index 0000000..58d5e5c
 +        int64_t cne1,
 +        const void * src1_wdata,
 +        const float * src1_q8_sums,
++        const float * src1_q8_d,
 +        size_t row_size,
 +        bool src1_cont,
 +        enum ggml_type vec_dot_type,
@@ -2128,9 +2342,8 @@ index 0000000..58d5e5c
 +    const size_t  nb1  = dst->nb[1];
 +    const size_t  nb2  = dst->nb[2];
 +
-+    const int64_t dr = (((ne01 + nth - 1) / nth) + 3) & ~3LL;
-+    const int64_t r0 = std::min(ne01, dr * ith);
-+    const int64_t r1 = std::min(ne01, r0 + dr);
++    const int64_t r0 = (ith == 0) ? 0 : (((ne01 * ith) / nth) & ~1LL);
++    const int64_t r1 = (ith + 1 == nth) ? ne01 : (((ne01 * (ith + 1)) / nth) & ~1LL);
 +    if (r0 >= r1) return;
 +
 +    const bool use_wdata = (src1_cont || src1->type != vec_dot_type);
@@ -2159,7 +2372,7 @@ index 0000000..58d5e5c
 +    }
 +
 +    // ------------------------------------------------------------------------
-+    // 2. MSB-Q4_0 (32w/blk, Q8_0 activations) — 4-row unrolled + B=4 batched!
++    // 2. MSB-Q4_0 (32w/blk, Q8_0 activations) — 2-row unrolled + precomputed x_d + B=4 batched!
 +    // ------------------------------------------------------------------------
 +    if (encoding == PlaneEncoding::BP_Q4_0) {
 +        const BlockBase2 * b_sl  = (const BlockBase2 *) base_slice;
@@ -2199,27 +2412,53 @@ index 0000000..58d5e5c
 +            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * blk_stride;
++            const float * x_d   = src1_q8_d    + flat_row * blk_stride;
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
 +
++            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q8_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                                      p0_sl + r * blk_stride, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q8_xd_tmpl_avx2<4>(
++                        b_sl + r * blk_stride,       p1_sl + r * blk_stride,       p0_sl + r * blk_stride,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * blk_stride, p0_sl + (r + 1) * blk_stride,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q8_xd_tmpl_avx2<4>(
++                        b_sl + r * blk_stride, p1_sl + r * blk_stride, p0_sl + r * blk_stride,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            } else if (depth >= 3 && p1_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q8_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                                      nullptr, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q8_xd_tmpl_avx2<3>(
++                        b_sl + r * blk_stride,       p1_sl + r * blk_stride,       nullptr,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * blk_stride, nullptr,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q8_xd_tmpl_avx2<3>(
++                        b_sl + r * blk_stride, p1_sl + r * blk_stride, nullptr,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            } else {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q8_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
-+                                                      nullptr, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q8_xd_tmpl_avx2<2>(
++                        b_sl + r * blk_stride,       nullptr, nullptr,
++                        b_sl + (r + 1) * blk_stride, nullptr, nullptr,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q8_xd_tmpl_avx2<2>(
++                        b_sl + r * blk_stride, nullptr, nullptr,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            }
 +        }
 +        return;
 +    }
 +
 +    // ------------------------------------------------------------------------
-+    // 3. MSB-Q4_K (256w/blk, Q8_K activations) — exact lossless b=4 + B=4 GEMM!
++    // 3. MSB-Q4_K (256w/blk, Q8_K activations) — 2-row exact lossless b=4 + B=4 GEMM!
 +    // ------------------------------------------------------------------------
 +    if (encoding == PlaneEncoding::BP_Q4_K) {
 +        const BlockBaseQ4K * b_sl  = (const BlockBaseQ4K *) base_slice;
@@ -2258,25 +2497,47 @@ index 0000000..58d5e5c
 +            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p_stride,
-+                                                             p0_sl + r * p_stride, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q4_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride,       p1_sl + r * p_stride,       p0_sl + r * p_stride,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p_stride, p0_sl + (r + 1) * p_stride,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride, p1_sl + r * p_stride, p0_sl + r * p_stride, xq, (int)ne00);
++                }
 +            } else if (depth >= 3 && p1_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p_stride,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q4_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride,       p1_sl + r * p_stride,       nullptr,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p_stride, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride, p1_sl + r * p_stride, nullptr, xq, (int)ne00);
++                }
 +            } else {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q4_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride,       nullptr, nullptr,
++                        b_sl + (r + 1) * blk_stride, nullptr, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q4_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride, nullptr, nullptr, xq, (int)ne00);
++                }
 +            }
 +        }
 +        return;
 +    }
 +
 +    // ------------------------------------------------------------------------
-+    // 3b. MSB-Q5_K (256w/blk, Q8_K activations) — exact lossless 5-bit at b=4!
++    // 3b. MSB-Q5_K (256w/blk, Q8_K activations) — 2-row exact lossless 5-bit at b=4!
 +    // ------------------------------------------------------------------------
 +    if (encoding == PlaneEncoding::BP_Q5_K) {
 +        const BlockBaseQ5K * b_sl  = (const BlockBaseQ5K *) base_slice;
@@ -2316,18 +2577,40 @@ index 0000000..58d5e5c
 +            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p1_stride,
-+                                                             p0_sl + r * p0_stride, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q5_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride,       p1_sl + r * p1_stride,       p0_sl + r * p0_stride,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p1_stride, p0_sl + (r + 1) * p0_stride,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride, p1_sl + r * p1_stride, p0_sl + r * p0_stride, xq, (int)ne00);
++                }
 +            } else if (depth >= 3 && p1_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p1_stride,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q5_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride,       p1_sl + r * p1_stride,       nullptr,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p1_stride, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride, p1_sl + r * p1_stride, nullptr, xq, (int)ne00);
++                }
 +            } else {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q5_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride,       nullptr, nullptr,
++                        b_sl + (r + 1) * blk_stride, nullptr, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q5_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride, nullptr, nullptr, xq, (int)ne00);
++                }
 +            }
 +        }
 +        return;
@@ -2373,25 +2656,47 @@ index 0000000..58d5e5c
 +            const block_q8_K * xq = (const block_q8_K *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * p_stride,
-+                                                             p0_sl + r * p_stride, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q6_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride,       p1_sl + r * p_stride,       p0_sl + r * p_stride,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p_stride, p0_sl + (r + 1) * p_stride,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<4>(
++                        b_sl + r * blk_stride, p1_sl + r * p_stride, p0_sl + r * p_stride, xq, (int)ne00);
++                }
 +            } else if (depth >= 3 && p1_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * p_stride,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q6_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride,       p1_sl + r * p_stride,       nullptr,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * p_stride, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<3>(
++                        b_sl + r * blk_stride, p1_sl + r * p_stride, nullptr, xq, (int)ne00);
++                }
 +            } else {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
-+                                                             nullptr, xq, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_q6_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride,       nullptr, nullptr,
++                        b_sl + (r + 1) * blk_stride, nullptr, nullptr,
++                        xq, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_q6_K_q8_K_tmpl_avx2<2>(
++                        b_sl + r * blk_stride, nullptr, nullptr, xq, (int)ne00);
++                }
 +            }
 +        }
 +        return;
 +    }
 +
 +    // ------------------------------------------------------------------------
-+    // 5. MSB-MXFP4 (32w/blk, Q8_0 activations) — exact lossless MXFP4 at b=4!
++    // 5. MSB-MXFP4 (32w/blk, Q8_0 activations) — 2-row + precomputed x_d + exact lossless MXFP4 at b=4!
 +    // ------------------------------------------------------------------------
 +    if (encoding == PlaneEncoding::BP_MXFP4) {
 +        const BlockBaseMXFP4 * b_sl  = (const BlockBaseMXFP4 *) base_slice;
@@ -2431,19 +2736,45 @@ index 0000000..58d5e5c
 +            const block_q8_0 * xq = (const block_q8_0 *)((const char *) src1_wdata +
 +                (use_wdata ? flat_row * row_size : (i11 * nb11 + i12 * nb12)));
 +            const float * xsums = src1_q8_sums + flat_row * blk_stride;
++            const float * x_d   = src1_q8_d    + flat_row * blk_stride;
 +            float * dcol = (float *)((char *) dst->data + rm.i1 * nb1 + i12 * nb2);
++            int64_t r = r0;
 +            if (depth == 4 && p1_sl && p0_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<4>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                                            p0_sl + r * blk_stride, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_mxfp4_q8_xd_tmpl_avx2<4>(
++                        b_sl + r * blk_stride,       p1_sl + r * blk_stride,       p0_sl + r * blk_stride,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * blk_stride, p0_sl + (r + 1) * blk_stride,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_mxfp4_q8_xd_tmpl_avx2<4>(
++                        b_sl + r * blk_stride, p1_sl + r * blk_stride, p0_sl + r * blk_stride,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            } else if (depth >= 3 && p1_sl) {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<3>(b_sl + r * blk_stride, p1_sl + r * blk_stride,
-+                                                            nullptr, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_mxfp4_q8_xd_tmpl_avx2<3>(
++                        b_sl + r * blk_stride,       p1_sl + r * blk_stride,       nullptr,
++                        b_sl + (r + 1) * blk_stride, p1_sl + (r + 1) * blk_stride, nullptr,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_mxfp4_q8_xd_tmpl_avx2<3>(
++                        b_sl + r * blk_stride, p1_sl + r * blk_stride, nullptr,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            } else {
-+                for (int64_t r = r0; r < r1; ++r)
-+                    dcol[r] = dot1_bp_mxfp4_q8_tmpl_avx2<2>(b_sl + r * blk_stride, nullptr,
-+                                                            nullptr, xq, xsums, (int)ne00);
++                for (; r + 1 < r1; r += 2) {
++                    dot2_bp_mxfp4_q8_xd_tmpl_avx2<2>(
++                        b_sl + r * blk_stride,       nullptr, nullptr,
++                        b_sl + (r + 1) * blk_stride, nullptr, nullptr,
++                        xq, x_d, xsums, dcol[r], dcol[r + 1], (int)ne00);
++                }
++                if (r < r1) {
++                    dcol[r] = dot1_bp_mxfp4_q8_xd_tmpl_avx2<2>(
++                        b_sl + r * blk_stride, nullptr, nullptr,
++                        xq, x_d, xsums, (int)ne00);
++                }
 +            }
 +        }
 +        return;
@@ -2603,7 +2934,9 @@ index 0000000..58d5e5c
 +        const int64_t n_as = src0->ne[2];
 +        ws += GGML_PAD((size_t) n_as * sizeof(int64_t), 64);
 +        ws += GGML_PAD((size_t) n_as * ids->ne[0] * ids->ne[1] * sizeof(MmidRowMap), 64);
-+        ws += GGML_PAD((size_t)(ggml_nelements(src1) / 32 + 1) * sizeof(float), 64);
++        const size_t n_q8_blks = (size_t)(ggml_nelements(src1) / 32 + 1);
++        ws += GGML_PAD(n_q8_blks * sizeof(float), 64); // q8_sums
++        ws += GGML_PAD(n_q8_blks * sizeof(float), 64); // q8_d
 +        ws += 4096;
 +        size = ws;
 +        return true;
@@ -2644,14 +2977,17 @@ index 0000000..58d5e5c
 +        wp += GGML_PAD((size_t) n_as * sizeof(int64_t), 64);
 +        MmidRowMap * matrix_rows = (MmidRowMap *) wp;
 +        wp += GGML_PAD((size_t) n_as * n_ids * n_tokens * sizeof(MmidRowMap), 64);
++        const size_t n_q8_blks = (size_t)(ggml_nelements(src1) / 32 + 1);
 +        float * q8_sums = (float *) wp;
-+        wp += GGML_PAD((size_t)(ggml_nelements(src1) / 32 + 1) * sizeof(float), 64);
++        wp += GGML_PAD(n_q8_blks * sizeof(float), 64);
++        float * q8_d = (float *) wp;
++        wp += GGML_PAD(n_q8_blks * sizeof(float), 64);
 +
 +        struct SharedCtrl {
 +            bool is_prefill_stream;
 +            bool use_down_stash;
-+            int32_t batch_count;
-+            int32_t batch_idxs[64];
++            int32_t batch_count[2];
++            int32_t batch_idxs[2][64];
 +        };
 +        SharedCtrl * ctrl = (SharedCtrl *) wp;
 +
@@ -2662,6 +2998,7 @@ index 0000000..58d5e5c
 +        if (src1_hit) {
 +            src1_wdata = rt.cached_src1_wdata();
 +            q8_sums    = rt.cached_src1_q8_sums();
++            q8_d       = rt.cached_src1_q8_d();
 +        } else if (src1->type != vec_dot_type) {
 +            const int64_t ne10 = src1->ne[0];
 +            const int64_t ne11 = src1->ne[1];
@@ -2683,8 +3020,24 @@ index 0000000..58d5e5c
 +                    from_float_x((const float *) srow, drow, ne10);
 +                }
 +                if (vec_dot_type == GGML_TYPE_Q8_0) {
-+                    precompute_ggml_q8_sums((const block_q8_0 *) drow, q8_sums + r * (ne10 >> 5), (int) ne10);
++                    precompute_ggml_q8_sums((const block_q8_0 *) drow,
++                                            q8_sums + r * (ne10 >> 5),
++                                            q8_d    + r * (ne10 >> 5),
++                                            (int) ne10);
 +                }
++            }
++        } else if (vec_dot_type == GGML_TYPE_Q8_0) {
++            const int64_t ne10 = src1->ne[0];
++            const int64_t ne11 = src1->ne[1];
++            const int64_t total_rows = src1_total_rows;
++            for (int64_t r = ith; r < total_rows; r += nth) {
++                int64_t i11 = r % ne11;
++                int64_t i12 = r / ne11;
++                const void * srow = (const char *) src1->data + i12 * src1->nb[2] + i11 * src1->nb[1];
++                precompute_ggml_q8_sums((const block_q8_0 *) srow,
++                                        q8_sums + r * (ne10 >> 5),
++                                        q8_d    + r * (ne10 >> 5),
++                                        (int) ne10);
 +            }
 +        }
 +
@@ -2708,11 +3061,20 @@ index 0000000..58d5e5c
 +            ctrl->is_prefill_stream = (n_unique > (int) StrataRuntime::MAX_DECODE_UNIQUE);
 +            ctrl->use_down_stash = false;
 +            if (!ctrl->is_prefill_stream) {
-+                std::vector<int32_t> flat_ids((size_t) n_tokens * n_ids);
-+                for (int64_t t = 0; t < n_tokens; ++t)
-+                    for (int k = 0; k < n_ids; ++k)
-+                        flat_ids[t * n_ids + k] = *(const int32_t *)((const char *) ids->data + t * ids->nb[1] + k * ids->nb[0]);
-+                rt.start_layer_decode(layer_, flat_ids.data(), nullptr, n_ids, (int) n_tokens);
++                if (rt.active_layer() != layer_) {
++                    const size_t total_ids = (size_t) n_tokens * (size_t) n_ids;
++                    int32_t stack_ids[128];
++                    std::vector<int32_t> heap_ids;
++                    int32_t * flat_ids = stack_ids;
++                    if (total_ids > 128) {
++                        heap_ids.resize(total_ids);
++                        flat_ids = heap_ids.data();
++                    }
++                    for (int64_t t = 0; t < n_tokens; ++t)
++                        for (int k = 0; k < n_ids; ++k)
++                            flat_ids[t * n_ids + k] = *(const int32_t *)((const char *) ids->data + t * ids->nb[1] + k * ids->nb[0]);
++                    rt.start_layer_decode(layer_, flat_ids, nullptr, n_ids, (int) n_tokens);
++                }
 +                rt.poll_ready();
 +            } else {
 +                rt.ensure_cache_initialized();
@@ -2751,7 +3113,7 @@ index 0000000..58d5e5c
 +            n_tokens <= 12 && src1->type != vec_dot_type) {
 +            size_t n_sums = (vec_dot_type == GGML_TYPE_Q8_0) ? (size_t)(src1_total_rows * (src1->ne[0] >> 5)) : 0;
 +            rt.store_cached_src1(layer_, src1->data, vec_dot_type, src1->ne[0], src1_total_rows,
-+                                 src1_wdata, (size_t)src1_total_rows * row_size, q8_sums, n_sums);
++                                 src1_wdata, (size_t)src1_total_rows * row_size, q8_sums, q8_d, n_sums);
 +        }
 +
 +        const bool is_decode_like = (n_tokens >= 1 && n_tokens <= 12);
@@ -2789,7 +3151,7 @@ index 0000000..58d5e5c
 +                    compute_expert_v2_parallel(
 +                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
 +                        bptr, p1ptr, p0ptr, ae.run_depth,
-+                        rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
 +                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    const uint8_t * slice = (const uint8_t *)ae.buf + rt.role_offset_v1(role_, ae.is_tier_l);
@@ -2817,6 +3179,7 @@ index 0000000..58d5e5c
 +                    comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
 +                }
 +
++                int slot = 0;
 +                while (true) {
 +                    if (ith == 0) {
 +                        int32_t cnt = 0;
@@ -2826,29 +3189,30 @@ index 0000000..58d5e5c
 +                            for (size_t idx = 0; idx < n_exps; ++idx) {
 +                                if (!done_flags[idx]) {
 +                                    any_left = true;
-+                                    if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[cnt++] = (int32_t) idx;
++                                    if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[slot][cnt++] = (int32_t) idx;
 +                                }
 +                            }
 +                            if (cnt > 0 || !any_left) break;
 +                            rt.wait_one_ready();
 +                        }
-+                        ctrl->batch_count = cnt;
++                        ctrl->batch_count[slot] = cnt;
 +                    }
 +                    ggml_barrier(params->threadpool);
 +
-+                    int32_t bcnt = ctrl->batch_count;
++                    int32_t bcnt = ctrl->batch_count[slot];
 +                    if (bcnt == 0) break;
 +
-+                    auto t_b0 = std::chrono::steady_clock::now();
++                    std::chrono::steady_clock::time_point t_b0{};
++                    if (ith == 0 && is_decode_like) t_b0 = std::chrono::steady_clock::now();
 +                    for (int32_t bi = 0; bi < bcnt; ++bi) {
-+                        int32_t idx = ctrl->batch_idxs[bi];
++                        int32_t idx = ctrl->batch_idxs[slot][bi];
 +                        done_flags[idx] = 1;
 +                        run_one(exps[idx]);
 +                    }
-+                    ggml_barrier(params->threadpool);
 +                    if (ith == 0 && is_decode_like) {
 +                        comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
 +                    }
++                    slot ^= 1;
 +                }
 +            } else if (ith == 0 && is_decode_like) {
 +                comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
@@ -2862,7 +3226,6 @@ index 0000000..58d5e5c
 +                    rt.clear_cached_src1();
 +                    rt.finish_active_layer();
 +                }
-+                ggml_barrier(params->threadpool);
 +            }
 +            return true;
 +        }
@@ -2886,7 +3249,7 @@ index 0000000..58d5e5c
 +                    else                  rt.get_prefill_down_v2(layer_, (uint32_t)e, &b, &p1, &p0);
 +                    compute_expert_v2_parallel(
 +                        params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
-+                        b, p1, p0, 4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        b, p1, p0, 4, rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
 +                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    const uint8_t * dptr = rt.get_prefill_down_v1(layer_, (uint32_t)e);
@@ -2932,14 +3295,14 @@ index 0000000..58d5e5c
 +                                                 (cp1 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_dn->p1_off) : nullptr,
 +                                                 (cp0 && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_dn->p0_off) : nullptr);
 +                    }
-+                    rt.bp_cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                    rt.bp_cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * log2f(1.0f + (float)cne1));
 +                }
 +                compute_expert_v2_parallel(
 +                    params, dst, src0, src1, (PlaneEncoding)rl_cur->encoding,
 +                    (const uint8_t *)cb + rl_cur->base_off,
 +                    (cp1 && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp1 + rl_cur->p1_off) : nullptr,
 +                    (cp0 && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? ((const uint8_t *)cp0 + rl_cur->p0_off) : nullptr,
-+                    4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                    4, rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
 +                    vec_dot_type, vec_dot, from_float_dst);
 +            } else {
 +                const void * cptr = rt.cache().peek_cached_tier_h((uint32_t)layer_, (uint32_t)e);
@@ -2947,7 +3310,7 @@ index 0000000..58d5e5c
 +                expert_done[e] = 1;
 +                if (ith == 0 && role_ != ROLE_DOWN) {
 +                    rt.stash_prefill_down_v1((uint32_t)e, (const uint8_t *)cptr + down_v1);
-+                    rt.cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                    rt.cache().observe((uint32_t)layer_, (uint32_t)e, 0.25f * log2f(1.0f + (float)cne1));
 +                }
 +                compute_expert_v1_parallel(
 +                    params, dst, src0, src1, (const uint8_t *)cptr + roff_v1, false,
@@ -3019,7 +3382,7 @@ index 0000000..58d5e5c
 +                                                     (p1ptr && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? (p1ptr + rl_dn->p1_off) : nullptr,
 +                                                     (p0ptr && rl_dn->encoding != (uint8_t)PlaneEncoding::RAW) ? (p0ptr + rl_dn->p0_off) : nullptr);
 +                        }
-+                        rt.bp_cache().observe((uint32_t)layer_, e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                        rt.bp_cache().observe((uint32_t)layer_, e, 0.25f * log2f(1.0f + (float)cne1));
 +                        if (cne1 >= 2 || !rt.bp_cache().base_is_full()) {
 +                            rt.bp_cache().admit_from_prefill_buffers(
 +                                (uint32_t)layer_, e, bptr, p1ptr, p0ptr,
@@ -3032,12 +3395,12 @@ index 0000000..58d5e5c
 +                        bptr + rl_cur->base_off,
 +                        (p1ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? (p1ptr + rl_cur->p1_off) : nullptr,
 +                        (p0ptr && rl_cur->encoding != (uint8_t)PlaneEncoding::RAW) ? (p0ptr + rl_cur->p0_off) : nullptr,
-+                        4, rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                        4, rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
 +                        vec_dot_type, vec_dot, from_float_dst);
 +                } else {
 +                    if (ith == 0 && role_ != ROLE_DOWN) {
 +                        rt.stash_prefill_down_v1(e, rec + down_v1);
-+                        rt.cache().observe((uint32_t)layer_, e, 0.25f * std::min<float>(6.0f, (float)cne1));
++                        rt.cache().observe((uint32_t)layer_, e, 0.25f * log2f(1.0f + (float)cne1));
 +                        if (cne1 >= 2 || !rt.cache().is_full()) {
 +                            rt.cache().admit_from_buffer((uint32_t)layer_, e, rec, rec_bytes);
 +                        }
@@ -3305,24 +3668,337 @@ index 0000000..58d5e5c
 +    return ggml_backend_buffer_is_host(t->buffer);
 +}
 +
++// Forward declaration to avoid -Wmissing-declarations when called from ggml-cpu.c
++bool ggml_backend_cpu_stratamoe_try_fuse_up_gate(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst0,
++        struct ggml_tensor * dst1);
++
++bool ggml_backend_cpu_stratamoe_try_fuse_up_gate(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst0,
++        struct ggml_tensor * dst1) {
++    auto & rt = StrataRuntime::instance();
++    if (!rt.enabled() || !params || !params->wdata || !dst0 || !dst1) return false;
++    if (dst0 == dst1 || ggml_is_empty(dst0) || ggml_is_empty(dst1)) return false;
++    if (!dst0->data || !dst1->data || dst0->data == dst1->data) return false;
++    if (dst0->src[3] != nullptr || dst1->src[3] != nullptr) return false;
++
++    const struct ggml_tensor * s0_0 = dst0->src[0];
++    const struct ggml_tensor * s0_1 = dst1->src[0];
++    const struct ggml_tensor * src1 = dst0->src[1];
++    const struct ggml_tensor * ids  = dst0->src[2];
++    if (!s0_0 || !s0_1 || !src1 || !ids) return false;
++    if (dst1->src[1] != src1 || dst1->src[2] != ids) return false;
++
++    ggml_backend_buffer_type_t buft = ggml_backend_cpu_stratamoe_buffer_type();
++    if (!buft || !s0_0->buffer || s0_0->buffer->buft != buft ||
++        !s0_1->buffer || s0_1->buffer->buft != buft) {
++        return false;
++    }
++    if (s0_0->type != s0_1->type || s0_0->ne[2] != s0_1->ne[2] ||
++        ggml_n_dims(s0_0) != 3 || ggml_n_dims(s0_1) != 3 ||
++        (uint32_t) s0_0->ne[2] != rt.header().n_experts) {
++        return false;
++    }
++
++    int layer0 = -1, layer1 = -1;
++    StrataRole role0 = ROLE_UNKNOWN, role1 = ROLE_UNKNOWN;
++    if (!parse_expert_tensor_name(s0_0->name, layer0, role0) ||
++        !parse_expert_tensor_name(s0_1->name, layer1, role1)) {
++        return false;
++    }
++    if (layer0 != layer1 || layer0 < 0 || layer0 >= (int) rt.header().n_layers) return false;
++    if (!((role0 == ROLE_UP && role1 == ROLE_GATE) || (role0 == ROLE_GATE && role1 == ROLE_UP))) {
++        return false;
++    }
++
++    const int     n_ids    = (int) ids->ne[0];
++    const int     n_as     = (int) s0_0->ne[2];
++    const int64_t n_tokens = ids->ne[1];
++    // Strictly decode / MTP verify PATH A (guaranteed n_unique <= MAX_DECODE_UNIQUE!)
++    if (n_tokens < 1 || n_tokens > 12 ||
++        (int64_t)n_ids * n_tokens > (int64_t)StrataRuntime::MAX_DECODE_UNIQUE) {
++        return false;
++    }
++
++    const RoleLayout * rl0 = rt.is_v2() ? rt.role_layout(layer0, role0) : nullptr;
++    const RoleLayout * rl1 = rt.is_v2() ? rt.role_layout(layer0, role1) : nullptr;
++    if (rt.is_v2()) {
++        if (!rl0 || !rl1 || rl0->n_blocks == 0 || rl1->n_blocks == 0) return false;
++        if ((uint32_t) s0_0->type != rl0->ggml_type || (uint32_t) s0_1->type != rl1->ggml_type) return false;
++    } else if ((uint32_t) s0_0->type != rt.header().tier_h_quant) {
++        return false;
++    }
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const enum ggml_type type = s0_0->type;
++    const auto * traits_w  = ggml_get_type_traits_cpu(type);
++    const enum ggml_type vec_dot_type = traits_w->vec_dot_type;
++    const auto * traits_x  = ggml_get_type_traits_cpu(vec_dot_type);
++    const auto * traits_d0 = ggml_get_type_traits_cpu(dst0->type);
++    const auto * traits_d1 = ggml_get_type_traits_cpu(dst1->type);
++
++    const ggml_vec_dot_t    vec_dot         = traits_w->vec_dot;
++    const ggml_from_float_t from_float_x    = traits_x->from_float;
++    const ggml_from_float_t from_float_dst0 = traits_d0->from_float;
++    const ggml_from_float_t from_float_dst1 = traits_d1->from_float;
++
++    const bool   src1_cont = ggml_is_contiguous(src1);
++    const size_t row_size  = ggml_row_size(vec_dot_type, src1->ne[0]);
++
++    uint8_t * wp = (uint8_t *) params->wdata;
++    void * src1_wdata = src1->data;
++    if (src1->type != vec_dot_type) {
++        src1_wdata = wp;
++        wp += GGML_PAD(ggml_row_size(vec_dot_type, ggml_nelements(src1)), 64);
++    }
++    int64_t * matrix_row_counts = (int64_t *) wp;
++    wp += GGML_PAD((size_t) n_as * sizeof(int64_t), 64);
++    MmidRowMap * matrix_rows = (MmidRowMap *) wp;
++    wp += GGML_PAD((size_t) n_as * n_ids * n_tokens * sizeof(MmidRowMap), 64);
++    const size_t n_q8_blks = (size_t)(ggml_nelements(src1) / 32 + 1);
++    float * q8_sums = (float *) wp;
++    wp += GGML_PAD(n_q8_blks * sizeof(float), 64);
++    float * q8_d = (float *) wp;
++    wp += GGML_PAD(n_q8_blks * sizeof(float), 64);
++
++    struct SharedCtrlFused {
++        int32_t batch_count[2];
++        int32_t batch_idxs[2][64];
++    };
++    SharedCtrlFused * ctrl = (SharedCtrlFused *) wp;
++
++    // 1. Parallel quantize src1 ONCE for both ROLE_UP and ROLE_GATE (0 memcpy!)
++    const int64_t src1_total_rows = src1->ne[1] * src1->ne[2];
++    if (src1->type != vec_dot_type) {
++        const int64_t ne10 = src1->ne[0];
++        const int64_t ne11 = src1->ne[1];
++        for (int64_t r = ith; r < src1_total_rows; r += nth) {
++            int64_t i11 = r % ne11;
++            int64_t i12 = r / ne11;
++            if (ne11 == n_ids && *(const int32_t *)((const char *) ids->data + i12 * ids->nb[1] + i11 * ids->nb[0]) == -1) {
++                continue;
++            }
++            const void * srow = (const char *) src1->data + i12 * src1->nb[2] + i11 * src1->nb[1];
++            void * drow = (char *) src1_wdata + r * row_size;
++            if (src1->type == GGML_TYPE_BF16) {
++                std::vector<float> ftmp(ne10);
++                const ggml_bf16_t * bf = (const ggml_bf16_t *) srow;
++                for (int64_t k = 0; k < ne10; ++k) ftmp[k] = GGML_BF16_TO_FP32(bf[k]);
++                from_float_x(ftmp.data(), drow, ne10);
++            } else {
++                from_float_x((const float *) srow, drow, ne10);
++            }
++            if (vec_dot_type == GGML_TYPE_Q8_0) {
++                precompute_ggml_q8_sums((const block_q8_0 *) drow,
++                                        q8_sums + r * (ne10 >> 5),
++                                        q8_d    + r * (ne10 >> 5),
++                                        (int) ne10);
++            }
++        }
++    } else if (vec_dot_type == GGML_TYPE_Q8_0) {
++        const int64_t ne10 = src1->ne[0];
++        const int64_t ne11 = src1->ne[1];
++        for (int64_t r = ith; r < src1_total_rows; r += nth) {
++            int64_t i11 = r % ne11;
++            int64_t i12 = r / ne11;
++            const void * srow = (const char *) src1->data + i12 * src1->nb[2] + i11 * src1->nb[1];
++            precompute_ggml_q8_sums((const block_q8_0 *) srow,
++                                    q8_sums + r * (ne10 >> 5),
++                                    q8_d    + r * (ne10 >> 5),
++                                    (int) ne10);
++        }
++    }
++
++    // 2. Thread 0 groups rows ONCE & kicks/polls NVMe arrivals
++    if (ith == 0) {
++        memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
++        for (int64_t iid1 = 0; iid1 < n_tokens; ++iid1) {
++            for (int id = 0; id < n_ids; ++id) {
++                const int32_t e = *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
++                if (e < 0) {
++                    memset((char *) dst0->data + id * dst0->nb[1] + iid1 * dst0->nb[2], 0, dst0->ne[0] * dst0->nb[0]);
++                    memset((char *) dst1->data + id * dst1->nb[1] + iid1 * dst1->nb[2], 0, dst1->ne[0] * dst1->nb[0]);
++                    continue;
++                }
++                matrix_rows[(size_t) e * (n_ids * n_tokens) + matrix_row_counts[e]] = {id, (int32_t) iid1};
++                matrix_row_counts[e]++;
++            }
++        }
++        if (rt.active_layer() != layer0) {
++            int32_t stack_ids[128];
++            for (int64_t t = 0; t < n_tokens; ++t)
++                for (int k = 0; k < n_ids; ++k)
++                    stack_ids[t * n_ids + k] = *(const int32_t *)((const char *) ids->data + t * ids->nb[1] + k * ids->nb[0]);
++            rt.start_layer_decode(layer0, stack_ids, nullptr, n_ids, (int) n_tokens);
++        }
++        rt.poll_ready();
++    }
++
++    ggml_barrier(params->threadpool);
++
++    auto & exps = rt.active_exps();
++    const size_t n_exps = exps.size();
++    uint8_t done_flags[64];
++    memset(done_flags, 0, std::min<size_t>(n_exps, 64));
++
++    auto run_both = [&](const StrataRuntime::ActiveExpert & ae) {
++        const int32_t e = ae.expert_id;
++        const int64_t cne1 = matrix_row_counts[e];
++        if (cne1 == 0) return;
++        const MmidRowMap * rows = matrix_rows + (size_t) e * (n_ids * n_tokens);
++        if (ae.skipped) {
++            if (ith == 0) {
++                for (int64_t r = 0; r < cne1; ++r) {
++                    memset((char *) dst0->data + rows[r].i1 * dst0->nb[1] + rows[r].i2 * dst0->nb[2],
++                           0, dst0->ne[0] * dst0->nb[0]);
++                    memset((char *) dst1->data + rows[r].i1 * dst1->nb[1] + rows[r].i2 * dst1->nb[2],
++                           0, dst1->ne[0] * dst1->nb[0]);
++                }
++            }
++            return;
++        }
++        if (rt.is_v2()) {
++            const void * b0  = (const uint8_t *)ae.base_ptr + rl0->base_off;
++            const void * p10 = (ae.p1_ptr && rl0->encoding != (uint8_t)PlaneEncoding::RAW)
++                               ? ((const uint8_t *)ae.p1_ptr + rl0->p1_off) : nullptr;
++            const void * p00 = (ae.p0_ptr && rl0->encoding != (uint8_t)PlaneEncoding::RAW)
++                               ? ((const uint8_t *)ae.p0_ptr + rl0->p0_off) : nullptr;
++            compute_expert_v2_parallel(
++                params, dst0, s0_0, src1, (PlaneEncoding)rl0->encoding,
++                b0, p10, p00, ae.run_depth,
++                rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
++                vec_dot_type, vec_dot, from_float_dst0);
++
++            const void * b1  = (const uint8_t *)ae.base_ptr + rl1->base_off;
++            const void * p11 = (ae.p1_ptr && rl1->encoding != (uint8_t)PlaneEncoding::RAW)
++                               ? ((const uint8_t *)ae.p1_ptr + rl1->p1_off) : nullptr;
++            const void * p01 = (ae.p0_ptr && rl1->encoding != (uint8_t)PlaneEncoding::RAW)
++                               ? ((const uint8_t *)ae.p0_ptr + rl1->p0_off) : nullptr;
++            compute_expert_v2_parallel(
++                params, dst1, s0_1, src1, (PlaneEncoding)rl1->encoding,
++                b1, p11, p01, ae.run_depth,
++                rows, cne1, src1_wdata, q8_sums, q8_d, row_size, src1_cont,
++                vec_dot_type, vec_dot, from_float_dst1);
++        } else {
++            const uint8_t * sl0 = (const uint8_t *)ae.buf + rt.role_offset_v1(role0, ae.is_tier_l);
++            compute_expert_v1_parallel(
++                params, dst0, s0_0, src1, sl0, ae.is_tier_l,
++                rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                vec_dot_type, vec_dot, from_float_dst0);
++
++            const uint8_t * sl1 = (const uint8_t *)ae.buf + rt.role_offset_v1(role1, ae.is_tier_l);
++            compute_expert_v1_parallel(
++                params, dst1, s0_1, src1, sl1, ae.is_tier_l,
++                rows, cne1, src1_wdata, q8_sums, row_size, src1_cont,
++                vec_dot_type, vec_dot, from_float_dst1);
++        }
++    };
++
++    auto t_comp_start = std::chrono::steady_clock::now();
++    double comp_accum_ms = 0.0;
++    size_t ready_cnt = 0;
++
++    for (size_t idx = 0; idx < n_exps; ++idx) {
++        if (!exps[idx].ready) continue;
++        done_flags[idx] = 1;
++        ready_cnt++;
++        run_both(exps[idx]);
++    }
++
++    if (ready_cnt < n_exps) {
++        ggml_barrier(params->threadpool);
++        if (ith == 0) {
++            comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
++        }
++
++        int slot = 0;
++        while (true) {
++            if (ith == 0) {
++                int32_t cnt = 0;
++                while (true) {
++                    rt.poll_ready();
++                    bool any_left = false;
++                    for (size_t idx = 0; idx < n_exps; ++idx) {
++                        if (!done_flags[idx]) {
++                            any_left = true;
++                            if (exps[idx].ready && cnt < 64) ctrl->batch_idxs[slot][cnt++] = (int32_t) idx;
++                        }
++                    }
++                    if (cnt > 0 || !any_left) break;
++                    rt.wait_one_ready();
++                }
++                ctrl->batch_count[slot] = cnt;
++            }
++            ggml_barrier(params->threadpool);
++
++            int32_t bcnt = ctrl->batch_count[slot];
++            if (bcnt == 0) break;
++
++            std::chrono::steady_clock::time_point t_b0{};
++            if (ith == 0) t_b0 = std::chrono::steady_clock::now();
++            for (int32_t bi = 0; bi < bcnt; ++bi) {
++                int32_t idx = ctrl->batch_idxs[slot][bi];
++                done_flags[idx] = 1;
++                run_both(exps[idx]);
++            }
++            if (ith == 0) {
++                comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b0).count();
++            }
++            slot ^= 1;
++        }
++    } else if (ith == 0) {
++        comp_accum_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_comp_start).count();
++    }
++
++    if (ith == 0) rt.add_moe_compute_ms(comp_accum_ms);
++    return true;
++}
++
 +void ggml_backend_cpu_stratamoe_on_tensor_done(const struct ggml_tensor * tensor) {
 +    auto & rt = StrataRuntime::instance();
 +    if (!rt.enabled() || !tensor || !tensor->name[0]) return;
 +    // Hybrid GPU safety: never dereference non-host (VRAM) device pointers from CPU callbacks.
 +    if (!strata_tensor_is_host_readable(tensor)) return;
 +
++    // Strip scheduler GPU->CPU copy prefix ("CPU#<name>#<copy>") when fed from ggml-cpu.cpp
++    const char * name = tensor->name;
++    if (strncmp(name, "CPU#", 4) == 0) name += 4;
++
 +    // Router weight telemetry across ALL MoE architectures (Gemma4, Qwen3, Qwen3-Next, OLMoE, GPT-OSS, DeepSeek, Mixtral...)
 +    const char * wlayer = nullptr;
-+    if      (strncmp(tensor->name, "ffn_moe_weights_norm-",    21) == 0) wlayer = tensor->name + 21;
-+    else if (strncmp(tensor->name, "ffn_moe_weights_softmax-", 24) == 0) wlayer = tensor->name + 24;
-+    else if (strncmp(tensor->name, "ffn_moe_weights-",         16) == 0) wlayer = tensor->name + 16;
-+    if (wlayer && tensor->type == GGML_TYPE_F32) {
++    bool is_final_weight = false;
++    if      (strncmp(name, "ffn_moe_weights_norm-",    21) == 0) { wlayer = name + 21; is_final_weight = true; }
++    else if (strncmp(name, "ffn_moe_weights_softmax-", 24) == 0) { wlayer = name + 24; is_final_weight = true; }
++    else if (strncmp(name, "ffn_moe_weights_scaled-",  23) == 0) { wlayer = name + 23; is_final_weight = true; }
++    else if (strncmp(name, "ffn_moe_weights-",         16) == 0) { wlayer = name + 16; }
++    if (wlayer && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor)) {
 +        int layer = atoi(wlayer);
 +        // Handle both [n_used, n_tokens] (2D) and [1, n_used, n_tokens] (3D from build_moe_ffn!)
 +        int n_used = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[1] : (int)tensor->ne[0];
 +        int n_tok  = (tensor->ne[0] == 1 && tensor->ne[1] > 1) ? (int)tensor->ne[2] : (int)tensor->ne[1];
 +        if (n_used >= 1 && n_tok >= 1 && n_tok <= 12) {
-+            rt.record_layer_probs(layer, (const float *) tensor->data, n_used, n_tok);
++            const float * wdata = (const float *) tensor->data;
++            rt.record_layer_probs(layer, wdata, n_used, n_tok);
++            if (rt.has_pending_prefetch(layer)) {
++                bool can_fire = is_final_weight;
++                if (!can_fire) {
++                    can_fire = true;
++                    const int total = n_used * n_tok;
++                    for (int i = 0; i < total; ++i) {
++                        if (!std::isfinite(wdata[i]) || wdata[i] < -1e-4f || wdata[i] > 1.001f) {
++                            can_fire = false;
++                            break;
++                        }
++                    }
++                }
++                if (can_fire) {
++                    rt.flush_pending_prefetch(layer);
++                }
++            }
 +        }
 +        return;
 +    }
@@ -3330,16 +4006,26 @@ index 0000000..58d5e5c
 +    // Early io_uring DMA prefetch: Gemma4 ("ffn_moe_prefetch-L") AND universal build_moe_ffn
 +    // ("ffn_moe_argsort-L" — non-empty ARGSORT compute node, since ffn_moe_topk is a skipped VIEW!)
 +    const char * player = nullptr;
-+    if      (strncmp(tensor->name, "ffn_moe_prefetch-", 17) == 0) player = tensor->name + 17;
-+    else if (strncmp(tensor->name, "ffn_moe_argsort-",  16) == 0) player = tensor->name + 16;
-+    else if (strncmp(tensor->name, "ffn_moe_topk-",     13) == 0) player = tensor->name + 13;
++    if      (strncmp(name, "ffn_moe_prefetch-", 17) == 0) player = name + 17;
++    else if (strncmp(name, "ffn_moe_argsort-",  16) == 0) player = name + 16;
++    else if (strncmp(name, "ffn_moe_topk-",     13) == 0) player = name + 13;
 +    if (player && tensor->type == GGML_TYPE_I32 && tensor->ne[1] >= 1 && tensor->ne[1] <= 12) {
 +        int layer = atoi(player);
 +        const struct ggml_tensor * logits = tensor->src[0];
 +        if (logits && logits->op == GGML_OP_VIEW)    logits = logits->src[0];
 +        if (logits && logits->op == GGML_OP_ARGSORT) logits = logits->src[0];
-+        if (logits && logits->op == GGML_OP_ADD && strncmp(logits->name, "ffn_moe_probs_biased-", 21) == 0 && logits->src[0]) {
-+            logits = logits->src[0]; // unbiased probabilities (DeepSeek/GLM4 exp_probs_b)
++        if (logits && (strstr(logits->name, "ffn_moe_probs_biased") != nullptr ||
++                       strstr(logits->name, "ffn_moe_probs_masked") != nullptr)) {
++            if (logits->op == GGML_OP_ADD && logits->src[0]) {
++                logits = logits->src[0]; // unbiased probabilities (CPU-only DeepSeek/GLM4 exp_probs_b)
++            } else if (logits->src[0] == nullptr) {
++                // GPU-copy leaf ("CPU#ffn_moe_probs_biased-L#0"): defer start_layer_decode until
++                // ffn_moe_weights-L / ffn_moe_weights_norm-L completes with exact unbiased probs!
++                int n_used = std::min<int>((int) tensor->ne[0], (int) rt.header().top_k);
++                rt.defer_layer_prefetch(layer, (const int32_t *) tensor->data, tensor->nb[1],
++                                        n_used, (int) tensor->ne[1]);
++                return;
++            }
 +        }
 +        const float * ldata = (logits && logits->type == GGML_TYPE_F32 && strata_tensor_is_host_readable(logits))
 +                            ? (const float *) logits->data : nullptr;
@@ -3577,7 +4263,7 @@ index eaa7e7f..217ab5c 100644
  }
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 709bdd7..52d3497 100644
+index 709bdd7..57dd261 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2492,7 +2492,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
@@ -3610,10 +4296,94 @@ index 709bdd7..52d3497 100644
      const llm_arch arch = model.arch;
      const int64_t n_embd   = cur->ne[0];
      const int64_t n_tokens = cur->ne[1];
-@@ -2691,6 +2694,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2630,12 +2633,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(selection_probs, "ffn_moe_probs_masked", il);
+     }
+ 
++    // StrataMoE GPU hybrid: detect when routed experts live in CPU_STRATAMOE while a GPU backend is active
++    const bool is_strata_exps = (down_exps && down_exps->buffer &&
++                                 strcmp(ggml_backend_buffer_name(down_exps->buffer), "CPU_STRATAMOE") == 0);
++    ggml_backend_t strata_cpu_backend = nullptr;
++    if (is_strata_exps && sched && backend_cpu && ggml_backend_sched_get_n_backends(sched) > 1) {
++        for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
++            if (ggml_backend_sched_get_backend(sched, b) == backend_cpu) {
++                strata_cpu_backend = backend_cpu;
++                break;
++            }
++        }
++    }
++    auto pin_strata_cpu = [&](ggml_tensor * t) {
++        if (strata_cpu_backend && t && t->view_src == nullptr &&
++            t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE &&
++            t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) {
++            ggml_backend_sched_set_tensor_backend(sched, t, strata_cpu_backend);
++        }
++    };
++
+     // select experts
+     ggml_tensor * selected_experts = selected_experts_in;
+     if (selected_experts == nullptr) {
+         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+     }
++    if (selected_experts->src[0]) {
++        pin_strata_cpu(selected_experts->src[0]);
++    }
+     cb(selected_experts, "ffn_moe_topk", il);
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+@@ -2646,6 +2672,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+     cb(weights, "ffn_moe_weights", il);
++    pin_strata_cpu(weights);
+ 
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+         // the weights are indexed by the experts, the ids below select the adjugate experts
+@@ -2657,6 +2684,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+         weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
++        if (is_strata_exps) {
++            ggml_format_name(weights, "ffn_moe_weights_softmax-%d", il);
++        }
++        pin_strata_cpu(weights);
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+         cb(weights, "ffn_moe_weights_softmax", il);
+     }
+@@ -2666,6 +2697,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+         cb(weights_sum, "ffn_moe_weights_sum", il);
++        pin_strata_cpu(weights_sum);
+ 
+         if (arch == LLM_ARCH_DEEPSEEK41) {
+             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
+@@ -2677,20 +2709,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+         }
+         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
++        pin_strata_cpu(weights_sum);
+ 
+         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+         cb(weights, "ffn_moe_weights_norm", il);
++        pin_strata_cpu(weights);
+ 
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+     }
+     if (w_scale != 0.0f && w_scale != 1.0f) {
+         weights = ggml_scale(ctx0, weights, w_scale);
+         cb(weights, "ffn_moe_weights_scaled", il);
++        pin_strata_cpu(weights);
+     }
+ 
      //call early so that topk-moe can be used
      ggml_build_forward_expand(gf, weights);
  
++    // compute the expert input before the slot lookup and overlap branch, so that the scheduler
++    // can prefetch it for the CPU part before overlap_branch executes (the router can read a different tensor)
++    ggml_build_forward_expand(gf, cur);
++
 +    // StrataMoE: schedule parallel Shared Expert branch right after router top-k so io_uring
 +    // O_DIRECT expert DMA runs concurrently with Shared Expert GEMV (100% identical math!).
 +    if (overlap_branch != nullptr) {
@@ -3625,6 +4395,52 @@ index 709bdd7..52d3497 100644
      // benchmark only: the expert GEMMs use random ids, the router above is not changed
      if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
          // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
+@@ -2705,9 +2752,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         }
+     }
+ 
+-    // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+-    ggml_build_forward_expand(gf, cur);
+-
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+@@ -2909,9 +2953,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(experts, "ffn_moe_post_exp_norm", il);
+     }
+ 
++    const bool pin_strata_weighted_sum = (strata_cpu_backend != nullptr && cache.slots == nullptr &&
++                                          !weight_before_ffn && !post_exp_norm && !down_exps_b);
++
+     if (!weight_before_ffn) {
+         experts = ggml_mul(ctx0, experts, weights);
+         cb(experts, "ffn_moe_weighted", il);
++        if (pin_strata_weighted_sum) {
++            pin_strata_cpu(experts);
++        }
+     }
+ 
+     ggml_build_forward_expand(gf, experts);
+@@ -2936,6 +2986,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+         moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
++        if (pin_strata_weighted_sum) {
++            pin_strata_cpu(moe_out);
++        }
+ 
+         ggml_build_forward_expand(gf, moe_out);
+     }
+@@ -2943,6 +2996,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     if (n_expert_used_il == 1) {
+         // avoid returning a non-contiguous tensor
+         moe_out = ggml_cont(ctx0, moe_out);
++        if (pin_strata_weighted_sum) {
++            pin_strata_cpu(moe_out);
++        }
+     }
+ 
+     cb(moe_out, "ffn_moe_out", il);
 diff --git a/src/llama-graph.h b/src/llama-graph.h
 index 91f806d..1ca1c48 100644
 --- a/src/llama-graph.h
@@ -3650,7 +4466,7 @@ index 91f806d..1ca1c48 100644
      //
      // inputs
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..77477a8 100644
+index 43d001b..a19cc64 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -14,6 +14,9 @@
@@ -3663,13 +4479,14 @@ index 43d001b..77477a8 100644
  
  static const size_t kiB = 1024;
  static const size_t MiB = 1024*kiB;
-@@ -1392,6 +1395,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
- 
-         ggml_backend_buffer_type_t buft = nullptr;
+@@ -1366,6 +1369,36 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+             }
+         }
  
 +        // StrataMoE: when CPU_STRATAMOE is registered (STRATAMOE_PACK active), route packed MoE
-+        // experts and v4 PLE tables directly to CPU_STRATAMOE even when GPU layers (-ngl > 0) or
-+        // CUDA/Vulkan host buffers are present, while letting the Spine + KV cache offload to VRAM.
++        // experts and v4 PLE tables directly to CPU_STRATAMOE even when lazy_read (tensors >4 GiB),
++        // GPU layers (-ngl > 0), or CUDA/Vulkan host buffers are present, while letting the Spine
++        // + KV cache offload to VRAM.
 +        auto try_select_stratamoe = [&]() -> ggml_backend_buffer_type_t {
 +            if (!buft_list_cpu || (op != GGML_OP_MUL_MAT_ID && op != GGML_OP_GET_ROWS)) {
 +                return nullptr;
@@ -3685,10 +4502,21 @@ index 43d001b..77477a8 100644
 +            return nullptr;
 +        };
 +
-         // check overrides
-         if (tensor_buft_overrides) {
-             std::string tensor_name = tn.str();
-@@ -1399,8 +1420,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
++        if (!files.empty() && (flags & TENSOR_READ_LAZY)) {
++            if (auto * strata_buft = try_select_stratamoe()) {
++                if (is_matmul_weight) {
++                    matmul_weight_bufts[tn.str()] = strata_buft;
++                }
++                return strata_buft;
++            }
++            // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
++            is_lazy = lazy.add(tn.str(), t_meta, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
++        }
++
+         if (is_lazy) {
+             if (is_matmul_weight) {
+                 matmul_weight_bufts[tn.str()] = lazy_read::buft();
+@@ -1399,8 +1432,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                  std::regex pattern(overrides->pattern);
                  if (std::regex_search(tensor_name, pattern)) {
                      if (overrides->buft == ggml_backend_cpu_buffer_type()) {
@@ -3702,7 +4530,7 @@ index 43d001b..77477a8 100644
                          if (use_mmap) {
                              static std::once_flag once;
                              std::call_once(once, [] {
-@@ -1420,6 +1444,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1420,6 +1456,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -3713,7 +4541,19 @@ index 43d001b..77477a8 100644
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
-@@ -1886,6 +1914,17 @@ bool llama_model_loader::load_all_data(
+@@ -1504,11 +1544,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return NULL;
+     }
+ 
+-    if (flags & TENSOR_READ_LAZY) {
+-        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+-    }
+-
+     ggml_tensor t_meta = *cur;
+     if (flags & TENSOR_ALLOW_RESHAPE) {
+         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+@@ -1886,6 +1921,17 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -3731,7 +4571,7 @@ index 43d001b..77477a8 100644
          const bool from_mapping = use_mmap || lazy.has(cur);
  
          if (from_mapping) {
-@@ -2018,6 +2057,12 @@ bool llama_model_loader::load_all_data(
+@@ -2018,6 +2064,12 @@ bool llama_model_loader::load_all_data(
                      }
                  }
              }
@@ -3744,7 +4584,7 @@ index 43d001b..77477a8 100644
          }
  
          size_done += n_size;
-@@ -2059,6 +2104,19 @@ bool llama_model_loader::load_all_data(
+@@ -2059,6 +2111,19 @@ bool llama_model_loader::load_all_data(
                  }
              }
          }
@@ -3882,10 +4722,19 @@ index dff61a9..b4a224c 100644
          cur = ggml_add(ctx0, cur, ffn_inp);
  
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index b63df65..43425f8 100644
+index b63df65..c16f557 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
-@@ -376,6 +376,27 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -1,6 +1,8 @@
+ #include "models.h"
+ #include "llama-impl.h"
+ 
++#include <cstring>
++
+ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
+     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+@@ -376,6 +378,43 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
          // feed-forward network
          const bool is_moe_layer = model.layers[il].ffn_gate_inp != nullptr;
          if (is_moe_layer) {
@@ -3906,6 +4755,22 @@ index b63df65..43425f8 100644
 +                pre_selected_experts = ggml_argsort_top_k(ctx0, logits, n_expert_used);
 +                if (pre_selected_experts->src[0]) {
 +                    cb(pre_selected_experts->src[0], "ffn_moe_prefetch", il);
++                    ggml_tensor * down_exps = model.layers[il].ffn_down_exps;
++                    if (sched && backend_cpu && ggml_backend_sched_get_n_backends(sched) > 1 &&
++                        down_exps && down_exps->buffer &&
++                        strcmp(ggml_backend_buffer_name(down_exps->buffer), "CPU_STRATAMOE") == 0) {
++                        ggml_tensor * t = pre_selected_experts->src[0];
++                        if (t->view_src == nullptr &&
++                            t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE &&
++                            t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) {
++                            for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
++                                if (ggml_backend_sched_get_backend(sched, b) == backend_cpu) {
++                                    ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu);
++                                    break;
++                                }
++                            }
++                        }
++                    }
 +                }
 +                ggml_build_forward_expand(gf, pre_selected_experts);
 +            }
@@ -3913,7 +4778,7 @@ index b63df65..43425f8 100644
              // MLP (shared exp)
              ggml_tensor * cur_mlp = build_norm(attn_out,
                      model.layers[il].ffn_norm, nullptr,
-@@ -399,12 +420,14 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -399,12 +438,14 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                      LLM_NORM_RMS, il);
              cb(cur_moe, "ffn_norm_2", il);
  
@@ -3934,13 +4799,15 @@ index b63df65..43425f8 100644
  
              cur_moe = build_moe_ffn(cur_moe,
                      nullptr, // gate_inp
-@@ -417,7 +440,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -417,7 +458,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                      1.0f,
                      LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
                      il, logits,
 -                    model.layers[il].ffn_gate_up_exps);
 +                    model.layers[il].ffn_gate_up_exps,
-+                    pre_selected_experts);
++                    pre_selected_experts,
++                    nullptr, 1e-5f,
++                    cur_mlp);
              cur_moe = build_norm(cur_moe,
                      model.layers[il].ffn_post_norm_2, nullptr,
                      LLM_NORM_RMS, il);

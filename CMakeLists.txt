@@ -4,8 +4,13 @@ project(stratamoe_tools LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(STRATAMOE_NATIVE "Enable -march=native on GCC/Clang (disable for portable release binaries)" ON)
-option(STRATAMOE_AVX2   "Enable AVX2/FMA/F16C on x86_64 builds" ON)
+option(STRATAMOE_NATIVE     "Enable -march=native on GCC/Clang (disable for portable release binaries)" ON)
+option(STRATAMOE_AVX2       "Enable AVX2/FMA/F16C on x86_64 builds" ON)
+option(STRATAMOE_STATIC_CRT "Use static MSVC runtime (/MT) on Windows for standalone binaries" OFF)
+
+if (MSVC AND STRATAMOE_STATIC_CRT)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 function(stratamoe_apply_opts target)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

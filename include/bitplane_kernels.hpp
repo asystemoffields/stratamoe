@@ -1,13 +1,13 @@
 #pragma once
-// StrataMoE v2 Progressive 3-Plane Exact-Lossless MSB-Q4_0 Bitplane Kernels (AVX2/FMA/F16C)
+// StrataMoE v2/v3 Progressive 3-Plane Exact-Lossless Bitplane Kernels
+// Backends: x86_64 AVX2/FMA/F16C, ARM64 NEON (DOTPROD & baseline), Portable Scalar
 //
-// Stores each 32-weight Q4_0 block across 3 4 KiB-aligned planes with ZERO duplicate disk storage:
-//   - Base (10 B/blk = 2.5 bpw): FP16 exact Q4_0 scale + 2-bit MSB (u4 >> 2)  -> 9.47 dB SNR on Gemma 4
-//   - P1   ( 4 B/blk = 1.0 bpw): bit 1 of u4 ((u4 >> 1) & 1)                  -> 16.78 dB SNR (+7.3 dB!)
-//   - P0   ( 4 B/blk = 1.0 bpw): bit 0 of u4 (u4 & 1)                         -> LOSSLESS (inf dB, bit-exact Q4_0!)
-//
-// All 6 GEMV (4-row unrolled) and Batched B=4 GEMM kernels use sign-free unsigned vpmaddubsw
-// (eliminating sub_epi8 + 2x sign_epi8) and accept any generic Q8_0 struct with { uint16_t d; int8_t qs[32]; }.
+// Formats (0% disk overhead; DEPTH=4 is 100% bit-exact lossless with GGML):
+//   - MSB-Q4_0  (32w/blk):  Base (10 B) + P1 (4 B)  + P0 (4 B)  = 18 B
+//   - MSB-Q4_K  (256w/blk): Base (80 B) + P1 (32 B) + P0 (32 B) = 144 B
+//   - MSB-Q5_K  (256w/blk): Base (80 B) + P1 (32 B) + P0 (64 B) = 176 B
+//   - MSB-Q6_K  (256w/blk): Base (82 B) + P1 (64 B) + P0 (64 B) = 210 B
+//   - MSB-MXFP4 (32w/blk):  Base (9 B)  + P1 (4 B)  + P0 (4 B)  = 17 B
 
 #include "quant_kernels.hpp"
 #include <cstdint>
@@ -65,12 +65,14 @@ inline void q4_0_to_bitplane_v2(const BlockQ4_0* STRATA_RESTRICT src,
     }
 }
 
+// ============================================================================
+// MSB-Q4_0 Bitplane Kernels + Shared SIMD/NEON/Scalar Unpack Helpers
+// ============================================================================
 #if defined(STRATAMOE_USE_AVX2)
-// Fast AVX2 unpackers: 3-instruction vpbroadcastq + vpsrlvq + vpand (replaces 8-op XMM shift/unpack/insert!)
+
+// Zero-GP-crossing AVX2 hi2 unpacker: vmovq + vpbroadcastq + vpsrlvq + vpand
 static inline __m256i unpack_hi2_32(const uint8_t* STRATA_RESTRICT hi2, __m256i mask2) {
-    uint64_t raw64;
-    memcpy(&raw64, hi2, sizeof(raw64));
-    __m256i v = _mm256_set1_epi64x((long long)raw64);
+    __m256i v = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)hi2));
     const __m256i shifts = _mm256_setr_epi64x(0, 2, 4, 6);
     return _mm256_and_si256(_mm256_srlv_epi64(v, shifts), mask2);
 }
@@ -80,7 +82,7 @@ static inline __m256i unpack_bitplane_32(uint32_t mask32, __m256i shuf_b, __m256
     return _mm256_min_epu8(v, ones8);
 }
 
-// Faster sign-mask unpacker: returns 0xFF (-1) if bit==1 else 0x00 (0); subtracting it adds +1 without ones8!
+// Fast sign-mask unpacker: returns 0xFF (-1) if bit==1 else 0x00 (0); subtracting adds +1 without ones8
 static inline __m256i unpack_bitplane_ff_32(uint32_t mask32, __m256i shuf_b, __m256i bit_m) {
     __m256i v = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)mask32), shuf_b), bit_m);
     return _mm256_cmpeq_epi8(v, bit_m);
@@ -97,6 +99,40 @@ static inline __m256i bp_bitmask_vec() {
         1,2,4,8,16,32,64,(char)128, 1,2,4,8,16,32,64,(char)128);
 }
 
+// DEPTH==3 combine: hi2 in [0..3], b1_ff in {0x00, 0xFF} -> 2*hi2 + bit1 in [0..7]
+static inline __m256i combine_bp3_32(__m256i hi2, __m256i b1_ff) {
+    return _mm256_sub_epi8(_mm256_add_epi8(hi2, hi2), b1_ff);
+}
+
+// Parallel DEPTH==4 combine: hi2 in [0..3], b1_ff/b0_ff in {0x00, 0xFF} -> 4*hi2 + 2*bit1 + bit0 in [0..15]
+// Zero cross-byte spill in _mm256_slli_epi16(hi2, 2) because bits 7..2 of every hi2 byte are 0.
+static inline __m256i combine_bp4_32(__m256i hi2, __m256i b1_ff, __m256i b0_ff) {
+    __m256i hi4 = _mm256_slli_epi16(hi2, 2);
+    __m256i lo2_neg = _mm256_add_epi8(_mm256_add_epi8(b1_ff, b1_ff), b0_ff);
+    return _mm256_sub_epi8(hi4, lo2_neg);
+}
+
+template <int DEPTH>
+static inline __m256i unpack_bp4_at(const uint8_t* STRATA_RESTRICT hi2,
+                                    const uint32_t* STRATA_RESTRICT p1,
+                                    const uint32_t* STRATA_RESTRICT p0,
+                                    size_t idx,
+                                    __m256i mask2, __m256i shuf_b, __m256i bit_m) {
+    __m256i h2 = unpack_hi2_32(hi2, mask2);
+    if constexpr (DEPTH == 4) {
+        __m256i b1 = unpack_bitplane_ff_32(p1[idx], shuf_b, bit_m);
+        __m256i b0 = unpack_bitplane_ff_32(p0[idx], shuf_b, bit_m);
+        return combine_bp4_32(h2, b1, b0);
+    } else if constexpr (DEPTH == 3) {
+        (void)p0;
+        __m256i b1 = unpack_bitplane_ff_32(p1[idx], shuf_b, bit_m);
+        return combine_bp3_32(h2, b1);
+    } else {
+        (void)p1; (void)p0; (void)idx; (void)shuf_b; (void)bit_m;
+        return h2;
+    }
+}
+
 static inline void hsum4_store(__m256 a0, __m256 a1, __m256 a2, __m256 a3,
                                float m0, float m1, float m2, float m3, float* out4) {
     __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
@@ -107,8 +143,19 @@ static inline void hsum4_store(__m256 a0, __m256 a1, __m256 a2, __m256 a3,
     _mm_storeu_ps(out4, _mm_add_ps(res, _mm_set_ps(m3, m2, m1, m0)));
 }
 
+static inline void hsum4_scale_store(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float sc,
+                                     float m0, float m1, float m2, float m3, float bias, float* out4) {
+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    __m128 res = _mm_hadd_ps(_mm_hadd_ps(s0, s1), _mm_hadd_ps(s2, s3));
+    __m128 mv  = _mm_set_ps(m3, m2, m1, m0);
+    _mm_storeu_ps(out4, _mm_add_ps(_mm_mul_ps(_mm_set1_ps(sc), res), _mm_mul_ps(_mm_set1_ps(bias), mv)));
+}
+
 // ============================================================================
-// 4-Row-Unrolled AVX2 GEMV Kernels (b = 2, 3, 4) — templated on Q8Block ({d, qs[32]})
+// 4-Row-Unrolled AVX2 GEMV Kernels (Q4_0, b = 2, 3, 4)
 // ============================================================================
 template <typename Q8Block>
 static inline void dot4_bp2_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
@@ -130,21 +177,21 @@ static inline void dot4_bp2_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
-        float xds  = BP2_SCALE * f16_to_f32(x[b].d);
-        float bias = BP2_BIAS  * x_sums[b];
-        __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
+        const float xd = f16_to_f32(x[b].d);
+        const float xs = x_sums[b];
+        const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
 
         auto step = [&](const BlockBase2& wb, __m256& acc, float& m_acc) {
             float wd = f16_to_f32(wb.d);
-            m_acc += wd * bias;
+            m_acc += wd * xs;
             __m256i u = unpack_hi2_32(wb.hi2, mask2);
             __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xds), _mm256_cvtepi32_ps(p32), acc);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd), _mm256_cvtepi32_ps(p32), acc);
         };
         step(w0[b], acc0, m0); step(w1[b], acc1, m1);
         step(w2[b], acc2, m2); step(w3[b], acc3, m3);
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    hsum4_scale_store(acc0, acc1, acc2, acc3, BP2_SCALE, m0, m1, m2, m3, BP2_BIAS, out4);
 }
 
 template <typename Q8Block>
@@ -171,23 +218,23 @@ static inline void dot4_bp3_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
-        float xds  = BP3_SCALE * f16_to_f32(x[b].d);
-        float bias = BP3_BIAS  * x_sums[b];
-        __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
+        const float xd = f16_to_f32(x[b].d);
+        const float xs = x_sums[b];
+        const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
 
         auto step = [&](const BlockBase2& wb, uint32_t p1m, __m256& acc, float& m_acc) {
             float wd = f16_to_f32(wb.d);
-            m_acc += wd * bias;
+            m_acc += wd * xs;
             __m256i h2 = unpack_hi2_32(wb.hi2, mask2);
             __m256i b1 = unpack_bitplane_ff_32(p1m, shuf_b, bit_m);
-            __m256i u3 = _mm256_sub_epi8(_mm256_add_epi8(h2, h2), b1);
+            __m256i u3 = combine_bp3_32(h2, b1);
             __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u3, qx), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xds), _mm256_cvtepi32_ps(p32), acc);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd), _mm256_cvtepi32_ps(p32), acc);
         };
         step(w0[b], q1_0[b], acc0, m0); step(w1[b], q1_1[b], acc1, m1);
         step(w2[b], q1_2[b], acc2, m2); step(w3[b], q1_3[b], acc3, m3);
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    hsum4_scale_store(acc0, acc1, acc2, acc3, BP3_SCALE, m0, m1, m2, m3, BP3_BIAS, out4);
 }
 
 template <typename Q8Block>
@@ -215,18 +262,17 @@ static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
-        float xd   = f16_to_f32(x[b].d);
-        float bias = BP4_BIAS * x_sums[b];
-        __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
+        const float xd = f16_to_f32(x[b].d);
+        const float xs = x_sums[b];
+        const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
 
         auto step = [&](const BlockBase2& wb, uint32_t p1m, uint32_t p0m, __m256& acc, float& m_acc) {
             float wd = f16_to_f32(wb.d);
-            m_acc += wd * bias;
+            m_acc += wd * xs;
             __m256i h2  = unpack_hi2_32(wb.hi2, mask2);
             __m256i b1  = unpack_bitplane_ff_32(p1m, shuf_b, bit_m);
             __m256i b0v = unpack_bitplane_ff_32(p0m, shuf_b, bit_m);
-            __m256i h3  = _mm256_sub_epi8(_mm256_add_epi8(h2, h2), b1);
-            __m256i u4  = _mm256_sub_epi8(_mm256_add_epi8(h3, h3), b0v);
+            __m256i u4  = combine_bp4_32(h2, b1, b0v);
             __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u4, qx), ones16);
             acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd), _mm256_cvtepi32_ps(p32), acc);
         };
@@ -235,11 +281,10 @@ static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
         step(w2[b], q1_2[b], q0_2[b], acc2, m2);
         step(w3[b], q1_3[b], q0_3[b], acc3, m3);
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    hsum4_scale_store(acc0, acc1, acc2, acc3, 1.0f, m0, m1, m2, m3, BP4_BIAS, out4);
 }
 
-// Template-specialized 1-row sequential AVX2 GEMV (Q4_0): saturates Zen 3 L1/L2 hardware
-// prefetcher cleanly with 0 register spills (1.31x faster than 4-row strided dot4 on Zen 3!)
+// Template-specialized 1-row sequential AVX2 GEMV (Q4_0)
 template <int DEPTH, typename Q8Block>
 static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const uint32_t* STRATA_RESTRICT p1,
@@ -247,30 +292,124 @@ static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const Q8Block* STRATA_RESTRICT x,
                                          const float* STRATA_RESTRICT x_sums,
                                          int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
-    constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
     constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
     __m256 acc = _mm256_setzero_ps();
     float m_acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
-        float wd = f16_to_f32(w[b].d);
-        m_acc += wd * (bias * x_sums[b]);
-        __m256i u = unpack_hi2_32(w[b].hi2, mask2);
-        if constexpr (DEPTH >= 3) {
-            u = _mm256_sub_epi8(_mm256_add_epi8(u, u), unpack_bitplane_ff_32(p1[b], shuf_b, bit_m));
-        }
-        if constexpr (DEPTH >= 4) {
-            u = _mm256_sub_epi8(_mm256_add_epi8(u, u), unpack_bitplane_ff_32(p0[b], shuf_b, bit_m));
-        }
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = f16_to_f32(w[b].d);
+        m_acc += wd * x_sums[b];
+        __m256i u   = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
         __m256i qx  = _mm256_loadu_si256((const __m256i*)x[b].qs);
         __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), ones16);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * sc * f16_to_f32(x[b].d)), _mm256_cvtepi32_ps(p32), acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * f16_to_f32(x[b].d)), _mm256_cvtepi32_ps(p32), acc);
     }
-    return hsum256_ps(acc) + m_acc;
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + bias * m_acc;
+    else                      return sc * hsum256_ps(acc) + bias * m_acc;
+}
+
+// 1-row sequential AVX2 GEMV (Q4_0) with precomputed FP32 x_d (eliminates per-row x[b].d F16C convert)
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                            const uint32_t* STRATA_RESTRICT p1,
+                                            const uint32_t* STRATA_RESTRICT p0,
+                                            const Q8Block* STRATA_RESTRICT x,
+                                            const float* STRATA_RESTRICT x_d,
+                                            const float* STRATA_RESTRICT x_sums,
+                                            int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+    __m256 acc = _mm256_setzero_ps();
+    float m_acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = f16_to_f32(w[b].d);
+        m_acc += wd * x_sums[b];
+        __m256i u   = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
+        __m256i qx  = _mm256_loadu_si256((const __m256i*)x[b].qs);
+        __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), ones16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * x_d[b]), _mm256_cvtepi32_ps(p32), acc);
+    }
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + bias * m_acc;
+    else                      return sc * hsum256_ps(acc) + bias * m_acc;
+}
+
+// 2-row sequential AVX2 GEMV (Q4_0) reusing qx, x_d, x_sums across 2 consecutive weight rows
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w0,
+                                           const uint32_t* STRATA_RESTRICT p1_0,
+                                           const uint32_t* STRATA_RESTRICT p0_0,
+                                           const BlockBase2* STRATA_RESTRICT w1,
+                                           const uint32_t* STRATA_RESTRICT p1_1,
+                                           const uint32_t* STRATA_RESTRICT p0_1,
+                                           const Q8Block* STRATA_RESTRICT x,
+                                           const float* STRATA_RESTRICT x_d,
+                                           const float* STRATA_RESTRICT x_sums,
+                                           float& out0,
+                                           float& out1,
+                                           int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    float m0 = 0.0f, m1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w0 + b + 8), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) {
+            _mm_prefetch((const char*)(p1_0 + b + 16), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p1_1 + b + 16), _MM_HINT_T0);
+        }
+        if constexpr (DEPTH >= 4) {
+            _mm_prefetch((const char*)(p0_0 + b + 16), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p0_1 + b + 16), _MM_HINT_T0);
+        }
+        const float xd = x_d[b];
+        const float xs = x_sums[b];
+        const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
+
+        const float wd0 = f16_to_f32(w0[b].d);
+        m0 += wd0 * xs;
+        __m256i u0 = unpack_bp4_at<DEPTH>(w0[b].hi2, p1_0, p0_0, (size_t)b, mask2, shuf_b, bit_m);
+        __m256i p32_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, qx), ones16);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(wd0 * xd), _mm256_cvtepi32_ps(p32_0), acc0);
+
+        const float wd1 = f16_to_f32(w1[b].d);
+        m1 += wd1 * xs;
+        __m256i u1 = unpack_bp4_at<DEPTH>(w1[b].hi2, p1_1, p0_1, (size_t)b, mask2, shuf_b, bit_m);
+        __m256i p32_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, qx), ones16);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(wd1 * xd), _mm256_cvtepi32_ps(p32_1), acc1);
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = hsum256_ps(acc0) + bias * m0;
+        out1 = hsum256_ps(acc1) + bias * m1;
+    } else {
+        out0 = sc * hsum256_ps(acc0) + bias * m0;
+        out1 = sc * hsum256_ps(acc1) + bias * m1;
+    }
 }
 
 template <typename Q8Block>
@@ -287,9 +426,50 @@ static inline float dot1_bp_q8_avx2(const BlockBase2* STRATA_RESTRICT w,
 }
 
 // ============================================================================
-// Batched B=4 AVX2 GEMM Kernels (b = 2, 3, 4) — Amortizes Weight Unpack 4x!
-// Crucial for MTP Speculative Verification (M=2..6) and Prefill!
+// Batched B=4 AVX2 GEMM Kernels (Q4_0, b = 2, 3, 4) — Amortizes Weight Unpack 4x
 // ============================================================================
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_q8_batch4_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                              const uint32_t* STRATA_RESTRICT p1,
+                                              const uint32_t* STRATA_RESTRICT p0,
+                                              const Q8Block* const* STRATA_RESTRICT xs,
+                                              const float* const* STRATA_RESTRICT xsums,
+                                              float* STRATA_RESTRICT out4,
+                                              int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = f16_to_f32(w[b].d);
+        const __m256i u = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
+
+        auto step = [&](const Q8Block& xb, float xs_b, __m256& acc, float& m_acc) {
+            m_acc += wd * xs_b;
+            __m256i qx  = _mm256_loadu_si256((const __m256i*)xb.qs);
+            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), ones16);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * f16_to_f32(xb.d)), _mm256_cvtepi32_ps(p32), acc);
+        };
+        step(xs[0][b], xsums[0][b], acc0, m0);
+        step(xs[1][b], xsums[1][b], acc1, m1);
+        step(xs[2][b], xsums[2][b], acc2, m2);
+        step(xs[3][b], xsums[3][b], acc3, m3);
+    }
+    hsum4_scale_store(acc0, acc1, acc2, acc3, sc, m0, m1, m2, m3, bias, out4);
+}
+
 template <typename Q8Block>
 static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const uint32_t* STRATA_RESTRICT p1,
@@ -299,97 +479,115 @@ static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const float* const* STRATA_RESTRICT xsums,
                                          float* STRATA_RESTRICT out4,
                                          int K) {
-    const int nb = K >> 5;
-    const __m256i mask2  = _mm256_set1_epi8(0x03);
-    const __m256i ones16 = _mm256_set1_epi16(1);
-    const __m256i ones8  = _mm256_set1_epi8(1);
-    const __m256i shuf_b = bp_shuf_vec();
-    const __m256i bit_m  = bp_bitmask_vec();
-    const float sc   = (depth == 4) ? 1.0f     : (depth == 3) ? BP3_SCALE : BP2_SCALE;
-    const float bias = (depth == 4) ? BP4_BIAS : (depth == 3) ? BP3_BIAS  : BP2_BIAS;
-
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
-
-    for (int b = 0; b < nb; ++b) {
-        float wd   = f16_to_f32(w[b].d);
-        float wds  = wd * sc;
-        float wdb  = wd * bias;
-        __m256i u = unpack_hi2_32(w[b].hi2, mask2);
-        if (depth >= 3) {
-            u = _mm256_or_si256(_mm256_add_epi8(u, u), unpack_bitplane_32(p1[b], shuf_b, bit_m, ones8));
-        }
-        if (depth >= 4) {
-            u = _mm256_or_si256(_mm256_add_epi8(u, u), unpack_bitplane_32(p0[b], shuf_b, bit_m, ones8));
-        }
-
-        auto step = [&](const Q8Block& xb, float xs_b, __m256& acc, float& m_acc) {
-            m_acc += wdb * xs_b;
-            __m256i qx  = _mm256_loadu_si256((const __m256i*)xb.qs);
-            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(wds * f16_to_f32(xb.d)), _mm256_cvtepi32_ps(p32), acc);
-        };
-        step(xs[0][b], xsums[0][b], acc0, m0);
-        step(xs[1][b], xsums[1][b], acc1, m1);
-        step(xs[2][b], xsums[2][b], acc2, m2);
-        step(xs[3][b], xsums[3][b], acc3, m3);
-    }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
-}
-#else // ARM64 NEON / Portable Scalar (Q4_0 bitplanes + shared unpack/dot helpers)
-
-static inline void unpack_hi2_32_arr(const uint8_t* STRATA_RESTRICT hi2, uint8_t u[32]) {
-    for (int i = 0; i < 8; ++i) {
-        uint8_t b = hi2[i];
-        u[i]      = b & 3u;
-        u[i + 8]  = (b >> 2) & 3u;
-        u[i + 16] = (b >> 4) & 3u;
-        u[i + 24] = (b >> 6) & 3u;
-    }
+    if (depth == 4 && p1 && p0) { dot_bp_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
 }
 
-static inline void add_bitplane_32_arr(uint32_t mask32, uint8_t u[32]) {
-    for (int k = 0; k < 32; ++k) {
-        u[k] = (uint8_t)((u[k] << 1) | ((mask32 >> k) & 1u));
-    }
-}
+#elif defined(STRATAMOE_USE_NEON) // Native Vectorized ARM64 NEON (Q4_0 + shared NEON bitplane helpers)
 
-static inline void add_hi2_32_arr(const uint8_t* STRATA_RESTRICT lo2, uint8_t u[32]) {
-    for (int i = 0; i < 8; ++i) {
-        uint8_t b = lo2[i];
-        u[i]      = (uint8_t)((u[i]      << 2) | (b & 3u));
-        u[i + 8]  = (uint8_t)((u[i + 8]  << 2) | ((b >> 2) & 3u));
-        u[i + 16] = (uint8_t)((u[i + 16] << 2) | ((b >> 4) & 3u));
-        u[i + 24] = (uint8_t)((u[i + 24] << 2) | ((b >> 6) & 3u));
-    }
-}
-
-static inline int32_t dot_u8_i8_16(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
-#if defined(STRATAMOE_USE_NEON) && defined(__ARM_FEATURE_DOTPROD)
-    int8x16_t vu = vld1q_s8((const int8_t*)u); // all u[i] <= 63
-    int8x16_t vx = vld1q_s8(qx);
-    return vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vu, vx));
-#elif defined(STRATAMOE_USE_NEON)
-    int8x16_t vu = vld1q_s8((const int8_t*)u);
-    int8x16_t vx = vld1q_s8(qx);
-    int16x8_t p0 = vmull_s8(vget_low_s8(vu),  vget_low_s8(vx));
-    int16x8_t p1 = vmull_s8(vget_high_s8(vu), vget_high_s8(vx));
-    return vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+static inline void strata_neon_prefetch(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
 #else
-    int32_t s = 0;
-    for (int i = 0; i < 16; ++i) s += (int32_t)u[i] * (int32_t)qx[i];
-    return s;
+    (void)p;
 #endif
 }
 
-static inline int32_t dot_u8_i8_32(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
-#if defined(STRATAMOE_USE_NEON) && defined(__ARM_FEATURE_DOTPROD)
-    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vld1q_s8((const int8_t*)u), vld1q_s8(qx));
-    acc = vdotq_s32(acc, vld1q_s8((const int8_t*)(u + 16)), vld1q_s8(qx + 16));
-    return vaddvq_s32(acc);
+static inline int8x16_t bp_neon_shift_lo() {
+    return vcombine_s8(vdup_n_s8(0), vdup_n_s8(-2));
+}
+static inline int8x16_t bp_neon_shift_hi() {
+    return vcombine_s8(vdup_n_s8(-4), vdup_n_s8(-6));
+}
+static inline uint8x16_t bp_neon_shuf_lo() {
+    static const uint8_t k[16] = { 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1 };
+    return vld1q_u8(k);
+}
+static inline uint8x16_t bp_neon_shuf_hi() {
+    static const uint8_t k[16] = { 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3 };
+    return vld1q_u8(k);
+}
+static inline uint8x16_t bp_neon_bitm() {
+    static const uint8_t k[16] = { 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128 };
+    return vld1q_u8(k);
+}
+
+// Vectorized 32-weight hi2 unpack: hi2[0..7] -> u_lo[0..15] (bits 1:0, 3:2) & u_hi[16..31] (bits 5:4, 7:6)
+static inline void unpack_hi2_32_neon(const uint8_t* STRATA_RESTRICT hi2,
+                                      uint8x16_t& u_lo, uint8x16_t& u_hi,
+                                      int8x16_t sh_lo, int8x16_t sh_hi, uint8x16_t mask2) {
+    const uint8x8_t h8 = vld1_u8(hi2);
+    const uint8x16_t h = vcombine_u8(h8, h8);
+    u_lo = vandq_u8(vshlq_u8(h, sh_lo), mask2);
+    u_hi = vandq_u8(vshlq_u8(h, sh_hi), mask2);
+}
+
+// Vectorized 32-bit bitplane unpack: returns 0xFF (-1) where bit==1 else 0x00 (0)
+static inline void unpack_bitplane_ff_32_neon(uint32_t mask32,
+                                              uint8x16_t& b_lo, uint8x16_t& b_hi,
+                                              uint8x16_t shuf_lo, uint8x16_t shuf_hi, uint8x16_t bitm) {
+    const uint8x16_t m = vreinterpretq_u8_u32(vdupq_n_u32(mask32));
+    b_lo = vtstq_u8(vqtbl1q_u8(m, shuf_lo), bitm);
+    b_hi = vtstq_u8(vqtbl1q_u8(m, shuf_hi), bitm);
+}
+
+// Vectorized DEPTH-specialized 4-bit bitplane unpack -> signed int8x16_t in [0..15]
+template <int DEPTH>
+static inline void unpack_bp4_32_neon(const uint8_t* STRATA_RESTRICT hi2,
+                                      const uint32_t* STRATA_RESTRICT p1,
+                                      const uint32_t* STRATA_RESTRICT p0,
+                                      size_t idx,
+                                      int8x16_t& u_lo, int8x16_t& u_hi,
+                                      int8x16_t sh_lo, int8x16_t sh_hi, uint8x16_t mask2,
+                                      uint8x16_t shuf_lo, uint8x16_t shuf_hi, uint8x16_t bitm) {
+    uint8x16_t h_lo, h_hi;
+    unpack_hi2_32_neon(hi2, h_lo, h_hi, sh_lo, sh_hi, mask2);
+    if constexpr (DEPTH == 4) {
+        uint8x16_t b1_lo, b1_hi, b0_lo, b0_hi;
+        unpack_bitplane_ff_32_neon(p1[idx], b1_lo, b1_hi, shuf_lo, shuf_hi, bitm);
+        unpack_bitplane_ff_32_neon(p0[idx], b0_lo, b0_hi, shuf_lo, shuf_hi, bitm);
+        int8x16_t b1s_lo = vreinterpretq_s8_u8(b1_lo), b1s_hi = vreinterpretq_s8_u8(b1_hi);
+        int8x16_t lo2_lo = vaddq_s8(vaddq_s8(b1s_lo, b1s_lo), vreinterpretq_s8_u8(b0_lo));
+        int8x16_t lo2_hi = vaddq_s8(vaddq_s8(b1s_hi, b1s_hi), vreinterpretq_s8_u8(b0_hi));
+        u_lo = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_lo), 2), lo2_lo);
+        u_hi = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_hi), 2), lo2_hi);
+    } else if constexpr (DEPTH == 3) {
+        (void)p0;
+        uint8x16_t b1_lo, b1_hi;
+        unpack_bitplane_ff_32_neon(p1[idx], b1_lo, b1_hi, shuf_lo, shuf_hi, bitm);
+        u_lo = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_lo), 1), vreinterpretq_s8_u8(b1_lo));
+        u_hi = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_hi), 1), vreinterpretq_s8_u8(b1_hi));
+    } else {
+        (void)p1; (void)p0; (void)idx; (void)shuf_lo; (void)shuf_hi; (void)bitm;
+        u_lo = vreinterpretq_s8_u8(h_lo);
+        u_hi = vreinterpretq_s8_u8(h_hi);
+    }
+}
+
+static inline int32x4_t dot_s8_16_acc_neon(int32x4_t acc, int8x16_t a, int8x16_t b) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return vdotq_s32(acc, a, b);
 #else
-    return dot_u8_i8_16(u, qx) + dot_u8_i8_16(u + 16, qx + 16);
+    int16x8_t p0 = vmull_s8(vget_low_s8(a),  vget_low_s8(b));
+    int16x8_t p1 = vmull_s8(vget_high_s8(a), vget_high_s8(b));
+    return vaddq_s32(acc, vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+#endif
+}
+
+static inline int32x4_t dot_s8_32_acc_neon(int32x4_t acc,
+                                           int8x16_t a0, int8x16_t a1,
+                                           int8x16_t b0, int8x16_t b1) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    acc = vdotq_s32(acc, a0, b0);
+    acc = vdotq_s32(acc, a1, b1);
+    return acc;
+#else
+    int16x8_t p0 = vmull_s8(vget_low_s8(a0),  vget_low_s8(b0));
+    p0 = vmlal_s8(p0, vget_high_s8(a0), vget_high_s8(b0));
+    int16x8_t p1 = vmull_s8(vget_low_s8(a1),  vget_low_s8(b1));
+    p1 = vmlal_s8(p1, vget_high_s8(a1), vget_high_s8(b1));
+    return vaddq_s32(acc, vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
 #endif
 }
 
@@ -400,20 +598,130 @@ static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const Q8Block* STRATA_RESTRICT x,
                                          const float* STRATA_RESTRICT x_sums,
                                          int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 5;
-    constexpr float sc = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
-    constexpr float bi = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS : BP2_BIAS;
-    float acc = 0.0f;
-    alignas(16) uint8_t u[32];
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    float m_acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
         const float wd = f16_to_f32(w[b].d);
-        unpack_hi2_32_arr(w[b].hi2, u);
-        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
-        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
-        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
-        acc += wd * (sc * f16_to_f32(x[b].d) * (float)sumi + bi * x_sums[b]);
+        m_acc += wd * x_sums[b];
+        int8x16_t u_lo, u_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, u_lo, u_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+        int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(p32), vdupq_n_f32(wd * f16_to_f32(x[b].d)));
     }
-    return acc;
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc) + bias * m_acc;
+    else                      return sc * vaddvq_f32(acc) + bias * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                            const uint32_t* STRATA_RESTRICT p1,
+                                            const uint32_t* STRATA_RESTRICT p0,
+                                            const Q8Block* STRATA_RESTRICT x,
+                                            const float* STRATA_RESTRICT x_d,
+                                            const float* STRATA_RESTRICT x_sums,
+                                            int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    float m_acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
+        const float wd = f16_to_f32(w[b].d);
+        m_acc += wd * x_sums[b];
+        int8x16_t u_lo, u_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, u_lo, u_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+        int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(p32), vdupq_n_f32(wd * x_d[b]));
+    }
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc) + bias * m_acc;
+    else                      return sc * vaddvq_f32(acc) + bias * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w0,
+                                           const uint32_t* STRATA_RESTRICT p1_0,
+                                           const uint32_t* STRATA_RESTRICT p0_0,
+                                           const BlockBase2* STRATA_RESTRICT w1,
+                                           const uint32_t* STRATA_RESTRICT p1_1,
+                                           const uint32_t* STRATA_RESTRICT p0_1,
+                                           const Q8Block* STRATA_RESTRICT x,
+                                           const float* STRATA_RESTRICT x_d,
+                                           const float* STRATA_RESTRICT x_sums,
+                                           float& out0,
+                                           float& out1,
+                                           int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float m0 = 0.0f, m1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w0 + b + 8);
+        strata_neon_prefetch(w1 + b + 8);
+        const float xd = x_d[b];
+        const float xs = x_sums[b];
+        const int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        const int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+
+        const float wd0 = f16_to_f32(w0[b].d);
+        m0 += wd0 * xs;
+        int8x16_t u0_lo, u0_hi;
+        unpack_bp4_32_neon<DEPTH>(w0[b].hi2, p1_0, p0_0, (size_t)b, u0_lo, u0_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int32x4_t p32_0 = dot_s8_32_acc_neon(vdupq_n_s32(0), u0_lo, u0_hi, qx_lo, qx_hi);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(p32_0), vdupq_n_f32(wd0 * xd));
+
+        const float wd1 = f16_to_f32(w1[b].d);
+        m1 += wd1 * xs;
+        int8x16_t u1_lo, u1_hi;
+        unpack_bp4_32_neon<DEPTH>(w1[b].hi2, p1_1, p0_1, (size_t)b, u1_lo, u1_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int32x4_t p32_1 = dot_s8_32_acc_neon(vdupq_n_s32(0), u1_lo, u1_hi, qx_lo, qx_hi);
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(p32_1), vdupq_n_f32(wd1 * xd));
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = vaddvq_f32(acc0) + bias * m0;
+        out1 = vaddvq_f32(acc1) + bias * m1;
+    } else {
+        out0 = sc * vaddvq_f32(acc0) + bias * m0;
+        out1 = sc * vaddvq_f32(acc1) + bias * m1;
+    }
 }
 
 template <typename Q8Block>
@@ -462,6 +770,47 @@ static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
     for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<4>(b0 + r * blk_stride, p1_0 + r * blk_stride, p0_0 + r * blk_stride, x, x_sums, K);
 }
 
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_q8_batch4_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                              const uint32_t* STRATA_RESTRICT p1,
+                                              const uint32_t* STRATA_RESTRICT p0,
+                                              const Q8Block* const* STRATA_RESTRICT xs,
+                                              const float* const* STRATA_RESTRICT xsums,
+                                              float* STRATA_RESTRICT out4,
+                                              int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f     : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bias = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS  : BP2_BIAS;
+
+    float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+    float m_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
+        const float wd = f16_to_f32(w[b].d);
+        int8x16_t u_lo, u_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, u_lo, u_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        for (int t = 0; t < 4; ++t) {
+            m_acc[t] += wd * xsums[t][b];
+            int8x16_t qx_lo = vld1q_s8(xs[t][b].qs);
+            int8x16_t qx_hi = vld1q_s8(xs[t][b].qs + 16);
+            int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(p32), vdupq_n_f32(wd * f16_to_f32(xs[t][b].d)));
+        }
+    }
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = vaddvq_f32(acc[t]) + bias * m_acc[t];
+        else                      out4[t] = sc * vaddvq_f32(acc[t]) + bias * m_acc[t];
+    }
+}
+
 template <typename Q8Block>
 static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const uint32_t* STRATA_RESTRICT p1,
@@ -471,24 +820,213 @@ static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
                                          const float* const* STRATA_RESTRICT xsums,
                                          float* STRATA_RESTRICT out4,
                                          int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
+}
+
+#else // Portable Scalar (Q4_0 bitplanes + shared scalar unpack/dot helpers)
+
+static inline void unpack_hi2_32_arr(const uint8_t* STRATA_RESTRICT hi2, uint8_t u[32]) {
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = hi2[i];
+        u[i]      = b & 3u;
+        u[i + 8]  = (b >> 2) & 3u;
+        u[i + 16] = (b >> 4) & 3u;
+        u[i + 24] = (b >> 6) & 3u;
+    }
+}
+
+static inline void add_bitplane_32_arr(uint32_t mask32, uint8_t u[32]) {
+    for (int k = 0; k < 32; ++k) {
+        u[k] = (uint8_t)((u[k] << 1) | ((mask32 >> k) & 1u));
+    }
+}
+
+static inline void add_hi2_32_arr(const uint8_t* STRATA_RESTRICT lo2, uint8_t u[32]) {
+    for (int i = 0; i < 8; ++i) {
+        uint8_t b = lo2[i];
+        u[i]      = (uint8_t)((u[i]      << 2) | (b & 3u));
+        u[i + 8]  = (uint8_t)((u[i + 8]  << 2) | ((b >> 2) & 3u));
+        u[i + 16] = (uint8_t)((u[i + 16] << 2) | ((b >> 4) & 3u));
+        u[i + 24] = (uint8_t)((u[i + 24] << 2) | ((b >> 6) & 3u));
+    }
+}
+
+static inline int32_t dot_u8_i8_16(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
+    int32_t s = 0;
+    for (int i = 0; i < 16; ++i) s += (int32_t)u[i] * (int32_t)qx[i];
+    return s;
+}
+
+static inline int32_t dot_u8_i8_32(const uint8_t* STRATA_RESTRICT u, const int8_t* STRATA_RESTRICT qx) {
+    int32_t s = 0;
+    for (int i = 0; i < 32; ++i) s += (int32_t)u[i] * (int32_t)qx[i];
+    return s;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_q8_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
+                                         int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 5;
-    const float sc = (depth == 4) ? 1.0f : (depth == 3) ? BP3_SCALE : BP2_SCALE;
-    const float bi = (depth == 4) ? BP4_BIAS : (depth == 3) ? BP3_BIAS : BP2_BIAS;
+    [[maybe_unused]] constexpr float sc = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bi = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS : BP2_BIAS;
+    float acc = 0.0f, m_acc = 0.0f;
+    uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = f16_to_f32(w[b].d);
+        m_acc += wd * x_sums[b];
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
+        acc += wd * f16_to_f32(x[b].d) * (float)sumi;
+    }
+    if constexpr (DEPTH == 4) return acc + bi * m_acc;
+    else                      return sc * acc + bi * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                            const uint32_t* STRATA_RESTRICT p1,
+                                            const uint32_t* STRATA_RESTRICT p0,
+                                            const Q8Block* STRATA_RESTRICT x,
+                                            const float* STRATA_RESTRICT x_d,
+                                            const float* STRATA_RESTRICT x_sums,
+                                            int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    [[maybe_unused]] constexpr float sc = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bi = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS : BP2_BIAS;
+    float acc = 0.0f, m_acc = 0.0f;
+    uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = f16_to_f32(w[b].d);
+        m_acc += wd * x_sums[b];
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
+        acc += wd * x_d[b] * (float)sumi;
+    }
+    if constexpr (DEPTH == 4) return acc + bi * m_acc;
+    else                      return sc * acc + bi * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_q8_xd_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w0,
+                                           const uint32_t* STRATA_RESTRICT p1_0,
+                                           const uint32_t* STRATA_RESTRICT p0_0,
+                                           const BlockBase2* STRATA_RESTRICT w1,
+                                           const uint32_t* STRATA_RESTRICT p1_1,
+                                           const uint32_t* STRATA_RESTRICT p0_1,
+                                           const Q8Block* STRATA_RESTRICT x,
+                                           const float* STRATA_RESTRICT x_d,
+                                           const float* STRATA_RESTRICT x_sums,
+                                           float& out0,
+                                           float& out1,
+                                           int K) {
+    out0 = dot1_bp_q8_xd_tmpl_avx2<DEPTH>(w0, p1_0, p0_0, x, x_d, x_sums, K);
+    out1 = dot1_bp_q8_xd_tmpl_avx2<DEPTH>(w1, p1_1, p0_1, x, x_d, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline float dot1_bp_q8_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                    const uint32_t* STRATA_RESTRICT p1,
+                                    const uint32_t* STRATA_RESTRICT p0,
+                                    int depth,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
+    if (depth >= 3 && p1)       return dot1_bp_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
+    return dot1_bp_q8_tmpl_avx2<2>(w, nullptr, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp2_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<2>(b0 + r * blk_stride, nullptr, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp3_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<3>(b0 + r * blk_stride, p1_0 + r * blk_stride, nullptr, x, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline void dot4_bp4_q8_avx2(const BlockBase2* STRATA_RESTRICT b0,
+                                    const uint32_t* STRATA_RESTRICT p1_0,
+                                    const uint32_t* STRATA_RESTRICT p0_0,
+                                    size_t blk_stride,
+                                    const Q8Block* STRATA_RESTRICT x,
+                                    const float* STRATA_RESTRICT x_sums,
+                                    float* STRATA_RESTRICT out4,
+                                    int K) {
+    for (int r = 0; r < 4; ++r) out4[r] = dot1_bp_q8_tmpl_avx2<4>(b0 + r * blk_stride, p1_0 + r * blk_stride, p0_0 + r * blk_stride, x, x_sums, K);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_q8_batch4_tmpl_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                              const uint32_t* STRATA_RESTRICT p1,
+                                              const uint32_t* STRATA_RESTRICT p0,
+                                              const Q8Block* const* STRATA_RESTRICT xs,
+                                              const float* const* STRATA_RESTRICT xsums,
+                                              float* STRATA_RESTRICT out4,
+                                              int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    [[maybe_unused]] constexpr float sc = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP3_SCALE : BP2_SCALE;
+    constexpr float bi = (DEPTH == 4) ? BP4_BIAS : (DEPTH == 3) ? BP3_BIAS : BP2_BIAS;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    alignas(16) uint8_t u[32];
+    float m_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const float wd = f16_to_f32(w[b].d);
         unpack_hi2_32_arr(w[b].hi2, u);
-        if (depth >= 3) add_bitplane_32_arr(p1[b], u);
-        if (depth >= 4) add_bitplane_32_arr(p0[b], u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
         for (int t = 0; t < 4; ++t) {
+            m_acc[t] += wd * xsums[t][b];
             int32_t sumi = dot_u8_i8_32(u, xs[t][b].qs);
-            acc[t] += wd * (sc * f16_to_f32(xs[t][b].d) * (float)sumi + bi * xsums[t][b]);
+            acc[t] += wd * f16_to_f32(xs[t][b].d) * (float)sumi;
         }
     }
-    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = acc[t] + bi * m_acc[t];
+        else                      out4[t] = sc * acc[t] + bi * m_acc[t];
+    }
 }
-#endif // STRATAMOE_USE_AVX2 (Q4_0)
+
+template <typename Q8Block>
+static inline void dot_bp_q8_batch4_avx2(const BlockBase2* STRATA_RESTRICT w,
+                                         const uint32_t* STRATA_RESTRICT p1,
+                                         const uint32_t* STRATA_RESTRICT p0,
+                                         int depth,
+                                         const Q8Block* const* STRATA_RESTRICT xs,
+                                         const float* const* STRATA_RESTRICT xsums,
+                                         float* STRATA_RESTRICT out4,
+                                         int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
+}
+#endif // Q4_0
 
 // ============================================================================
 // MSB-Q4_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
@@ -596,77 +1134,194 @@ static inline int32_t hsum_epi32_128(__m128i v) {
     return _mm_cvtsi128_si32(t);
 }
 
+// Pure-SIMD 16-bit lane broadcast shuffle mask for Q4_K / Q5_K scales (0 GP->XMM crossings in sb loop!)
+static inline __m256i bp_q4k_scale_shuf(int sb) {
+    alignas(32) static const uint8_t k_shuf[8][32] = {
+        { 0,1, 0,1, 0,1, 0,1, 0,1, 0,1, 0,1, 0,1,  0,1, 0,1, 0,1, 0,1, 0,1, 0,1, 0,1, 0,1 },
+        { 2,3, 2,3, 2,3, 2,3, 2,3, 2,3, 2,3, 2,3,  2,3, 2,3, 2,3, 2,3, 2,3, 2,3, 2,3, 2,3 },
+        { 4,5, 4,5, 4,5, 4,5, 4,5, 4,5, 4,5, 4,5,  4,5, 4,5, 4,5, 4,5, 4,5, 4,5, 4,5, 4,5 },
+        { 6,7, 6,7, 6,7, 6,7, 6,7, 6,7, 6,7, 6,7,  6,7, 6,7, 6,7, 6,7, 6,7, 6,7, 6,7, 6,7 },
+        { 8,9, 8,9, 8,9, 8,9, 8,9, 8,9, 8,9, 8,9,  8,9, 8,9, 8,9, 8,9, 8,9, 8,9, 8,9, 8,9 },
+        {10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11},
+        {12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13},
+        {14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15}
+    };
+    return _mm256_loadu_si256((const __m256i*)k_shuf[sb]);
+}
+
+static inline void decode_q4k_scales_avx2(const uint8_t* STRATA_RESTRICT scales,
+                                          __m128i& sc_16, __m128i& mn_16) {
+    uint32_t u0, u1, u2;
+    memcpy(&u0, scales + 0, 4);
+    memcpy(&u1, scales + 4, 4);
+    memcpy(&u2, scales + 8, 4);
+    uint32_t sc_lo = u0 & 0x3f3f3f3fu;
+    uint32_t mn_lo = u1 & 0x3f3f3f3fu;
+    uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
+    uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
+    uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
+    uint64_t mn64 = (uint64_t)mn_lo | ((uint64_t)mn_hi << 32);
+    sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
+    mn_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)mn64));
+}
+
 // Template-specialized 1-row sequential AVX2 GEMV (MSB-Q4_K):
-// Hoists all 8 scales & mins out of the inner sub-block loop via branchless 32-bit bit-tricks,
-// computes min/scale bsum dots in SIMD (_mm_hadd_epi16 + _mm_madd_epi16), and keeps a single
-// sequential stream for Base/P1/P0 (1.44x–1.88x faster than 4-row strided dot4 on Zen 3!).
+// Zero GP->XMM scale crossings via _mm256_broadcastsi128_si256 + _mm256_shuffle_epi8.
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
                                                 const uint32_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8; // K / 256
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
-    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
-    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
 
     __m256 acc = _mm256_setzero_ps();
     float m_acc = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+
         const BlockBaseQ4K& wb = w[b];
         const float xd = x[b].d;
         const size_t pb = (size_t)b * 8;
 
-        // Decode all 8x6-bit scales & mins branchlessly from 12 bytes
-        uint32_t u0, u1, u2;
-        memcpy(&u0, wb.scales + 0, 4);
-        memcpy(&u1, wb.scales + 4, 4);
-        memcpy(&u2, wb.scales + 8, 4);
-        uint32_t sc_lo = u0 & 0x3f3f3f3fu;
-        uint32_t mn_lo = u1 & 0x3f3f3f3fu;
-        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
-        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
-        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
-        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
-        __m128i s_sb8 = _mm_hadd_epi16(
+        __m128i sc_16, mn_16;
+        decode_q4k_scales_avx2(wb.scales, sc_16, mn_16);
+        const __m128i s_sb8 = _mm_hadd_epi16(
             _mm_loadu_si128((const __m128i*)(x[b].bsums + 0)),
             _mm_loadu_si128((const __m128i*)(x[b].bsums + 8)));
 
-        int32_t sum_m = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
-        int32_t sum_sc_bsum = 0;
+        const int32_t sum_m = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
         if constexpr (DEPTH < 4) {
-            __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
             sum_sc_bsum = hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8));
         }
 
+        const __m256i sc_vec = _mm256_broadcastsi128_si256(sc_16);
         __m256i sumi = _mm256_setzero_si256();
         for (int sb = 0; sb < 8; ++sb) {
-            __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
-            __m256i u  = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
-            if constexpr (DEPTH >= 3) {
-                __m256i b1 = unpack_bitplane_ff_32(p1[pb + sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b1);
-            }
-            if constexpr (DEPTH >= 4) {
-                __m256i b0v = unpack_bitplane_ff_32(p0[pb + sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b0v);
-            }
-            int16_t scv = (int16_t)((sc64 >> (sb * 8)) & 0xFFu);
-            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), _mm256_set1_epi16(scv)));
+            __m256i qx  = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+            __m256i u   = unpack_bp4_at<DEPTH>(wb.hi2 + sb * 8, p1, p0, pb + (size_t)sb, mask2, shuf_b, bit_m);
+            __m256i scv = _mm256_shuffle_epi8(sc_vec, bp_q4k_scale_shuf(sb));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), scv));
         }
         const float wd = f16_to_f32(wb.d);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd * a_mul), _mm256_cvtepi32_ps(sumi), acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd), _mm256_cvtepi32_ps(sumi), acc);
         if constexpr (DEPTH < 4) {
             m_acc += xd * (wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
         } else {
             m_acc -= xd * f16_to_f32(wb.dmin) * (float)sum_m;
         }
     }
-    return hsum256_ps(acc) + m_acc;
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + m_acc;
+    else                      return a_mul * hsum256_ps(acc) + m_acc;
+}
+
+// 2-row sequential AVX2 GEMV (MSB-Q4_K): reuses qx and s_sb8 across 2 rows with pure-SIMD scale broadcast
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint32_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ4K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint32_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    float m_acc0 = 0.0f, m_acc1 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w0 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w0 + b + 2) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) {
+            _mm_prefetch((const char*)(p1_0 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p1_1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        }
+        if constexpr (DEPTH >= 4) {
+            _mm_prefetch((const char*)(p0_0 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p0_1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        }
+
+        const BlockBaseQ4K& wb0 = w0[b];
+        const BlockBaseQ4K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const size_t pb = (size_t)b * 8;
+
+        __m128i sc_16_0, mn_16_0, sc_16_1, mn_16_1;
+        decode_q4k_scales_avx2(wb0.scales, sc_16_0, mn_16_0);
+        decode_q4k_scales_avx2(wb1.scales, sc_16_1, mn_16_1);
+
+        const __m128i s_sb8 = _mm_hadd_epi16(
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 0)),
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 8)));
+
+        const int32_t sum_m0 = hsum_epi32_128(_mm_madd_epi16(mn_16_0, s_sb8));
+        const int32_t sum_m1 = hsum_epi32_128(_mm_madd_epi16(mn_16_1, s_sb8));
+        [[maybe_unused]] int32_t sum_sc0 = 0, sum_sc1 = 0;
+        if constexpr (DEPTH < 4) {
+            sum_sc0 = hsum_epi32_128(_mm_madd_epi16(sc_16_0, s_sb8));
+            sum_sc1 = hsum_epi32_128(_mm_madd_epi16(sc_16_1, s_sb8));
+        }
+
+        const __m256i sc_vec0 = _mm256_broadcastsi128_si256(sc_16_0);
+        const __m256i sc_vec1 = _mm256_broadcastsi128_si256(sc_16_1);
+        __m256i sumi0 = _mm256_setzero_si256();
+        __m256i sumi1 = _mm256_setzero_si256();
+
+        for (int sb = 0; sb < 8; ++sb) {
+            const __m256i shuf_sc = bp_q4k_scale_shuf(sb);
+            const __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+
+            __m256i u0 = unpack_bp4_at<DEPTH>(wb0.hi2 + sb * 8, p1_0, p0_0, pb + (size_t)sb, mask2, shuf_b, bit_m);
+            __m256i scv0 = _mm256_shuffle_epi8(sc_vec0, shuf_sc);
+            sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(_mm256_maddubs_epi16(u0, qx), scv0));
+
+            __m256i u1 = unpack_bp4_at<DEPTH>(wb1.hi2 + sb * 8, p1_1, p0_1, pb + (size_t)sb, mask2, shuf_b, bit_m);
+            __m256i scv1 = _mm256_shuffle_epi8(sc_vec1, shuf_sc);
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(_mm256_maddubs_epi16(u1, qx), scv1));
+        }
+
+        const float wd0 = f16_to_f32(wb0.d);
+        const float wd1 = f16_to_f32(wb1.d);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd1), _mm256_cvtepi32_ps(sumi1), acc1);
+        if constexpr (DEPTH < 4) {
+            m_acc0 += xd * (wd0 * c_off * (float)sum_sc0 - f16_to_f32(wb0.dmin) * (float)sum_m0);
+            m_acc1 += xd * (wd1 * c_off * (float)sum_sc1 - f16_to_f32(wb1.dmin) * (float)sum_m1);
+        } else {
+            m_acc0 -= xd * f16_to_f32(wb0.dmin) * (float)sum_m0;
+            m_acc1 -= xd * f16_to_f32(wb1.dmin) * (float)sum_m1;
+        }
+    }
+
+    if constexpr (DEPTH == 4) {
+        out0 = hsum256_ps(acc0) + m_acc0;
+        out1 = hsum256_ps(acc1) + m_acc1;
+    } else {
+        out0 = a_mul * hsum256_ps(acc0) + m_acc0;
+        out1 = a_mul * hsum256_ps(acc1) + m_acc1;
+    }
 }
 
 template <typename Q8KBlock>
@@ -689,83 +1344,92 @@ static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT b0
                                           const Q8KBlock* STRATA_RESTRICT x,
                                           float* STRATA_RESTRICT out4,
                                           int K) {
-    const int nb = K >> 8;
     const size_t p_stride = blk_stride * 8;
+    dot2_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 0 * blk_stride, p1_0 ? (p1_0 + 0 * p_stride) : nullptr, p0_0 ? (p0_0 + 0 * p_stride) : nullptr,
+        b0 + 1 * blk_stride, p1_0 ? (p1_0 + 1 * p_stride) : nullptr, p0_0 ? (p0_0 + 1 * p_stride) : nullptr,
+        x, out4[0], out4[1], K);
+    dot2_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 2 * blk_stride, p1_0 ? (p1_0 + 2 * p_stride) : nullptr, p0_0 ? (p0_0 + 2 * p_stride) : nullptr,
+        b0 + 3 * blk_stride, p1_0 ? (p1_0 + 3 * p_stride) : nullptr, p0_0 ? (p0_0 + 3 * p_stride) : nullptr,
+        x, out4[2], out4[3], K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q4_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint32_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
-    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
-    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
-
-    const BlockBaseQ4K* w0 = b0 + 0 * blk_stride;
-    const BlockBaseQ4K* w1 = b0 + 1 * blk_stride;
-    const BlockBaseQ4K* w2 = b0 + 2 * blk_stride;
-    const BlockBaseQ4K* w3 = b0 + 3 * blk_stride;
-    const uint32_t* q1_0 = p1_0 ? (p1_0 + 0 * p_stride) : nullptr;
-    const uint32_t* q1_1 = p1_0 ? (p1_0 + 1 * p_stride) : nullptr;
-    const uint32_t* q1_2 = p1_0 ? (p1_0 + 2 * p_stride) : nullptr;
-    const uint32_t* q1_3 = p1_0 ? (p1_0 + 3 * p_stride) : nullptr;
-    const uint32_t* q0_0 = p0_0 ? (p0_0 + 0 * p_stride) : nullptr;
-    const uint32_t* q0_1 = p0_0 ? (p0_0 + 1 * p_stride) : nullptr;
-    const uint32_t* q0_2 = p0_0 ? (p0_0 + 2 * p_stride) : nullptr;
-    const uint32_t* q0_3 = p0_0 ? (p0_0 + 3 * p_stride) : nullptr;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
 
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
-        const float xd = x[b].d;
-        const size_t pb = (size_t)b * 8;
-        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
-        int32_t sm0 = 0, sm1 = 0, sm2 = 0, sm3 = 0;
-        int32_t sc0 = 0, sc1 = 0, sc2 = 0, sc3 = 0;
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 8), _MM_HINT_T0);
 
-        for (int sb = 0; sb < 8; ++sb) {
-            const int32_t s_sb = (int32_t)x[b].bsums[2 * sb] + (int32_t)x[b].bsums[2 * sb + 1];
-            const __m256i qx   = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+        const BlockBaseQ4K& wb = w[b];
+        const float wd   = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        const size_t pb  = (size_t)b * 8;
 
-            auto step_row = [&](const BlockBaseQ4K& wb, const uint32_t* rp1, const uint32_t* rp0,
-                                __m256i& si, int32_t& sm, int32_t& ssc) {
-                uint8_t sc, m;
-                get_scale_min_k4_u8(sb, wb.scales, sc, m);
-                sm += (int32_t)m * s_sb;
-                if constexpr (DEPTH < 4) ssc += (int32_t)sc * s_sb;
-                __m256i u = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
-                if constexpr (DEPTH >= 3) {
-                    __m256i b1 = unpack_bitplane_ff_32(rp1[pb + sb], shuf_b, bit_m);
-                    u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b1);
-                }
-                if constexpr (DEPTH >= 4) {
-                    __m256i b0v = unpack_bitplane_ff_32(rp0[pb + sb], shuf_b, bit_m);
-                    u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b0v);
-                }
-                __m256i p16 = _mm256_maddubs_epi16(u, qx);
-                si = _mm256_add_epi32(si, _mm256_madd_epi16(p16, _mm256_set1_epi16((int16_t)sc)));
-            };
-            step_row(w0[b], q1_0, q0_0, s0, sm0, sc0);
-            step_row(w1[b], q1_1, q0_1, s1, sm1, sc1);
-            step_row(w2[b], q1_2, q0_2, s2, sm2, sc2);
-            step_row(w3[b], q1_3, q0_3, s3, sm3, sc3);
+        __m128i sc_16, mn_16;
+        decode_q4k_scales_avx2(wb.scales, sc_16, mn_16);
+
+        int32_t sm[4];
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
+        for (int idx = 0; idx < 4; ++idx) {
+            __m128i s_sb8 = _mm_hadd_epi16(
+                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 0)),
+                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 8)));
+            sm[idx] = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+            if constexpr (DEPTH < 4) ssc[idx] = hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8));
         }
 
-        auto fin_row = [&](const BlockBaseQ4K& wb, __m256i si, int32_t sm, int32_t ssc,
-                           __m256& acc, float& ma) {
-            const float wd = f16_to_f32(wb.d);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd * a_mul), _mm256_cvtepi32_ps(si), acc);
-            if constexpr (DEPTH < 4) {
-                ma += xd * (wd * c_off * (float)ssc - f16_to_f32(wb.dmin) * (float)sm);
-            } else {
-                ma -= xd * f16_to_f32(wb.dmin) * (float)sm;
-            }
-        };
-        fin_row(w0[b], s0, sm0, sc0, acc0, m0);
-        fin_row(w1[b], s1, sm1, sc1, acc1, m1);
-        fin_row(w2[b], s2, sm2, sc2, acc2, m2);
-        fin_row(w3[b], s3, sm3, sc3, acc3, m3);
+        const __m256i sc_vec = _mm256_broadcastsi128_si256(sc_16);
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+
+        for (int sb = 0; sb < 8; ++sb) {
+            const __m256i scv = _mm256_shuffle_epi8(sc_vec, bp_q4k_scale_shuf(sb));
+            const __m256i u   = unpack_bp4_at<DEPTH>(wb.hi2 + sb * 8, p1, p0, pb + (size_t)sb, mask2, shuf_b, bit_m);
+            auto step = [&](int idx, __m256i& si) {
+                __m256i qx  = _mm256_loadu_si256((const __m256i*)(xs[idx][b].qs + sb * 32));
+                __m256i p16 = _mm256_maddubs_epi16(u, qx);
+                si = _mm256_add_epi32(si, _mm256_madd_epi16(p16, scv));
+            };
+            step(0, s0); step(1, s1); step(2, s2); step(3, s3);
+        }
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xs[0][b].d * wd), _mm256_cvtepi32_ps(s0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xs[1][b].d * wd), _mm256_cvtepi32_ps(s1), acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(xs[2][b].d * wd), _mm256_cvtepi32_ps(s2), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(xs[3][b].d * wd), _mm256_cvtepi32_ps(s3), acc3);
+        if constexpr (DEPTH < 4) {
+            m0 += xs[0][b].d * (wd * c_off * (float)ssc[0] - wmin * (float)sm[0]);
+            m1 += xs[1][b].d * (wd * c_off * (float)ssc[1] - wmin * (float)sm[1]);
+            m2 += xs[2][b].d * (wd * c_off * (float)ssc[2] - wmin * (float)sm[2]);
+            m3 += xs[3][b].d * (wd * c_off * (float)ssc[3] - wmin * (float)sm[3]);
+        } else {
+            m0 -= xs[0][b].d * wmin * (float)sm[0];
+            m1 -= xs[1][b].d * wmin * (float)sm[1];
+            m2 -= xs[2][b].d * wmin * (float)sm[2];
+            m3 -= xs[3][b].d * wmin * (float)sm[3];
+        }
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    if constexpr (DEPTH == 4) hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    else                      hsum4_scale_store(acc0, acc1, acc2, acc3, a_mul, m0, m1, m2, m3, 1.0f, out4);
 }
 
 template <typename Q8KBlock>
@@ -776,94 +1440,310 @@ static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTR
                                                 const Q8KBlock* const* STRATA_RESTRICT xs,
                                                 float* STRATA_RESTRICT out4,
                                                 int K) {
-    const int nb = K >> 8;
-    const __m256i mask2  = _mm256_set1_epi8(0x03);
-    const __m256i shuf_b = bp_shuf_vec();
-    const __m256i bit_m  = bp_bitmask_vec();
-    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
-    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
-
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
-
-    for (int b = 0; b < nb; ++b) {
-        const BlockBaseQ4K& wb = w[b];
-        const float wd   = f16_to_f32(wb.d);
-        const float wmin = f16_to_f32(wb.dmin);
-        const uint32_t* p1_b = p1 ? (p1 + (size_t)b * 8) : nullptr;
-        const uint32_t* p0_b = p0 ? (p0 + (size_t)b * 8) : nullptr;
-
-        uint32_t u0, u1, u2;
-        memcpy(&u0, wb.scales + 0, 4);
-        memcpy(&u1, wb.scales + 4, 4);
-        memcpy(&u2, wb.scales + 8, 4);
-        uint32_t sc_lo = u0 & 0x3f3f3f3fu, mn_lo = u1 & 0x3f3f3f3fu;
-        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
-        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
-        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
-        __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
-        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
-
-        int32_t sm[4], ssc[4];
-        for (int idx = 0; idx < 4; ++idx) {
-            __m128i s_sb8 = _mm_hadd_epi16(
-                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 0)),
-                _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 8)));
-            sm[idx]  = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
-            ssc[idx] = (depth < 4) ? hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8)) : 0;
-        }
-
-        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
-
-        for (int sb = 0; sb < 8; ++sb) {
-            __m256i scv = _mm256_set1_epi16((int16_t)((sc64 >> (sb * 8)) & 0xFFu));
-            __m256i u = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
-            if (depth >= 3) {
-                __m256i b1 = unpack_bitplane_ff_32(p1_b[sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b1);
-            }
-            if (depth >= 4) {
-                __m256i b0v = unpack_bitplane_ff_32(p0_b[sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b0v);
-            }
-            auto step = [&](int idx, __m256i& si) {
-                __m256i qx  = _mm256_loadu_si256((const __m256i*)(xs[idx][b].qs + sb * 32));
-                __m256i p16 = _mm256_maddubs_epi16(u, qx);
-                si = _mm256_add_epi32(si, _mm256_madd_epi16(p16, scv));
-            };
-            step(0, s0); step(1, s1); step(2, s2); step(3, s3);
-        }
-        float wda = wd * a_mul;
-        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xs[0][b].d * wda), _mm256_cvtepi32_ps(s0), acc0);
-        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xs[1][b].d * wda), _mm256_cvtepi32_ps(s1), acc1);
-        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(xs[2][b].d * wda), _mm256_cvtepi32_ps(s2), acc2);
-        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(xs[3][b].d * wda), _mm256_cvtepi32_ps(s3), acc3);
-        m0 += xs[0][b].d * (wd * c_off * (float)ssc[0] - wmin * (float)sm[0]);
-        m1 += xs[1][b].d * (wd * c_off * (float)ssc[1] - wmin * (float)sm[1]);
-        m2 += xs[2][b].d * (wd * c_off * (float)ssc[2] - wmin * (float)sm[2]);
-        m3 += xs[3][b].d * (wd * c_off * (float)ssc[3] - wmin * (float)sm[3]);
-    }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    if (depth == 4 && p1 && p0) { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q4_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
 }
-#else // ARM64 NEON / Portable Scalar (MSB-Q4_K)
+
+#elif defined(STRATAMOE_USE_NEON) // Native Vectorized ARM64 NEON (MSB-Q4_K)
+
+static inline void decode_q4k_scales_neon(const uint8_t* STRATA_RESTRICT scales,
+                                          uint64_t& sc64,
+                                          int16x8_t& sc_16,
+                                          int16x8_t& mn_16) {
+    uint32_t u0, u1, u2;
+    memcpy(&u0, scales + 0, 4);
+    memcpy(&u1, scales + 4, 4);
+    memcpy(&u2, scales + 8, 4);
+    uint32_t sc_lo = u0 & 0x3f3f3f3fu;
+    uint32_t mn_lo = u1 & 0x3f3f3f3fu;
+    uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
+    uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
+    sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
+    uint64_t mn64 = (uint64_t)mn_lo | ((uint64_t)mn_hi << 32);
+    sc_16 = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u64(vcreate_u64(sc64))));
+    mn_16 = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u64(vcreate_u64(mn64))));
+}
+
+static inline int32_t dot_s16_8_neon(int16x8_t a, int16x8_t b) {
+    int32x4_t p = vmull_s16(vget_low_s16(a), vget_low_s16(b));
+    p = vmlal_s16(p, vget_high_s16(a), vget_high_s16(b));
+    return vaddvq_s32(p);
+}
+
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
                                                 const uint32_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
-    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
-    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    float m_acc = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
+        const BlockBaseQ4K& wb = w[b];
+        const float xd = x[b].d;
+        const size_t pb = (size_t)b * 8;
+
+        uint64_t sc64;
+        int16x8_t sc_16, mn_16;
+        decode_q4k_scales_neon(wb.scales, sc64, sc_16, mn_16);
+        const int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(x[b].bsums + 0), vld1q_s16(x[b].bsums + 8));
+
+        const int32_t sum_m = dot_s16_8_neon(mn_16, s_sb8);
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
+        if constexpr (DEPTH < 4) sum_sc_bsum = dot_s16_8_neon(sc_16, s_sb8);
+
+        int32x4_t sumi_v = vdupq_n_s32(0);
+        for (int sb = 0; sb < 8; ++sb) {
+            int8x16_t u_lo, u_hi;
+            unpack_bp4_32_neon<DEPTH>(wb.hi2 + sb * 8, p1, p0, pb + (size_t)sb, u_lo, u_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int8x16_t qx_lo = vld1q_s8(x[b].qs + sb * 32);
+            int8x16_t qx_hi = vld1q_s8(x[b].qs + sb * 32 + 16);
+            int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+            int32_t scv = (int32_t)((sc64 >> (sb * 8)) & 0xFFu);
+            sumi_v = vmlaq_n_s32(sumi_v, p32, scv);
+        }
+
+        const float wd = f16_to_f32(wb.d);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi_v), vdupq_n_f32(xd * wd));
+        if constexpr (DEPTH < 4) {
+            m_acc += xd * (wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
+        } else {
+            m_acc -= xd * f16_to_f32(wb.dmin) * (float)sum_m;
+        }
+    }
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc) + m_acc;
+    else                      return a_mul * vaddvq_f32(acc) + m_acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint32_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ4K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint32_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    float m_acc0 = 0.0f, m_acc1 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w0 + b + 2);
+        strata_neon_prefetch(w1 + b + 2);
+        const BlockBaseQ4K& wb0 = w0[b];
+        const BlockBaseQ4K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const size_t pb = (size_t)b * 8;
+
+        uint64_t sc64_0, sc64_1;
+        int16x8_t sc_16_0, mn_16_0, sc_16_1, mn_16_1;
+        decode_q4k_scales_neon(wb0.scales, sc64_0, sc_16_0, mn_16_0);
+        decode_q4k_scales_neon(wb1.scales, sc64_1, sc_16_1, mn_16_1);
+        const int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(x[b].bsums + 0), vld1q_s16(x[b].bsums + 8));
+
+        const int32_t sum_m0 = dot_s16_8_neon(mn_16_0, s_sb8);
+        const int32_t sum_m1 = dot_s16_8_neon(mn_16_1, s_sb8);
+        [[maybe_unused]] int32_t sum_sc0 = 0, sum_sc1 = 0;
+        if constexpr (DEPTH < 4) {
+            sum_sc0 = dot_s16_8_neon(sc_16_0, s_sb8);
+            sum_sc1 = dot_s16_8_neon(sc_16_1, s_sb8);
+        }
+
+        int32x4_t sumi0 = vdupq_n_s32(0), sumi1 = vdupq_n_s32(0);
+        for (int sb = 0; sb < 8; ++sb) {
+            const int8x16_t qx_lo = vld1q_s8(x[b].qs + sb * 32);
+            const int8x16_t qx_hi = vld1q_s8(x[b].qs + sb * 32 + 16);
+
+            int8x16_t u0_lo, u0_hi;
+            unpack_bp4_32_neon<DEPTH>(wb0.hi2 + sb * 8, p1_0, p0_0, pb + (size_t)sb, u0_lo, u0_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int32x4_t p0_32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u0_lo, u0_hi, qx_lo, qx_hi);
+            sumi0 = vmlaq_n_s32(sumi0, p0_32, (int32_t)((sc64_0 >> (sb * 8)) & 0xFFu));
+
+            int8x16_t u1_lo, u1_hi;
+            unpack_bp4_32_neon<DEPTH>(wb1.hi2 + sb * 8, p1_1, p0_1, pb + (size_t)sb, u1_lo, u1_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int32x4_t p1_32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u1_lo, u1_hi, qx_lo, qx_hi);
+            sumi1 = vmlaq_n_s32(sumi1, p1_32, (int32_t)((sc64_1 >> (sb * 8)) & 0xFFu));
+        }
+
+        const float wd0 = f16_to_f32(wb0.d);
+        const float wd1 = f16_to_f32(wb1.d);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sumi0), vdupq_n_f32(xd * wd0));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(sumi1), vdupq_n_f32(xd * wd1));
+        if constexpr (DEPTH < 4) {
+            m_acc0 += xd * (wd0 * c_off * (float)sum_sc0 - f16_to_f32(wb0.dmin) * (float)sum_m0);
+            m_acc1 += xd * (wd1 * c_off * (float)sum_sc1 - f16_to_f32(wb1.dmin) * (float)sum_m1);
+        } else {
+            m_acc0 -= xd * f16_to_f32(wb0.dmin) * (float)sum_m0;
+            m_acc1 -= xd * f16_to_f32(wb1.dmin) * (float)sum_m1;
+        }
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = vaddvq_f32(acc0) + m_acc0;
+        out1 = vaddvq_f32(acc1) + m_acc1;
+    } else {
+        out0 = a_mul * vaddvq_f32(acc0) + m_acc0;
+        out1 = a_mul * vaddvq_f32(acc1) + m_acc1;
+    }
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint32_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q4_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q4_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q4_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT b0,
+                                          const uint32_t* STRATA_RESTRICT p1_0,
+                                          const uint32_t* STRATA_RESTRICT p0_0,
+                                          size_t blk_stride,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
+                                          int K) {
+    const size_t p_stride = blk_stride * 8;
+    dot2_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 0 * blk_stride, p1_0 ? (p1_0 + 0 * p_stride) : nullptr, p0_0 ? (p0_0 + 0 * p_stride) : nullptr,
+        b0 + 1 * blk_stride, p1_0 ? (p1_0 + 1 * p_stride) : nullptr, p0_0 ? (p0_0 + 1 * p_stride) : nullptr,
+        x, out4[0], out4[1], K);
+    dot2_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 2 * blk_stride, p1_0 ? (p1_0 + 2 * p_stride) : nullptr, p0_0 ? (p0_0 + 2 * p_stride) : nullptr,
+        b0 + 3 * blk_stride, p1_0 ? (p1_0 + 3 * p_stride) : nullptr, p0_0 ? (p0_0 + 3 * p_stride) : nullptr,
+        x, out4[2], out4[3], K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q4_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint32_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+
+    float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+    float m_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
+        const BlockBaseQ4K& wb = w[b];
+        const size_t pb = (size_t)b * 8;
+
+        uint64_t sc64;
+        int16x8_t sc_16, mn_16;
+        decode_q4k_scales_neon(wb.scales, sc64, sc_16, mn_16);
+
+        int32_t sm[4];
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
+        for (int t = 0; t < 4; ++t) {
+            int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(xs[t][b].bsums + 0), vld1q_s16(xs[t][b].bsums + 8));
+            sm[t] = dot_s16_8_neon(mn_16, s_sb8);
+            if constexpr (DEPTH < 4) ssc[t] = dot_s16_8_neon(sc_16, s_sb8);
+        }
+
+        int32x4_t sumi_v[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
+        for (int sb = 0; sb < 8; ++sb) {
+            int8x16_t u_lo, u_hi;
+            unpack_bp4_32_neon<DEPTH>(wb.hi2 + sb * 8, p1, p0, pb + (size_t)sb, u_lo, u_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            const int32_t scv = (int32_t)((sc64 >> (sb * 8)) & 0xFFu);
+            for (int t = 0; t < 4; ++t) {
+                int8x16_t qx_lo = vld1q_s8(xs[t][b].qs + sb * 32);
+                int8x16_t qx_hi = vld1q_s8(xs[t][b].qs + sb * 32 + 16);
+                int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+                sumi_v[t] = vmlaq_n_s32(sumi_v[t], p32, scv);
+            }
+        }
+        const float wd   = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        for (int t = 0; t < 4; ++t) {
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sumi_v[t]), vdupq_n_f32(xs[t][b].d * wd));
+            if constexpr (DEPTH < 4) m_acc[t] += xs[t][b].d * (wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+            else                     m_acc[t] -= xs[t][b].d * wmin * (float)sm[t];
+        }
+    }
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = vaddvq_f32(acc[t]) + m_acc[t];
+        else                      out4[t] = a_mul * vaddvq_f32(acc[t]) + m_acc[t];
+    }
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q4_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+
+#else // Portable Scalar (MSB-Q4_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint32_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
     float acc = 0.0f;
-    alignas(16) uint8_t u[32];
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const BlockBaseQ4K& wb = w[b];
         const float xd = x[b].d;
         const size_t pb = (size_t)b * 8;
-        int32_t sumi = 0, sum_m = 0, sum_sc_bsum = 0;
+        int32_t sumi = 0, sum_m = 0;
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
         for (int sb = 0; sb < 8; ++sb) {
             uint8_t sc = 0, mn = 0;
             get_scale_min_k4_u8(sb, wb.scales, sc, mn);
@@ -871,14 +1751,33 @@ static inline float dot1_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTR
             sum_m += (int32_t)mn * s_sb;
             if constexpr (DEPTH < 4) sum_sc_bsum += (int32_t)sc * s_sb;
             unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
-            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb + sb], u);
-            if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[pb + sb], u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb + (size_t)sb], u);
+            if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[pb + (size_t)sb], u);
             sumi += (int32_t)sc * dot_u8_i8_32(u, x[b].qs + sb * 32);
         }
         const float wd = f16_to_f32(wb.d);
-        acc += xd * (wd * a_mul * (float)sumi + (DEPTH < 4 ? wd * c_off * (float)sum_sc_bsum : 0.0f) - f16_to_f32(wb.dmin) * (float)sum_m);
+        if constexpr (DEPTH < 4) {
+            acc += xd * (wd * a_mul * (float)sumi + wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
+        } else {
+            acc += xd * (wd * (float)sumi - f16_to_f32(wb.dmin) * (float)sum_m);
+        }
     }
     return acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q4_K_q8_K_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint32_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ4K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint32_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    out0 = dot1_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(w0, p1_0, p0_0, x, K);
+    out1 = dot1_bp_q4_K_q8_K_tmpl_avx2<DEPTH>(w1, p1_1, p0_1, x, K);
 }
 
 template <typename Q8KBlock>
@@ -911,6 +1810,47 @@ static inline void dot4_bp_q4_K_q8_K_avx2(const BlockBaseQ4K* STRATA_RESTRICT b0
     }
 }
 
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q4_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint32_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ4K& wb = w[b];
+        const size_t pb = (size_t)b * 8;
+        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb + (size_t)sb], u);
+            if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[pb + (size_t)sb], u);
+            for (int t = 0; t < 4; ++t) {
+                int32_t s_sb = (int32_t)xs[t][b].bsums[2 * sb] + (int32_t)xs[t][b].bsums[2 * sb + 1];
+                sm[t] += (int32_t)mn * s_sb;
+                if constexpr (DEPTH < 4) ssc[t] += (int32_t)sc * s_sb;
+                sumi[t] += (int32_t)sc * dot_u8_i8_32(u, xs[t][b].qs + sb * 32);
+            }
+        }
+        const float wd = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        for (int t = 0; t < 4; ++t) {
+            if constexpr (DEPTH < 4) acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+            else                     acc[t] += xs[t][b].d * (wd * (float)sumi[t] - wmin * (float)sm[t]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+
 template <typename Q8KBlock>
 static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
@@ -919,37 +1859,11 @@ static inline void dot_bp_q4_K_q8_K_batch4_avx2(const BlockBaseQ4K* STRATA_RESTR
                                                 const Q8KBlock* const* STRATA_RESTRICT xs,
                                                 float* STRATA_RESTRICT out4,
                                                 int K) {
-    const int nb = K >> 8;
-    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q4K_A3 : BP_Q4K_A2;
-    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q4K_C3 : BP_Q4K_C2;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    alignas(16) uint8_t u[32];
-    for (int b = 0; b < nb; ++b) {
-        const BlockBaseQ4K& wb = w[b];
-        const size_t pb = (size_t)b * 8;
-        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0}, ssc[4] = {0, 0, 0, 0};
-        for (int sb = 0; sb < 8; ++sb) {
-            uint8_t sc = 0, mn = 0;
-            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
-            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
-            if (depth >= 3) add_bitplane_32_arr(p1[pb + sb], u);
-            if (depth >= 4) add_bitplane_32_arr(p0[pb + sb], u);
-            for (int t = 0; t < 4; ++t) {
-                int32_t s_sb = (int32_t)xs[t][b].bsums[2 * sb] + (int32_t)xs[t][b].bsums[2 * sb + 1];
-                sm[t] += (int32_t)mn * s_sb;
-                if (depth < 4) ssc[t] += (int32_t)sc * s_sb;
-                sumi[t] += (int32_t)sc * dot_u8_i8_32(u, xs[t][b].qs + sb * 32);
-            }
-        }
-        const float wd = f16_to_f32(wb.d);
-        const float wmin = f16_to_f32(wb.dmin);
-        for (int t = 0; t < 4; ++t) {
-            acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
-        }
-    }
-    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+    if (depth == 4 && p1 && p0) { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q4_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q4_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
 }
-#endif // STRATAMOE_USE_AVX2 (Q4_K)
+#endif // Q4_K
 
 // ============================================================================
 // MSB-Q5_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
@@ -1017,74 +1931,194 @@ static constexpr float BP_Q5K_A3 = 3.98f;
 static constexpr float BP_Q5K_C3 = 1.57f;
 
 #if defined(STRATAMOE_USE_AVX2)
-// Template-specialized 1-row sequential AVX2 GEMV (MSB-Q5_K)
+template <int DEPTH>
+static inline __m256i unpack_bp5_at(const uint8_t* STRATA_RESTRICT hi2,
+                                    const uint32_t* STRATA_RESTRICT p1,
+                                    const uint8_t* STRATA_RESTRICT p0_b,
+                                    size_t p1_idx,
+                                    size_t p0_off,
+                                    __m256i mask2, __m256i shuf_b, __m256i bit_m) {
+    __m256i u = unpack_hi2_32(hi2, mask2);
+    if constexpr (DEPTH >= 3) {
+        __m256i b2 = unpack_bitplane_ff_32(p1[p1_idx], shuf_b, bit_m);
+        u = combine_bp3_32(u, b2);
+    }
+    if constexpr (DEPTH >= 4) {
+        // u in [0..7] -> slli_epi16 by 2 has zero cross-byte spill, OR with lo2 in [0..3] -> [0..31]
+        u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + p0_off, mask2));
+    }
+    if constexpr (DEPTH < 3) { (void)p1; (void)p1_idx; (void)shuf_b; (void)bit_m; }
+    if constexpr (DEPTH < 4) { (void)p0_b; (void)p0_off; }
+    return u;
+}
+
+// Template-specialized 1-row sequential AVX2 GEMV (MSB-Q5_K): pure-SIMD scale broadcast
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
                                                 const uint8_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8; // K / 256
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
-    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
-    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
 
     __m256 acc = _mm256_setzero_ps();
     float m_acc = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+
         const BlockBaseQ5K& wb = w[b];
         const float xd = x[b].d;
         const size_t pb1 = (size_t)b * 8;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
 
-        uint32_t u0, u1, u2;
-        memcpy(&u0, wb.scales + 0, 4);
-        memcpy(&u1, wb.scales + 4, 4);
-        memcpy(&u2, wb.scales + 8, 4);
-        uint32_t sc_lo = u0 & 0x3f3f3f3fu;
-        uint32_t mn_lo = u1 & 0x3f3f3f3fu;
-        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
-        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
-        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
-        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
-        __m128i s_sb8 = _mm_hadd_epi16(
+        __m128i sc_16, mn_16;
+        decode_q4k_scales_avx2(wb.scales, sc_16, mn_16);
+        const __m128i s_sb8 = _mm_hadd_epi16(
             _mm_loadu_si128((const __m128i*)(x[b].bsums + 0)),
             _mm_loadu_si128((const __m128i*)(x[b].bsums + 8)));
 
-        int32_t sum_m = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
-        int32_t sum_sc_bsum = 0;
+        const int32_t sum_m = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
         if constexpr (DEPTH < 4) {
-            __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
             sum_sc_bsum = hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8));
         }
 
+        const __m256i sc_vec = _mm256_broadcastsi128_si256(sc_16);
         __m256i sumi = _mm256_setzero_si256();
         for (int sb = 0; sb < 8; ++sb) {
-            __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
-            __m256i u  = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
-            if constexpr (DEPTH >= 3) {
-                __m256i b2 = unpack_bitplane_ff_32(p1[pb1 + sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b2);
-            }
-            if constexpr (DEPTH >= 4) {
-                // u in [0..7] -> slli_epi16 by 2 has zero cross-byte spill, OR with lo2 in [0..3] -> [0..31]!
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + sb * 8, mask2));
-            }
-            int16_t scv = (int16_t)((sc64 >> (sb * 8)) & 0xFFu);
-            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), _mm256_set1_epi16(scv)));
+            __m256i qx  = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+            __m256i u   = unpack_bp5_at<DEPTH>(wb.hi2 + sb * 8, p1, p0_b,
+                                               pb1 + (size_t)sb, (size_t)sb * 8, mask2, shuf_b, bit_m);
+            __m256i scv = _mm256_shuffle_epi8(sc_vec, bp_q4k_scale_shuf(sb));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), scv));
         }
         const float wd = f16_to_f32(wb.d);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd * a_mul), _mm256_cvtepi32_ps(sumi), acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd), _mm256_cvtepi32_ps(sumi), acc);
         if constexpr (DEPTH < 4) {
             m_acc += xd * (wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
         } else {
             m_acc -= xd * f16_to_f32(wb.dmin) * (float)sum_m;
         }
     }
-    return hsum256_ps(acc) + m_acc;
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + m_acc;
+    else                      return a_mul * hsum256_ps(acc) + m_acc;
+}
+
+// 2-row sequential AVX2 GEMV (MSB-Q5_K): reuses qx and s_sb8 across 2 rows with pure-SIMD scale broadcast
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ5K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    float m_acc0 = 0.0f, m_acc1 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w0 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w0 + b + 2) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) {
+            _mm_prefetch((const char*)(p1_0 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p1_1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        }
+        if constexpr (DEPTH >= 4) {
+            _mm_prefetch((const char*)(p0_0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p0_1 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+        }
+
+        const BlockBaseQ5K& wb0 = w0[b];
+        const BlockBaseQ5K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const size_t pb1 = (size_t)b * 8;
+        const uint8_t* p0_b0 = nullptr;
+        const uint8_t* p0_b1 = nullptr;
+        if constexpr (DEPTH >= 4) {
+            p0_b0 = p0_0 + (size_t)b * 64;
+            p0_b1 = p0_1 + (size_t)b * 64;
+        }
+
+        __m128i sc_16_0, mn_16_0, sc_16_1, mn_16_1;
+        decode_q4k_scales_avx2(wb0.scales, sc_16_0, mn_16_0);
+        decode_q4k_scales_avx2(wb1.scales, sc_16_1, mn_16_1);
+
+        const __m128i s_sb8 = _mm_hadd_epi16(
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 0)),
+            _mm_loadu_si128((const __m128i*)(x[b].bsums + 8)));
+
+        const int32_t sum_m0 = hsum_epi32_128(_mm_madd_epi16(mn_16_0, s_sb8));
+        const int32_t sum_m1 = hsum_epi32_128(_mm_madd_epi16(mn_16_1, s_sb8));
+        [[maybe_unused]] int32_t sum_sc0 = 0, sum_sc1 = 0;
+        if constexpr (DEPTH < 4) {
+            sum_sc0 = hsum_epi32_128(_mm_madd_epi16(sc_16_0, s_sb8));
+            sum_sc1 = hsum_epi32_128(_mm_madd_epi16(sc_16_1, s_sb8));
+        }
+
+        const __m256i sc_vec0 = _mm256_broadcastsi128_si256(sc_16_0);
+        const __m256i sc_vec1 = _mm256_broadcastsi128_si256(sc_16_1);
+        __m256i sumi0 = _mm256_setzero_si256();
+        __m256i sumi1 = _mm256_setzero_si256();
+
+        for (int sb = 0; sb < 8; ++sb) {
+            const __m256i shuf_sc = bp_q4k_scale_shuf(sb);
+            const __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + sb * 32));
+
+            __m256i u0 = unpack_bp5_at<DEPTH>(wb0.hi2 + sb * 8, p1_0, p0_b0,
+                                              pb1 + (size_t)sb, (size_t)sb * 8, mask2, shuf_b, bit_m);
+            __m256i scv0 = _mm256_shuffle_epi8(sc_vec0, shuf_sc);
+            sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(_mm256_maddubs_epi16(u0, qx), scv0));
+
+            __m256i u1 = unpack_bp5_at<DEPTH>(wb1.hi2 + sb * 8, p1_1, p0_b1,
+                                              pb1 + (size_t)sb, (size_t)sb * 8, mask2, shuf_b, bit_m);
+            __m256i scv1 = _mm256_shuffle_epi8(sc_vec1, shuf_sc);
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(_mm256_maddubs_epi16(u1, qx), scv1));
+        }
+
+        const float wd0 = f16_to_f32(wb0.d);
+        const float wd1 = f16_to_f32(wb1.d);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd0), _mm256_cvtepi32_ps(sumi0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xd * wd1), _mm256_cvtepi32_ps(sumi1), acc1);
+        if constexpr (DEPTH < 4) {
+            m_acc0 += xd * (wd0 * c_off * (float)sum_sc0 - f16_to_f32(wb0.dmin) * (float)sum_m0);
+            m_acc1 += xd * (wd1 * c_off * (float)sum_sc1 - f16_to_f32(wb1.dmin) * (float)sum_m1);
+        } else {
+            m_acc0 -= xd * f16_to_f32(wb0.dmin) * (float)sum_m0;
+            m_acc1 -= xd * f16_to_f32(wb1.dmin) * (float)sum_m1;
+        }
+    }
+
+    if constexpr (DEPTH == 4) {
+        out0 = hsum256_ps(acc0) + m_acc0;
+        out1 = hsum256_ps(acc1) + m_acc1;
+    } else {
+        out0 = a_mul * hsum256_ps(acc0) + m_acc0;
+        out1 = a_mul * hsum256_ps(acc1) + m_acc1;
+    }
 }
 
 template <typename Q8KBlock>
@@ -1099,65 +2133,59 @@ static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* STRATA_RESTRICT w
     return dot1_bp_q5_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
 }
 
-template <typename Q8KBlock>
-static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
-                                                const uint32_t* STRATA_RESTRICT p1,
-                                                const uint8_t* STRATA_RESTRICT p0,
-                                                int depth,
-                                                const Q8KBlock* const* STRATA_RESTRICT xs,
-                                                float* STRATA_RESTRICT out4,
-                                                int K) {
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
-    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
-    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
 
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+
         const BlockBaseQ5K& wb = w[b];
         const float wd   = f16_to_f32(wb.d);
         const float wmin = f16_to_f32(wb.dmin);
-        const uint32_t* p1_b = p1 ? (p1 + (size_t)b * 8)  : nullptr;
-        const uint8_t*  p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        const size_t pb1 = (size_t)b * 8;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
 
-        uint32_t u0, u1, u2;
-        memcpy(&u0, wb.scales + 0, 4);
-        memcpy(&u1, wb.scales + 4, 4);
-        memcpy(&u2, wb.scales + 8, 4);
-        uint32_t sc_lo = u0 & 0x3f3f3f3fu, mn_lo = u1 & 0x3f3f3f3fu;
-        uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u);
-        uint32_t mn_hi = ((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u);
-        uint64_t sc64 = (uint64_t)sc_lo | ((uint64_t)sc_hi << 32);
-        __m128i sc_16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)sc64));
-        __m128i mn_16 = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int)mn_hi, (int)mn_lo));
+        __m128i sc_16, mn_16;
+        decode_q4k_scales_avx2(wb.scales, sc_16, mn_16);
 
-        int32_t sm[4], ssc[4];
+        int32_t sm[4];
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
         for (int idx = 0; idx < 4; ++idx) {
             __m128i s_sb8 = _mm_hadd_epi16(
                 _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 0)),
                 _mm_loadu_si128((const __m128i*)(xs[idx][b].bsums + 8)));
-            sm[idx]  = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
-            ssc[idx] = (depth < 4) ? hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8)) : 0;
+            sm[idx] = hsum_epi32_128(_mm_madd_epi16(mn_16, s_sb8));
+            if constexpr (DEPTH < 4) ssc[idx] = hsum_epi32_128(_mm_madd_epi16(sc_16, s_sb8));
         }
 
+        const __m256i sc_vec = _mm256_broadcastsi128_si256(sc_16);
         __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
         __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
 
         for (int sb = 0; sb < 8; ++sb) {
-            __m256i scv = _mm256_set1_epi16((int16_t)((sc64 >> (sb * 8)) & 0xFFu));
-            __m256i u = unpack_hi2_32(wb.hi2 + sb * 8, mask2);
-            if (depth >= 3 && p1_b) {
-                __m256i b2 = unpack_bitplane_ff_32(p1_b[sb], shuf_b, bit_m);
-                u = _mm256_sub_epi8(_mm256_add_epi8(u, u), b2);
-            }
-            if (depth >= 4 && p0_b) {
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + sb * 8, mask2));
-            }
+            const __m256i scv = _mm256_shuffle_epi8(sc_vec, bp_q4k_scale_shuf(sb));
+            const __m256i u   = unpack_bp5_at<DEPTH>(wb.hi2 + sb * 8, p1, p0_b,
+                                                     pb1 + (size_t)sb, (size_t)sb * 8, mask2, shuf_b, bit_m);
             auto step = [&](int idx, __m256i& si) {
                 __m256i qx  = _mm256_loadu_si256((const __m256i*)(xs[idx][b].qs + sb * 32));
                 __m256i p16 = _mm256_maddubs_epi16(u, qx);
@@ -1165,51 +2193,226 @@ static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTR
             };
             step(0, s0); step(1, s1); step(2, s2); step(3, s3);
         }
-        float wda = wd * a_mul;
-        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xs[0][b].d * wda), _mm256_cvtepi32_ps(s0), acc0);
-        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xs[1][b].d * wda), _mm256_cvtepi32_ps(s1), acc1);
-        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(xs[2][b].d * wda), _mm256_cvtepi32_ps(s2), acc2);
-        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(xs[3][b].d * wda), _mm256_cvtepi32_ps(s3), acc3);
-        m0 += xs[0][b].d * (wd * c_off * (float)ssc[0] - wmin * (float)sm[0]);
-        m1 += xs[1][b].d * (wd * c_off * (float)ssc[1] - wmin * (float)sm[1]);
-        m2 += xs[2][b].d * (wd * c_off * (float)ssc[2] - wmin * (float)sm[2]);
-        m3 += xs[3][b].d * (wd * c_off * (float)ssc[3] - wmin * (float)sm[3]);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(xs[0][b].d * wd), _mm256_cvtepi32_ps(s0), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(xs[1][b].d * wd), _mm256_cvtepi32_ps(s1), acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_set1_ps(xs[2][b].d * wd), _mm256_cvtepi32_ps(s2), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_set1_ps(xs[3][b].d * wd), _mm256_cvtepi32_ps(s3), acc3);
+        if constexpr (DEPTH < 4) {
+            m0 += xs[0][b].d * (wd * c_off * (float)ssc[0] - wmin * (float)sm[0]);
+            m1 += xs[1][b].d * (wd * c_off * (float)ssc[1] - wmin * (float)sm[1]);
+            m2 += xs[2][b].d * (wd * c_off * (float)ssc[2] - wmin * (float)sm[2]);
+            m3 += xs[3][b].d * (wd * c_off * (float)ssc[3] - wmin * (float)sm[3]);
+        } else {
+            m0 -= xs[0][b].d * wmin * (float)sm[0];
+            m1 -= xs[1][b].d * wmin * (float)sm[1];
+            m2 -= xs[2][b].d * wmin * (float)sm[2];
+            m3 -= xs[3][b].d * wmin * (float)sm[3];
+        }
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    if constexpr (DEPTH == 4) hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    else                      hsum4_scale_store(acc0, acc1, acc2, acc3, a_mul, m0, m1, m2, m3, 1.0f, out4);
 }
-#else // ARM64 NEON / Portable Scalar (MSB-Q5_K)
+
+template <typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q5_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+
+#elif defined(STRATAMOE_USE_NEON) // Native Vectorized ARM64 NEON (MSB-Q5_K)
+
+template <int DEPTH>
+static inline void unpack_bp5_32_neon(const uint8_t* STRATA_RESTRICT hi2,
+                                      const uint32_t* STRATA_RESTRICT p1,
+                                      const uint8_t* STRATA_RESTRICT p0_b,
+                                      size_t p1_idx,
+                                      size_t p0_off,
+                                      int8x16_t& u_lo, int8x16_t& u_hi,
+                                      int8x16_t sh_lo, int8x16_t sh_hi, uint8x16_t mask2,
+                                      uint8x16_t shuf_lo, uint8x16_t shuf_hi, uint8x16_t bitm) {
+    uint8x16_t h_lo, h_hi;
+    unpack_hi2_32_neon(hi2, h_lo, h_hi, sh_lo, sh_hi, mask2);
+    if constexpr (DEPTH == 4) {
+        uint8x16_t b2_lo, b2_hi, l_lo, l_hi;
+        unpack_bitplane_ff_32_neon(p1[p1_idx], b2_lo, b2_hi, shuf_lo, shuf_hi, bitm);
+        unpack_hi2_32_neon(p0_b + p0_off, l_lo, l_hi, sh_lo, sh_hi, mask2);
+        int8x16_t h3_lo = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_lo), 1), vreinterpretq_s8_u8(b2_lo));
+        int8x16_t h3_hi = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_hi), 1), vreinterpretq_s8_u8(b2_hi));
+        u_lo = vorrq_s8(vshlq_n_s8(h3_lo, 2), vreinterpretq_s8_u8(l_lo));
+        u_hi = vorrq_s8(vshlq_n_s8(h3_hi, 2), vreinterpretq_s8_u8(l_hi));
+    } else if constexpr (DEPTH == 3) {
+        (void)p0_b; (void)p0_off;
+        uint8x16_t b2_lo, b2_hi;
+        unpack_bitplane_ff_32_neon(p1[p1_idx], b2_lo, b2_hi, shuf_lo, shuf_hi, bitm);
+        u_lo = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_lo), 1), vreinterpretq_s8_u8(b2_lo));
+        u_hi = vsubq_s8(vshlq_n_s8(vreinterpretq_s8_u8(h_hi), 1), vreinterpretq_s8_u8(b2_hi));
+    } else {
+        (void)p1; (void)p0_b; (void)p1_idx; (void)p0_off; (void)shuf_lo; (void)shuf_hi; (void)bitm;
+        u_lo = vreinterpretq_s8_u8(h_lo);
+        u_hi = vreinterpretq_s8_u8(h_hi);
+    }
+}
+
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
                                                 const uint8_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
-    constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
-    constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
-    float acc = 0.0f;
-    alignas(16) uint8_t u[32];
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    float m_acc = 0.0f;
+
     for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
         const BlockBaseQ5K& wb = w[b];
         const float xd = x[b].d;
         const size_t pb1 = (size_t)b * 8;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
-        int32_t sumi = 0, sum_m = 0, sum_sc_bsum = 0;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+
+        uint64_t sc64;
+        int16x8_t sc_16, mn_16;
+        decode_q4k_scales_neon(wb.scales, sc64, sc_16, mn_16);
+        const int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(x[b].bsums + 0), vld1q_s16(x[b].bsums + 8));
+
+        const int32_t sum_m = dot_s16_8_neon(mn_16, s_sb8);
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
+        if constexpr (DEPTH < 4) sum_sc_bsum = dot_s16_8_neon(sc_16, s_sb8);
+
+        int32x4_t sumi_v = vdupq_n_s32(0);
         for (int sb = 0; sb < 8; ++sb) {
-            uint8_t sc = 0, mn = 0;
-            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
-            int32_t s_sb = (int32_t)x[b].bsums[2 * sb] + (int32_t)x[b].bsums[2 * sb + 1];
-            sum_m += (int32_t)mn * s_sb;
-            if constexpr (DEPTH < 4) sum_sc_bsum += (int32_t)sc * s_sb;
-            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
-            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb1 + sb], u);
-            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
-            sumi += (int32_t)sc * dot_u8_i8_32(u, x[b].qs + sb * 32);
+            int8x16_t u_lo, u_hi;
+            unpack_bp5_32_neon<DEPTH>(wb.hi2 + sb * 8, p1, p0_b,
+                                      pb1 + (size_t)sb, (size_t)sb * 8, u_lo, u_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int8x16_t qx_lo = vld1q_s8(x[b].qs + sb * 32);
+            int8x16_t qx_hi = vld1q_s8(x[b].qs + sb * 32 + 16);
+            int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+            sumi_v = vmlaq_n_s32(sumi_v, p32, (int32_t)((sc64 >> (sb * 8)) & 0xFFu));
         }
+
         const float wd = f16_to_f32(wb.d);
-        acc += xd * (wd * a_mul * (float)sumi + (DEPTH < 4 ? wd * c_off * (float)sum_sc_bsum : 0.0f) - f16_to_f32(wb.dmin) * (float)sum_m);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi_v), vdupq_n_f32(xd * wd));
+        if constexpr (DEPTH < 4) {
+            m_acc += xd * (wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
+        } else {
+            m_acc -= xd * f16_to_f32(wb.dmin) * (float)sum_m;
+        }
     }
-    return acc;
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc) + m_acc;
+    else                      return a_mul * vaddvq_f32(acc) + m_acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ5K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    float m_acc0 = 0.0f, m_acc1 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w0 + b + 2);
+        strata_neon_prefetch(w1 + b + 2);
+        const BlockBaseQ5K& wb0 = w0[b];
+        const BlockBaseQ5K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const size_t pb1 = (size_t)b * 8;
+        const uint8_t* p0_b0 = nullptr;
+        const uint8_t* p0_b1 = nullptr;
+        if constexpr (DEPTH >= 4) {
+            p0_b0 = p0_0 + (size_t)b * 64;
+            p0_b1 = p0_1 + (size_t)b * 64;
+        }
+
+        uint64_t sc64_0, sc64_1;
+        int16x8_t sc_16_0, mn_16_0, sc_16_1, mn_16_1;
+        decode_q4k_scales_neon(wb0.scales, sc64_0, sc_16_0, mn_16_0);
+        decode_q4k_scales_neon(wb1.scales, sc64_1, sc_16_1, mn_16_1);
+        const int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(x[b].bsums + 0), vld1q_s16(x[b].bsums + 8));
+
+        const int32_t sum_m0 = dot_s16_8_neon(mn_16_0, s_sb8);
+        const int32_t sum_m1 = dot_s16_8_neon(mn_16_1, s_sb8);
+        [[maybe_unused]] int32_t sum_sc0 = 0, sum_sc1 = 0;
+        if constexpr (DEPTH < 4) {
+            sum_sc0 = dot_s16_8_neon(sc_16_0, s_sb8);
+            sum_sc1 = dot_s16_8_neon(sc_16_1, s_sb8);
+        }
+
+        int32x4_t sumi0 = vdupq_n_s32(0), sumi1 = vdupq_n_s32(0);
+        for (int sb = 0; sb < 8; ++sb) {
+            const int8x16_t qx_lo = vld1q_s8(x[b].qs + sb * 32);
+            const int8x16_t qx_hi = vld1q_s8(x[b].qs + sb * 32 + 16);
+
+            int8x16_t u0_lo, u0_hi;
+            unpack_bp5_32_neon<DEPTH>(wb0.hi2 + sb * 8, p1_0, p0_b0,
+                                      pb1 + (size_t)sb, (size_t)sb * 8, u0_lo, u0_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int32x4_t p0_32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u0_lo, u0_hi, qx_lo, qx_hi);
+            sumi0 = vmlaq_n_s32(sumi0, p0_32, (int32_t)((sc64_0 >> (sb * 8)) & 0xFFu));
+
+            int8x16_t u1_lo, u1_hi;
+            unpack_bp5_32_neon<DEPTH>(wb1.hi2 + sb * 8, p1_1, p0_b1,
+                                      pb1 + (size_t)sb, (size_t)sb * 8, u1_lo, u1_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            int32x4_t p1_32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u1_lo, u1_hi, qx_lo, qx_hi);
+            sumi1 = vmlaq_n_s32(sumi1, p1_32, (int32_t)((sc64_1 >> (sb * 8)) & 0xFFu));
+        }
+
+        const float wd0 = f16_to_f32(wb0.d);
+        const float wd1 = f16_to_f32(wb1.d);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sumi0), vdupq_n_f32(xd * wd0));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(sumi1), vdupq_n_f32(xd * wd1));
+        if constexpr (DEPTH < 4) {
+            m_acc0 += xd * (wd0 * c_off * (float)sum_sc0 - f16_to_f32(wb0.dmin) * (float)sum_m0);
+            m_acc1 += xd * (wd1 * c_off * (float)sum_sc1 - f16_to_f32(wb1.dmin) * (float)sum_m1);
+        } else {
+            m_acc0 -= xd * f16_to_f32(wb0.dmin) * (float)sum_m0;
+            m_acc1 -= xd * f16_to_f32(wb1.dmin) * (float)sum_m1;
+        }
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = vaddvq_f32(acc0) + m_acc0;
+        out1 = vaddvq_f32(acc1) + m_acc1;
+    } else {
+        out0 = a_mul * vaddvq_f32(acc0) + m_acc0;
+        out1 = a_mul * vaddvq_f32(acc1) + m_acc1;
+    }
 }
 
 template <typename Q8KBlock>
@@ -1224,6 +2427,74 @@ static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* STRATA_RESTRICT w
     return dot1_bp_q5_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
 }
 
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+
+    float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+    float m_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
+        const BlockBaseQ5K& wb = w[b];
+        const size_t pb1 = (size_t)b * 8;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+
+        uint64_t sc64;
+        int16x8_t sc_16, mn_16;
+        decode_q4k_scales_neon(wb.scales, sc64, sc_16, mn_16);
+
+        int32_t sm[4];
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
+        for (int t = 0; t < 4; ++t) {
+            int16x8_t s_sb8 = vpaddq_s16(vld1q_s16(xs[t][b].bsums + 0), vld1q_s16(xs[t][b].bsums + 8));
+            sm[t] = dot_s16_8_neon(mn_16, s_sb8);
+            if constexpr (DEPTH < 4) ssc[t] = dot_s16_8_neon(sc_16, s_sb8);
+        }
+
+        int32x4_t sumi_v[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
+        for (int sb = 0; sb < 8; ++sb) {
+            int8x16_t u_lo, u_hi;
+            unpack_bp5_32_neon<DEPTH>(wb.hi2 + sb * 8, p1, p0_b,
+                                      pb1 + (size_t)sb, (size_t)sb * 8, u_lo, u_hi,
+                                      sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+            const int32_t scv = (int32_t)((sc64 >> (sb * 8)) & 0xFFu);
+            for (int t = 0; t < 4; ++t) {
+                int8x16_t qx_lo = vld1q_s8(xs[t][b].qs + sb * 32);
+                int8x16_t qx_hi = vld1q_s8(xs[t][b].qs + sb * 32 + 16);
+                int32x4_t p32 = dot_s8_32_acc_neon(vdupq_n_s32(0), u_lo, u_hi, qx_lo, qx_hi);
+                sumi_v[t] = vmlaq_n_s32(sumi_v[t], p32, scv);
+            }
+        }
+        const float wd   = f16_to_f32(wb.d);
+        const float wmin = f16_to_f32(wb.dmin);
+        for (int t = 0; t < 4; ++t) {
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sumi_v[t]), vdupq_n_f32(xs[t][b].d * wd));
+            if constexpr (DEPTH < 4) m_acc[t] += xs[t][b].d * (wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+            else                     m_acc[t] -= xs[t][b].d * wmin * (float)sm[t];
+        }
+    }
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = vaddvq_f32(acc[t]) + m_acc[t];
+        else                      out4[t] = a_mul * vaddvq_f32(acc[t]) + m_acc[t];
+    }
+}
+
 template <typename Q8KBlock>
 static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
                                                 const uint32_t* STRATA_RESTRICT p1,
@@ -1232,38 +2503,136 @@ static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTR
                                                 const Q8KBlock* const* STRATA_RESTRICT xs,
                                                 float* STRATA_RESTRICT out4,
                                                 int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q5_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+
+#else // Portable Scalar (MSB-Q5_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
-    const float a_mul = (depth == 4) ? 1.0f : (depth == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
-    const float c_off = (depth == 4) ? 0.0f : (depth == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
+    float acc = 0.0f;
+    uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const BlockBaseQ5K& wb = w[b];
+        const float xd = x[b].d;
+        const size_t pb1 = (size_t)b * 8;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+        int32_t sumi = 0, sum_m = 0;
+        [[maybe_unused]] int32_t sum_sc_bsum = 0;
+        for (int sb = 0; sb < 8; ++sb) {
+            uint8_t sc = 0, mn = 0;
+            get_scale_min_k4_u8(sb, wb.scales, sc, mn);
+            int32_t s_sb = (int32_t)x[b].bsums[2 * sb] + (int32_t)x[b].bsums[2 * sb + 1];
+            sum_m += (int32_t)mn * s_sb;
+            if constexpr (DEPTH < 4) sum_sc_bsum += (int32_t)sc * s_sb;
+            unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb1 + (size_t)sb], u);
+            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
+            sumi += (int32_t)sc * dot_u8_i8_32(u, x[b].qs + sb * 32);
+        }
+        const float wd = f16_to_f32(wb.d);
+        if constexpr (DEPTH < 4) {
+            acc += xd * (wd * a_mul * (float)sumi + wd * c_off * (float)sum_sc_bsum - f16_to_f32(wb.dmin) * (float)sum_m);
+        } else {
+            acc += xd * (wd * (float)sumi - f16_to_f32(wb.dmin) * (float)sum_m);
+        }
+    }
+    return acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q5_K_q8_K_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w0,
+                                               const uint32_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ5K* STRATA_RESTRICT w1,
+                                               const uint32_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    out0 = dot1_bp_q5_K_q8_K_tmpl_avx2<DEPTH>(w0, p1_0, p0_0, x, K);
+    out1 = dot1_bp_q5_K_q8_K_tmpl_avx2<DEPTH>(w1, p1_1, p0_1, x, K);
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q5_K_q8_K_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                           const uint32_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q5_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q5_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q5_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                     const uint32_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    [[maybe_unused]] constexpr float a_mul = (DEPTH == 4) ? 1.0f : (DEPTH == 3) ? BP_Q5K_A3 : BP_Q5K_A2;
+    [[maybe_unused]] constexpr float c_off = (DEPTH == 4) ? 0.0f : (DEPTH == 3) ? BP_Q5K_C3 : BP_Q5K_C2;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    alignas(16) uint8_t u[32];
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const BlockBaseQ5K& wb = w[b];
         const size_t pb1 = (size_t)b * 8;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
-        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0}, ssc[4] = {0, 0, 0, 0};
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+        int32_t sumi[4] = {0, 0, 0, 0}, sm[4] = {0, 0, 0, 0};
+        [[maybe_unused]] int32_t ssc[4] = {0, 0, 0, 0};
         for (int sb = 0; sb < 8; ++sb) {
             uint8_t sc = 0, mn = 0;
             get_scale_min_k4_u8(sb, wb.scales, sc, mn);
             unpack_hi2_32_arr(wb.hi2 + sb * 8, u);
-            if (depth >= 3) add_bitplane_32_arr(p1[pb1 + sb], u);
-            if (depth >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
+            if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[pb1 + (size_t)sb], u);
+            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + sb * 8, u);
             for (int t = 0; t < 4; ++t) {
                 int32_t s_sb = (int32_t)xs[t][b].bsums[2 * sb] + (int32_t)xs[t][b].bsums[2 * sb + 1];
                 sm[t] += (int32_t)mn * s_sb;
-                if (depth < 4) ssc[t] += (int32_t)sc * s_sb;
+                if constexpr (DEPTH < 4) ssc[t] += (int32_t)sc * s_sb;
                 sumi[t] += (int32_t)sc * dot_u8_i8_32(u, xs[t][b].qs + sb * 32);
             }
         }
         const float wd = f16_to_f32(wb.d);
         const float wmin = f16_to_f32(wb.dmin);
         for (int t = 0; t < 4; ++t) {
-            acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+            if constexpr (DEPTH < 4) acc[t] += xs[t][b].d * (wd * a_mul * (float)sumi[t] + wd * c_off * (float)ssc[t] - wmin * (float)sm[t]);
+            else                     acc[t] += xs[t][b].d * (wd * (float)sumi[t] - wmin * (float)sm[t]);
         }
     }
     for (int t = 0; t < 4; ++t) out4[t] = acc[t];
 }
-#endif // STRATAMOE_USE_AVX2 (Q5_K)
+
+template <typename Q8KBlock>
+static inline void dot_bp_q5_K_q8_K_batch4_avx2(const BlockBaseQ5K* STRATA_RESTRICT w,
+                                                const uint32_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q5_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q5_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+#endif // Q5_K
 
 // ============================================================================
 // MSB-Q6_K: Lossless 3-Plane Bitplane Format & Kernels (256w / block)
@@ -1343,43 +2712,65 @@ static inline __m128i bp_q6k_scale_shuf(int ch) {
     return _mm_loadu_si128((const __m128i*)(k_shuf + ch * 16));
 }
 
-// Template-specialized 1-row sequential AVX2 GEMV (MSB-Q6_K):
-// Vectorizes bsums*scales via _mm256_madd_epi16, uses vpshufb scale broadcast, fuses -(bs8<<5)
-// directly into sumi at DEPTH==4 (zero scalar bias!), and keeps a single sequential stream!
+// Parallel 3-plane 2-bit combine for Q6_K: h2/m2/l2 in [0..3] -> (h2<<4)|(m2<<2)|l2 in [0..63]
+template <int DEPTH>
+static inline __m256i unpack_bp6_at(const uint8_t* STRATA_RESTRICT hi2_b,
+                                    const uint8_t* STRATA_RESTRICT p1_b,
+                                    const uint8_t* STRATA_RESTRICT p0_b,
+                                    size_t ch_off,
+                                    __m256i mask2) {
+    __m256i h2 = unpack_hi2_32(hi2_b + ch_off, mask2);
+    if constexpr (DEPTH == 4) {
+        __m256i m2 = unpack_hi2_32(p1_b + ch_off, mask2);
+        __m256i l2 = unpack_hi2_32(p0_b + ch_off, mask2);
+        return _mm256_or_si256(_mm256_or_si256(_mm256_slli_epi16(h2, 4), _mm256_slli_epi16(m2, 2)), l2);
+    } else if constexpr (DEPTH == 3) {
+        (void)p0_b;
+        __m256i m2 = unpack_hi2_32(p1_b + ch_off, mask2);
+        return _mm256_or_si256(_mm256_slli_epi16(h2, 2), m2);
+    } else {
+        (void)p1_b; (void)p0_b;
+        return h2;
+    }
+}
+
+// Template-specialized 1-row sequential AVX2 GEMV (MSB-Q6_K)
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
                                                 const uint8_t* STRATA_RESTRICT p1,
                                                 const uint8_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
     const __m256i mask2 = _mm256_set1_epi8(0x03);
     // depth=2: 2-bit [b5,b4] -> 15.6*hi2 - 24.35 (10.15 dB SNR on real Q6_K!)
     // depth=3: 4-bit [b5..b2] -> 4.0*hi4 - 30.5  (22.70 dB SNR!)
     // depth=4: 6-bit [b5..b0] -> 1.0*q6  - 32.0  (100% BIT-EXACT LOSSLESS Q6_K!)
-    constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
-    constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
 
     __m256 acc = _mm256_setzero_ps();
 
     for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+
         const BlockBaseQ6K& wb = w[b];
         const float d_eff = x[b].d * f16_to_f32(wb.d);
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*)x[b].bsums);
         const __m128i sc = _mm_loadu_si128((const __m128i*)wb.scales);
-        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
 
         __m256i sumi = _mm256_setzero_si256();
         for (int ch = 0; ch < 8; ++ch) {
-            __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + ch * 32));
-            __m256i u  = unpack_hi2_32(wb.hi2 + ch * 8, mask2);
-            if constexpr (DEPTH >= 3) {
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p1_b + ch * 8, mask2));
-            }
-            if constexpr (DEPTH >= 4) {
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + ch * 8, mask2));
-            }
+            __m256i qx  = _mm256_loadu_si256((const __m256i*)(x[b].qs + ch * 32));
+            __m256i u   = unpack_bp6_at<DEPTH>(wb.hi2, p1_b, p0_b, (size_t)ch * 8, mask2);
             __m256i scv = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc, bp_q6k_scale_shuf(ch)));
             sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(u, qx), scv));
         }
@@ -1393,6 +2784,86 @@ static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTR
         }
     }
     return hsum256_ps(acc);
+}
+
+// 2-row sequential AVX2 GEMV (MSB-Q6_K): reuses qx, q8sums, and scale shuffle masks across 2 rows
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w0,
+                                               const uint8_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ6K* STRATA_RESTRICT w1,
+                                               const uint8_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const __m256i mask2 = _mm256_set1_epi8(0x03);
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w0 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w0 + b + 2) + 64, _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) {
+            _mm_prefetch((const char*)(p1_0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p1_1 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+        }
+        if constexpr (DEPTH >= 4) {
+            _mm_prefetch((const char*)(p0_0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p0_1 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+        }
+
+        const BlockBaseQ6K& wb0 = w0[b];
+        const BlockBaseQ6K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const __m256i q8sums = _mm256_loadu_si256((const __m256i*)x[b].bsums);
+        const __m128i sc0 = _mm_loadu_si128((const __m128i*)wb0.scales);
+        const __m128i sc1 = _mm_loadu_si128((const __m128i*)wb1.scales);
+        const uint8_t* p1_b0 = nullptr; const uint8_t* p0_b0 = nullptr;
+        const uint8_t* p1_b1 = nullptr; const uint8_t* p0_b1 = nullptr;
+        if constexpr (DEPTH >= 3) { p1_b0 = p1_0 + (size_t)b * 64; p1_b1 = p1_1 + (size_t)b * 64; }
+        if constexpr (DEPTH >= 4) { p0_b0 = p0_0 + (size_t)b * 64; p0_b1 = p0_1 + (size_t)b * 64; }
+
+        __m256i sumi0 = _mm256_setzero_si256();
+        __m256i sumi1 = _mm256_setzero_si256();
+        for (int ch = 0; ch < 8; ++ch) {
+            const __m128i shuf_ch = bp_q6k_scale_shuf(ch);
+            const __m256i qx = _mm256_loadu_si256((const __m256i*)(x[b].qs + ch * 32));
+
+            __m256i u0   = unpack_bp6_at<DEPTH>(wb0.hi2, p1_b0, p0_b0, (size_t)ch * 8, mask2);
+            __m256i scv0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc0, shuf_ch));
+            sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(_mm256_maddubs_epi16(u0, qx), scv0));
+
+            __m256i u1   = unpack_bp6_at<DEPTH>(wb1.hi2, p1_b1, p0_b1, (size_t)ch * 8, mask2);
+            __m256i scv1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc1, shuf_ch));
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(_mm256_maddubs_epi16(u1, qx), scv1));
+        }
+
+        const float d_eff0 = xd * f16_to_f32(wb0.d);
+        const float d_eff1 = xd * f16_to_f32(wb1.d);
+        __m256i bs8_0 = _mm256_madd_epi16(q8sums, _mm256_cvtepi8_epi16(sc0));
+        __m256i bs8_1 = _mm256_madd_epi16(q8sums, _mm256_cvtepi8_epi16(sc1));
+        if constexpr (DEPTH == 4) {
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d_eff0), _mm256_cvtepi32_ps(_mm256_sub_epi32(sumi0, _mm256_slli_epi32(bs8_0, 5))), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d_eff1), _mm256_cvtepi32_ps(_mm256_sub_epi32(sumi1, _mm256_slli_epi32(bs8_1, 5))), acc1);
+        } else {
+            __m256 v0 = _mm256_fmadd_ps(_mm256_set1_ps(sc_mul), _mm256_cvtepi32_ps(sumi0),
+                                        _mm256_mul_ps(_mm256_set1_ps(bias), _mm256_cvtepi32_ps(bs8_0)));
+            __m256 v1 = _mm256_fmadd_ps(_mm256_set1_ps(sc_mul), _mm256_cvtepi32_ps(sumi1),
+                                        _mm256_mul_ps(_mm256_set1_ps(bias), _mm256_cvtepi32_ps(bs8_1)));
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d_eff0), v0, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d_eff1), v1, acc1);
+        }
+    }
+    out0 = hsum256_ps(acc0);
+    out1 = hsum256_ps(acc1);
 }
 
 template <typename Q8KBlock>
@@ -1415,112 +2886,54 @@ static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT b0
                                           const Q8KBlock* STRATA_RESTRICT x,
                                           float* STRATA_RESTRICT out4,
                                           int K) {
-    const int nb = K >> 8;
     const size_t p_stride = blk_stride * 64;
-    const __m256i mask2 = _mm256_set1_epi8(0x03);
-    constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
-    constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
-
-    const BlockBaseQ6K* w0 = b0 + 0 * blk_stride;
-    const BlockBaseQ6K* w1 = b0 + 1 * blk_stride;
-    const BlockBaseQ6K* w2 = b0 + 2 * blk_stride;
-    const BlockBaseQ6K* w3 = b0 + 3 * blk_stride;
-    const uint8_t* q1_0 = p1_0 ? (p1_0 + 0 * p_stride) : nullptr;
-    const uint8_t* q1_1 = p1_0 ? (p1_0 + 1 * p_stride) : nullptr;
-    const uint8_t* q1_2 = p1_0 ? (p1_0 + 2 * p_stride) : nullptr;
-    const uint8_t* q1_3 = p1_0 ? (p1_0 + 3 * p_stride) : nullptr;
-    const uint8_t* q0_0 = p0_0 ? (p0_0 + 0 * p_stride) : nullptr;
-    const uint8_t* q0_1 = p0_0 ? (p0_0 + 1 * p_stride) : nullptr;
-    const uint8_t* q0_2 = p0_0 ? (p0_0 + 2 * p_stride) : nullptr;
-    const uint8_t* q0_3 = p0_0 ? (p0_0 + 3 * p_stride) : nullptr;
-
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
-
-    for (int b = 0; b < nb; ++b) {
-        const float xd = x[b].d;
-        const size_t pb = (size_t)b * 64;
-        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-        __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
-        int32_t bs0 = 0, bs1 = 0, bs2 = 0, bs3 = 0;
-
-        for (int ch = 0; ch < 8; ++ch) {
-            const int g0 = 2 * ch, g1 = 2 * ch + 1;
-            const int32_t xb0 = (int32_t)x[b].bsums[g0];
-            const int32_t xb1 = (int32_t)x[b].bsums[g1];
-            const __m256i qx  = _mm256_loadu_si256((const __m256i*)(x[b].qs + ch * 32));
-
-            auto step_row = [&](const BlockBaseQ6K& wb, const uint8_t* rp1, const uint8_t* rp0,
-                                __m256i& si, int32_t& bsc) {
-                bsc += (int32_t)wb.scales[g0] * xb0 + (int32_t)wb.scales[g1] * xb1;
-                __m256i u = unpack_hi2_32(wb.hi2 + ch * 8, mask2);
-                if constexpr (DEPTH >= 3) {
-                    u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(rp1 + pb + ch * 8, mask2));
-                }
-                if constexpr (DEPTH >= 4) {
-                    u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(rp0 + pb + ch * 8, mask2));
-                }
-                __m256i p16 = _mm256_maddubs_epi16(u, qx);
-                __m256i scv = _mm256_set_m128i(_mm_set1_epi16((int16_t)wb.scales[g1]),
-                                               _mm_set1_epi16((int16_t)wb.scales[g0]));
-                si = _mm256_add_epi32(si, _mm256_madd_epi16(p16, scv));
-            };
-            step_row(w0[b], q1_0, q0_0, s0, bs0);
-            step_row(w1[b], q1_1, q0_1, s1, bs1);
-            step_row(w2[b], q1_2, q0_2, s2, bs2);
-            step_row(w3[b], q1_3, q0_3, s3, bs3);
-        }
-
-        auto fin_row = [&](const BlockBaseQ6K& wb, __m256i si, int32_t bsc, __m256& acc, float& ma) {
-            const float d_eff = xd * f16_to_f32(wb.d);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(d_eff * sc_mul), _mm256_cvtepi32_ps(si), acc);
-            ma += d_eff * (bias * (float)bsc);
-        };
-        fin_row(w0[b], s0, bs0, acc0, m0);
-        fin_row(w1[b], s1, bs1, acc1, m1);
-        fin_row(w2[b], s2, bs2, acc2, m2);
-        fin_row(w3[b], s3, bs3, acc3, m3);
-    }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    dot2_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 0 * blk_stride, p1_0 ? (p1_0 + 0 * p_stride) : nullptr, p0_0 ? (p0_0 + 0 * p_stride) : nullptr,
+        b0 + 1 * blk_stride, p1_0 ? (p1_0 + 1 * p_stride) : nullptr, p0_0 ? (p0_0 + 1 * p_stride) : nullptr,
+        x, out4[0], out4[1], K);
+    dot2_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 2 * blk_stride, p1_0 ? (p1_0 + 2 * p_stride) : nullptr, p0_0 ? (p0_0 + 2 * p_stride) : nullptr,
+        b0 + 3 * blk_stride, p1_0 ? (p1_0 + 3 * p_stride) : nullptr, p0_0 ? (p0_0 + 3 * p_stride) : nullptr,
+        x, out4[2], out4[3], K);
 }
 
-template <typename Q8KBlock>
-static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
-                                                const uint8_t* STRATA_RESTRICT p1,
-                                                const uint8_t* STRATA_RESTRICT p0,
-                                                int depth,
-                                                const Q8KBlock* const* STRATA_RESTRICT xs,
-                                                float* STRATA_RESTRICT out4,
-                                                int K) {
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                     const uint8_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
-    const float sc_mul = (depth == 4) ? 1.0f   : (depth == 3) ? 4.0f   : 15.60f;
-    const float bias   = (depth == 4) ? -32.0f : (depth == 3) ? -30.5f : -24.35f;
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
 
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
 
     for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 2), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w + b + 2) + 64, _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + (size_t)(b + 2) * 64), _MM_HINT_T0);
+
         const BlockBaseQ6K& wb = w[b];
         const float wd = f16_to_f32(wb.d);
         const __m128i sc = _mm_loadu_si128((const __m128i*)wb.scales);
         const __m256i sc16 = _mm256_cvtepi8_epi16(sc);
-        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
 
         __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
         __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
 
         for (int ch = 0; ch < 8; ++ch) {
-            __m256i scv = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc, bp_q6k_scale_shuf(ch)));
-            __m256i u = unpack_hi2_32(wb.hi2 + ch * 8, mask2);
-            if (depth >= 3) {
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p1_b + ch * 8, mask2));
-            }
-            if (depth >= 4) {
-                u = _mm256_or_si256(_mm256_slli_epi16(u, 2), unpack_hi2_32(p0_b + ch * 8, mask2));
-            }
+            const __m256i scv = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(sc, bp_q6k_scale_shuf(ch)));
+            const __m256i u   = unpack_bp6_at<DEPTH>(wb.hi2, p1_b, p0_b, (size_t)ch * 8, mask2);
             auto step = [&](int idx, __m256i& si) {
                 __m256i qx  = _mm256_loadu_si256((const __m256i*)(xs[idx][b].qs + ch * 32));
                 __m256i p16 = _mm256_maddubs_epi16(u, qx);
@@ -1531,7 +2944,7 @@ static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTR
         auto fin = [&](int idx, __m256i si, __m256& acc) {
             const float d_eff = xs[idx][b].d * wd;
             __m256i bs8 = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)xs[idx][b].bsums), sc16);
-            if (depth == 4) {
+            if constexpr (DEPTH == 4) {
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(d_eff), _mm256_cvtepi32_ps(_mm256_sub_epi32(si, _mm256_slli_epi32(bs8, 5))), acc);
             } else {
                 __m256 v = _mm256_fmadd_ps(_mm256_set1_ps(sc_mul), _mm256_cvtepi32_ps(si),
@@ -1543,23 +2956,297 @@ static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTR
     }
     hsum4_store(acc0, acc1, acc2, acc3, 0.0f, 0.0f, 0.0f, 0.0f, out4);
 }
-#else // ARM64 NEON / Portable Scalar (MSB-Q6_K)
+
+template <typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q6_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+
+#elif defined(STRATAMOE_USE_NEON) // Native Vectorized ARM64 NEON (MSB-Q6_K)
+
+template <int DEPTH>
+static inline void unpack_bp6_32_neon(const uint8_t* STRATA_RESTRICT hi2_b,
+                                      const uint8_t* STRATA_RESTRICT p1_b,
+                                      const uint8_t* STRATA_RESTRICT p0_b,
+                                      size_t ch_off,
+                                      int8x16_t& u_lo, int8x16_t& u_hi,
+                                      int8x16_t sh_lo, int8x16_t sh_hi, uint8x16_t mask2) {
+    uint8x16_t h_lo, h_hi;
+    unpack_hi2_32_neon(hi2_b + ch_off, h_lo, h_hi, sh_lo, sh_hi, mask2);
+    if constexpr (DEPTH == 4) {
+        uint8x16_t m_lo, m_hi, l_lo, l_hi;
+        unpack_hi2_32_neon(p1_b + ch_off, m_lo, m_hi, sh_lo, sh_hi, mask2);
+        unpack_hi2_32_neon(p0_b + ch_off, l_lo, l_hi, sh_lo, sh_hi, mask2);
+        u_lo = vreinterpretq_s8_u8(vorrq_u8(vorrq_u8(vshlq_n_u8(h_lo, 4), vshlq_n_u8(m_lo, 2)), l_lo));
+        u_hi = vreinterpretq_s8_u8(vorrq_u8(vorrq_u8(vshlq_n_u8(h_hi, 4), vshlq_n_u8(m_hi, 2)), l_hi));
+    } else if constexpr (DEPTH == 3) {
+        (void)p0_b;
+        uint8x16_t m_lo, m_hi;
+        unpack_hi2_32_neon(p1_b + ch_off, m_lo, m_hi, sh_lo, sh_hi, mask2);
+        u_lo = vreinterpretq_s8_u8(vorrq_u8(vshlq_n_u8(h_lo, 2), m_lo));
+        u_hi = vreinterpretq_s8_u8(vorrq_u8(vshlq_n_u8(h_hi, 2), m_hi));
+    } else {
+        (void)p1_b; (void)p0_b;
+        u_lo = vreinterpretq_s8_u8(h_lo);
+        u_hi = vreinterpretq_s8_u8(h_hi);
+    }
+}
+
+static inline int32_t dot_q6k_bsums_neon(const int8_t* STRATA_RESTRICT scales, const int16_t* STRATA_RESTRICT bsums) {
+    int8x16_t sc8 = vld1q_s8(scales);
+    int16x8_t sc_lo = vmovl_s8(vget_low_s8(sc8));
+    int16x8_t sc_hi = vmovl_s8(vget_high_s8(sc8));
+    int16x8_t bs_lo = vld1q_s16(bsums + 0);
+    int16x8_t bs_hi = vld1q_s16(bsums + 8);
+    int32x4_t acc = vmull_s16(vget_low_s16(sc_lo), vget_low_s16(bs_lo));
+    acc = vmlal_s16(acc, vget_high_s16(sc_lo), vget_high_s16(bs_lo));
+    acc = vmlal_s16(acc, vget_low_s16(sc_hi),  vget_low_s16(bs_hi));
+    acc = vmlal_s16(acc, vget_high_s16(sc_hi), vget_high_s16(bs_hi));
+    return vaddvq_s32(acc);
+}
+
 template <int DEPTH, typename Q8KBlock>
 static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
                                                 const uint8_t* STRATA_RESTRICT p1,
                                                 const uint8_t* STRATA_RESTRICT p0,
                                                 const Q8KBlock* STRATA_RESTRICT x,
                                                 int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
-    constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
-    constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+    const int8x16_t  sh_lo = bp_neon_shift_lo();
+    const int8x16_t  sh_hi = bp_neon_shift_hi();
+    const uint8x16_t mask2 = vdupq_n_u8(0x03);
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+
     float acc = 0.0f;
-    alignas(16) uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
+        const BlockBaseQ6K& wb = w[b];
+        const float d_eff = x[b].d * f16_to_f32(wb.d);
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+
+        const int32_t bs = dot_q6k_bsums_neon(wb.scales, x[b].bsums);
+        int32x4_t sumi_v = vdupq_n_s32(0);
+        for (int ch = 0; ch < 8; ++ch) {
+            int8x16_t u_lo, u_hi;
+            unpack_bp6_32_neon<DEPTH>(wb.hi2, p1_b, p0_b, (size_t)ch * 8,
+                                      u_lo, u_hi, sh_lo, sh_hi, mask2);
+            int8x16_t qx_lo = vld1q_s8(x[b].qs + ch * 32);
+            int8x16_t qx_hi = vld1q_s8(x[b].qs + ch * 32 + 16);
+            int32x4_t p_lo = dot_s8_16_acc_neon(vdupq_n_s32(0), u_lo, qx_lo);
+            int32x4_t p_hi = dot_s8_16_acc_neon(vdupq_n_s32(0), u_hi, qx_hi);
+            sumi_v = vmlaq_n_s32(sumi_v, p_lo, (int32_t)wb.scales[2 * ch + 0]);
+            sumi_v = vmlaq_n_s32(sumi_v, p_hi, (int32_t)wb.scales[2 * ch + 1]);
+        }
+        const int32_t sumi = vaddvq_s32(sumi_v);
+        if constexpr (DEPTH == 4) {
+            acc += d_eff * (float)(sumi - (bs << 5));
+        } else {
+            acc += d_eff * (sc_mul * (float)sumi + bias * (float)bs);
+        }
+    }
+    return acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w0,
+                                               const uint8_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ6K* STRATA_RESTRICT w1,
+                                               const uint8_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo = bp_neon_shift_lo();
+    const int8x16_t  sh_hi = bp_neon_shift_hi();
+    const uint8x16_t mask2 = vdupq_n_u8(0x03);
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w0 + b + 2);
+        strata_neon_prefetch(w1 + b + 2);
+        const BlockBaseQ6K& wb0 = w0[b];
+        const BlockBaseQ6K& wb1 = w1[b];
+        const float xd = x[b].d;
+        const uint8_t* p1_b0 = nullptr; const uint8_t* p0_b0 = nullptr;
+        const uint8_t* p1_b1 = nullptr; const uint8_t* p0_b1 = nullptr;
+        if constexpr (DEPTH >= 3) { p1_b0 = p1_0 + (size_t)b * 64; p1_b1 = p1_1 + (size_t)b * 64; }
+        if constexpr (DEPTH >= 4) { p0_b0 = p0_0 + (size_t)b * 64; p0_b1 = p0_1 + (size_t)b * 64; }
+
+        const int32_t bs0 = dot_q6k_bsums_neon(wb0.scales, x[b].bsums);
+        const int32_t bs1 = dot_q6k_bsums_neon(wb1.scales, x[b].bsums);
+        int32x4_t sumi0 = vdupq_n_s32(0), sumi1 = vdupq_n_s32(0);
+        for (int ch = 0; ch < 8; ++ch) {
+            const int8x16_t qx_lo = vld1q_s8(x[b].qs + ch * 32);
+            const int8x16_t qx_hi = vld1q_s8(x[b].qs + ch * 32 + 16);
+
+            int8x16_t u0_lo, u0_hi;
+            unpack_bp6_32_neon<DEPTH>(wb0.hi2, p1_b0, p0_b0, (size_t)ch * 8,
+                                      u0_lo, u0_hi, sh_lo, sh_hi, mask2);
+            int32x4_t p0_lo = dot_s8_16_acc_neon(vdupq_n_s32(0), u0_lo, qx_lo);
+            int32x4_t p0_hi = dot_s8_16_acc_neon(vdupq_n_s32(0), u0_hi, qx_hi);
+            sumi0 = vmlaq_n_s32(sumi0, p0_lo, (int32_t)wb0.scales[2 * ch + 0]);
+            sumi0 = vmlaq_n_s32(sumi0, p0_hi, (int32_t)wb0.scales[2 * ch + 1]);
+
+            int8x16_t u1_lo, u1_hi;
+            unpack_bp6_32_neon<DEPTH>(wb1.hi2, p1_b1, p0_b1, (size_t)ch * 8,
+                                      u1_lo, u1_hi, sh_lo, sh_hi, mask2);
+            int32x4_t p1_lo = dot_s8_16_acc_neon(vdupq_n_s32(0), u1_lo, qx_lo);
+            int32x4_t p1_hi = dot_s8_16_acc_neon(vdupq_n_s32(0), u1_hi, qx_hi);
+            sumi1 = vmlaq_n_s32(sumi1, p1_lo, (int32_t)wb1.scales[2 * ch + 0]);
+            sumi1 = vmlaq_n_s32(sumi1, p1_hi, (int32_t)wb1.scales[2 * ch + 1]);
+        }
+        const float d_eff0 = xd * f16_to_f32(wb0.d);
+        const float d_eff1 = xd * f16_to_f32(wb1.d);
+        const int32_t s0 = vaddvq_s32(sumi0), s1 = vaddvq_s32(sumi1);
+        if constexpr (DEPTH == 4) {
+            acc0 += d_eff0 * (float)(s0 - (bs0 << 5));
+            acc1 += d_eff1 * (float)(s1 - (bs1 << 5));
+        } else {
+            acc0 += d_eff0 * (sc_mul * (float)s0 + bias * (float)bs0);
+            acc1 += d_eff1 * (sc_mul * (float)s1 + bias * (float)bs1);
+        }
+    }
+    out0 = acc0;
+    out1 = acc1;
+}
+
+template <typename Q8KBlock>
+static inline float dot1_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                           const uint8_t* STRATA_RESTRICT p1,
+                                           const uint8_t* STRATA_RESTRICT p0,
+                                           int depth,
+                                           const Q8KBlock* STRATA_RESTRICT x,
+                                           int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_q6_K_q8_K_tmpl_avx2<4>(w, p1, p0, x, K);
+    if (depth >= 3 && p1)       return dot1_bp_q6_K_q8_K_tmpl_avx2<3>(w, p1, nullptr, x, K);
+    return dot1_bp_q6_K_q8_K_tmpl_avx2<2>(w, nullptr, nullptr, x, K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT b0,
+                                          const uint8_t* STRATA_RESTRICT p1_0,
+                                          const uint8_t* STRATA_RESTRICT p0_0,
+                                          size_t blk_stride,
+                                          const Q8KBlock* STRATA_RESTRICT x,
+                                          float* STRATA_RESTRICT out4,
+                                          int K) {
+    const size_t p_stride = blk_stride * 64;
+    dot2_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 0 * blk_stride, p1_0 ? (p1_0 + 0 * p_stride) : nullptr, p0_0 ? (p0_0 + 0 * p_stride) : nullptr,
+        b0 + 1 * blk_stride, p1_0 ? (p1_0 + 1 * p_stride) : nullptr, p0_0 ? (p0_0 + 1 * p_stride) : nullptr,
+        x, out4[0], out4[1], K);
+    dot2_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(
+        b0 + 2 * blk_stride, p1_0 ? (p1_0 + 2 * p_stride) : nullptr, p0_0 ? (p0_0 + 2 * p_stride) : nullptr,
+        b0 + 3 * blk_stride, p1_0 ? (p1_0 + 3 * p_stride) : nullptr, p0_0 ? (p0_0 + 3 * p_stride) : nullptr,
+        x, out4[2], out4[3], K);
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                     const uint8_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    const int8x16_t  sh_lo = bp_neon_shift_lo();
+    const int8x16_t  sh_hi = bp_neon_shift_hi();
+    const uint8x16_t mask2 = vdupq_n_u8(0x03);
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 2);
+        const BlockBaseQ6K& wb = w[b];
+        const float wd = f16_to_f32(wb.d);
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
+
+        int32_t bs[4];
+        for (int t = 0; t < 4; ++t) bs[t] = dot_q6k_bsums_neon(wb.scales, xs[t][b].bsums);
+
+        int32x4_t sumi_v[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
+        for (int ch = 0; ch < 8; ++ch) {
+            int8x16_t u_lo, u_hi;
+            unpack_bp6_32_neon<DEPTH>(wb.hi2, p1_b, p0_b, (size_t)ch * 8,
+                                      u_lo, u_hi, sh_lo, sh_hi, mask2);
+            const int32_t sc0 = (int32_t)wb.scales[2 * ch + 0];
+            const int32_t sc1 = (int32_t)wb.scales[2 * ch + 1];
+            for (int t = 0; t < 4; ++t) {
+                int8x16_t qx_lo = vld1q_s8(xs[t][b].qs + ch * 32);
+                int8x16_t qx_hi = vld1q_s8(xs[t][b].qs + ch * 32 + 16);
+                int32x4_t p_lo = dot_s8_16_acc_neon(vdupq_n_s32(0), u_lo, qx_lo);
+                int32x4_t p_hi = dot_s8_16_acc_neon(vdupq_n_s32(0), u_hi, qx_hi);
+                sumi_v[t] = vmlaq_n_s32(sumi_v[t], p_lo, sc0);
+                sumi_v[t] = vmlaq_n_s32(sumi_v[t], p_hi, sc1);
+            }
+        }
+        for (int t = 0; t < 4; ++t) {
+            const float d_eff = xs[t][b].d * wd;
+            const int32_t sumi = vaddvq_s32(sumi_v[t]);
+            if constexpr (DEPTH == 4) acc[t] += d_eff * (float)(sumi - (bs[t] << 5));
+            else                      acc[t] += d_eff * (sc_mul * (float)sumi + bias * (float)bs[t]);
+        }
+    }
+    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+}
+
+template <typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q6_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+
+#else // Portable Scalar (MSB-Q6_K)
+template <int DEPTH, typename Q8KBlock>
+static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                const Q8KBlock* STRATA_RESTRICT x,
+                                                int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 8;
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
+    float acc = 0.0f;
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const BlockBaseQ6K& wb = w[b];
         const float d_eff = x[b].d * f16_to_f32(wb.d);
-        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
         int32_t sumi = 0, bs = 0;
         for (int j = 0; j < 16; ++j) bs += (int32_t)x[b].bsums[j] * (int32_t)wb.scales[j];
         for (int ch = 0; ch < 8; ++ch) {
@@ -1577,6 +3264,21 @@ static inline float dot1_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTR
         }
     }
     return acc;
+}
+
+template <int DEPTH, typename Q8KBlock>
+static inline void dot2_bp_q6_K_q8_K_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w0,
+                                               const uint8_t* STRATA_RESTRICT p1_0,
+                                               const uint8_t* STRATA_RESTRICT p0_0,
+                                               const BlockBaseQ6K* STRATA_RESTRICT w1,
+                                               const uint8_t* STRATA_RESTRICT p1_1,
+                                               const uint8_t* STRATA_RESTRICT p0_1,
+                                               const Q8KBlock* STRATA_RESTRICT x,
+                                               float& out0,
+                                               float& out1,
+                                               int K) {
+    out0 = dot1_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(w0, p1_0, p0_0, x, K);
+    out1 = dot1_bp_q6_K_q8_K_tmpl_avx2<DEPTH>(w1, p1_1, p0_1, x, K);
 }
 
 template <typename Q8KBlock>
@@ -1609,32 +3311,34 @@ static inline void dot4_bp_q6_K_q8_K_avx2(const BlockBaseQ6K* STRATA_RESTRICT b0
     }
 }
 
-template <typename Q8KBlock>
-static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
-                                                const uint8_t* STRATA_RESTRICT p1,
-                                                const uint8_t* STRATA_RESTRICT p0,
-                                                int depth,
-                                                const Q8KBlock* const* STRATA_RESTRICT xs,
-                                                float* STRATA_RESTRICT out4,
-                                                int K) {
+template <int DEPTH, typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_tmpl_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                     const uint8_t* STRATA_RESTRICT p1,
+                                                     const uint8_t* STRATA_RESTRICT p0,
+                                                     const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                     float* STRATA_RESTRICT out4,
+                                                     int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 8;
-    const float sc_mul = (depth == 4) ? 1.0f   : (depth == 3) ? 4.0f   : 15.60f;
-    const float bias   = (depth == 4) ? -32.0f : (depth == 3) ? -30.5f : -24.35f;
+    [[maybe_unused]] constexpr float sc_mul = (DEPTH == 4) ? 1.0f   : (DEPTH == 3) ? 4.0f   : 15.60f;
+    [[maybe_unused]] constexpr float bias   = (DEPTH == 4) ? -32.0f : (DEPTH == 3) ? -30.5f : -24.35f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    alignas(16) uint8_t u[32];
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const BlockBaseQ6K& wb = w[b];
         const float wd = f16_to_f32(wb.d);
-        const uint8_t* p1_b = p1 ? (p1 + (size_t)b * 64) : nullptr;
-        const uint8_t* p0_b = p0 ? (p0 + (size_t)b * 64) : nullptr;
+        [[maybe_unused]] const uint8_t* p1_b = nullptr;
+        [[maybe_unused]] const uint8_t* p0_b = nullptr;
+        if constexpr (DEPTH >= 3) p1_b = p1 + (size_t)b * 64;
+        if constexpr (DEPTH >= 4) p0_b = p0 + (size_t)b * 64;
         int32_t sumi[4] = {0, 0, 0, 0}, bs[4] = {0, 0, 0, 0};
         for (int t = 0; t < 4; ++t) {
             for (int j = 0; j < 16; ++j) bs[t] += (int32_t)xs[t][b].bsums[j] * (int32_t)wb.scales[j];
         }
         for (int ch = 0; ch < 8; ++ch) {
             unpack_hi2_32_arr(wb.hi2 + ch * 8, u);
-            if (depth >= 3) add_hi2_32_arr(p1_b + ch * 8, u);
-            if (depth >= 4) add_hi2_32_arr(p0_b + ch * 8, u);
+            if constexpr (DEPTH >= 3) add_hi2_32_arr(p1_b + ch * 8, u);
+            if constexpr (DEPTH >= 4) add_hi2_32_arr(p0_b + ch * 8, u);
             int32_t sc0 = wb.scales[2 * ch + 0], sc1 = wb.scales[2 * ch + 1];
             for (int t = 0; t < 4; ++t) {
                 const int8_t* qx = xs[t][b].qs + ch * 32;
@@ -1643,13 +3347,26 @@ static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTR
         }
         for (int t = 0; t < 4; ++t) {
             const float d_eff = xs[t][b].d * wd;
-            if (depth == 4) acc[t] += d_eff * (float)(sumi[t] - (bs[t] << 5));
-            else            acc[t] += d_eff * (sc_mul * (float)sumi[t] + bias * (float)bs[t]);
+            if constexpr (DEPTH == 4) acc[t] += d_eff * (float)(sumi[t] - (bs[t] << 5));
+            else                      acc[t] += d_eff * (sc_mul * (float)sumi[t] + bias * (float)bs[t]);
         }
     }
     for (int t = 0; t < 4; ++t) out4[t] = acc[t];
 }
-#endif // STRATAMOE_USE_AVX2 (Q6_K)
+
+template <typename Q8KBlock>
+static inline void dot_bp_q6_K_q8_K_batch4_avx2(const BlockBaseQ6K* STRATA_RESTRICT w,
+                                                const uint8_t* STRATA_RESTRICT p1,
+                                                const uint8_t* STRATA_RESTRICT p0,
+                                                int depth,
+                                                const Q8KBlock* const* STRATA_RESTRICT xs,
+                                                float* STRATA_RESTRICT out4,
+                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<4>(w, p1, p0, xs, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_q6_K_q8_K_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, out4, K); return; }
+    dot_bp_q6_K_q8_K_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, out4, K);
+}
+#endif // Q6_K
 
 // ============================================================================
 // MSB-MXFP4: Lossless 3-Plane Bitplane Format & Kernels (32w / block)
@@ -1733,33 +3450,129 @@ static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* STRATA_REST
                                                const Q8Block* STRATA_RESTRICT x,
                                                const float* STRATA_RESTRICT x_sums,
                                                int K) {
+    (void)p1; (void)p0;
     const int nb = K >> 5;
     const __m256i mask2  = _mm256_set1_epi8(0x03);
     const __m256i ones16 = _mm256_set1_epi16(1);
     const __m256i shuf_b = bp_shuf_vec();
     const __m256i bit_m  = bp_bitmask_vec();
     const __m256i lut    = mxfp4_lut_vec(DEPTH);
-    constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
     constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
 
     __m256 acc = _mm256_setzero_ps();
     float m_acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
-        float wd = e8m0_to_fp32_half_bp(w[b].e);
-        m_acc += wd * (bias * x_sums[b]);
-        __m256i idx = unpack_hi2_32(w[b].hi2, mask2);
-        if constexpr (DEPTH >= 3) {
-            idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), unpack_bitplane_ff_32(p1[b], shuf_b, bit_m));
-        }
-        if constexpr (DEPTH >= 4) {
-            idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), unpack_bitplane_ff_32(p0[b], shuf_b, bit_m));
-        }
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        m_acc += wd * x_sums[b];
+        __m256i idx = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
         __m256i wu  = _mm256_shuffle_epi8(lut, idx);
         __m256i qx  = _mm256_loadu_si256((const __m256i*)x[b].qs);
         __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, qx), ones16);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * sc * f16_to_f32(x[b].d)), _mm256_cvtepi32_ps(p32), acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * f16_to_f32(x[b].d)), _mm256_cvtepi32_ps(p32), acc);
     }
-    return hsum256_ps(acc) + m_acc;
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + bias * m_acc;
+    else                      return sc * hsum256_ps(acc) + bias * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                  const uint32_t* STRATA_RESTRICT p1,
+                                                  const uint32_t* STRATA_RESTRICT p0,
+                                                  const Q8Block* STRATA_RESTRICT x,
+                                                  const float* STRATA_RESTRICT x_d,
+                                                  const float* STRATA_RESTRICT x_sums,
+                                                  int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    const __m256i lut    = mxfp4_lut_vec(DEPTH);
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
+    constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
+
+    __m256 acc = _mm256_setzero_ps();
+    float m_acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        m_acc += wd * x_sums[b];
+        __m256i idx = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
+        __m256i wu  = _mm256_shuffle_epi8(lut, idx);
+        __m256i qx  = _mm256_loadu_si256((const __m256i*)x[b].qs);
+        __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, qx), ones16);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * x_d[b]), _mm256_cvtepi32_ps(p32), acc);
+    }
+    if constexpr (DEPTH == 4) return hsum256_ps(acc) + bias * m_acc;
+    else                      return sc * hsum256_ps(acc) + bias * m_acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w0,
+                                                 const uint32_t* STRATA_RESTRICT p1_0,
+                                                 const uint32_t* STRATA_RESTRICT p0_0,
+                                                 const BlockBaseMXFP4* STRATA_RESTRICT w1,
+                                                 const uint32_t* STRATA_RESTRICT p1_1,
+                                                 const uint32_t* STRATA_RESTRICT p0_1,
+                                                 const Q8Block* STRATA_RESTRICT x,
+                                                 const float* STRATA_RESTRICT x_d,
+                                                 const float* STRATA_RESTRICT x_sums,
+                                                 float& out0,
+                                                 float& out1,
+                                                 int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    const __m256i lut    = mxfp4_lut_vec(DEPTH);
+    [[maybe_unused]] constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
+    constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    float m0 = 0.0f, m1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w0 + b + 8), _MM_HINT_T0);
+        _mm_prefetch((const char*)(w1 + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) {
+            _mm_prefetch((const char*)(p1_0 + b + 16), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p1_1 + b + 16), _MM_HINT_T0);
+        }
+        if constexpr (DEPTH >= 4) {
+            _mm_prefetch((const char*)(p0_0 + b + 16), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p0_1 + b + 16), _MM_HINT_T0);
+        }
+        const float xd = x_d[b];
+        const float xs = x_sums[b];
+        const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
+
+        const float wd0 = e8m0_to_fp32_half_bp(w0[b].e);
+        m0 += wd0 * xs;
+        __m256i wu0   = _mm256_shuffle_epi8(lut, unpack_bp4_at<DEPTH>(w0[b].hi2, p1_0, p0_0, (size_t)b, mask2, shuf_b, bit_m));
+        __m256i p32_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, qx), ones16);
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(wd0 * xd), _mm256_cvtepi32_ps(p32_0), acc0);
+
+        const float wd1 = e8m0_to_fp32_half_bp(w1[b].e);
+        m1 += wd1 * xs;
+        __m256i wu1   = _mm256_shuffle_epi8(lut, unpack_bp4_at<DEPTH>(w1[b].hi2, p1_1, p0_1, (size_t)b, mask2, shuf_b, bit_m));
+        __m256i p32_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, qx), ones16);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(wd1 * xd), _mm256_cvtepi32_ps(p32_1), acc1);
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = hsum256_ps(acc0) + bias * m0;
+        out1 = hsum256_ps(acc1) + bias * m1;
+    } else {
+        out0 = sc * hsum256_ps(acc0) + bias * m0;
+        out1 = sc * hsum256_ps(acc1) + bias * m1;
+    }
 }
 
 template <typename Q8Block>
@@ -1811,33 +3624,68 @@ static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT b
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
-        const float xds  = sc   * f16_to_f32(x[b].d);
-        const float xbs  = bias * x_sums[b];
+        const float xd = f16_to_f32(x[b].d);
+        const float xs = x_sums[b];
         const __m256i qx = _mm256_loadu_si256((const __m256i*)x[b].qs);
 
         auto step_row = [&](const BlockBaseMXFP4& wb, const uint32_t* rp1, const uint32_t* rp0,
                             __m256& acc, float& ma) {
             const float wd = e8m0_to_fp32_half_bp(wb.e);
-            ma += wd * xbs;
-            __m256i idx = unpack_hi2_32(wb.hi2, mask2);
-            if constexpr (DEPTH >= 3) {
-                __m256i b1 = unpack_bitplane_ff_32(rp1[b], shuf_b, bit_m);
-                idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), b1);
-            }
-            if constexpr (DEPTH >= 4) {
-                __m256i b0v = unpack_bitplane_ff_32(rp0[b], shuf_b, bit_m);
-                idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), b0v);
-            }
+            ma += wd * xs;
+            __m256i idx = unpack_bp4_at<DEPTH>(wb.hi2, rp1, rp0, (size_t)b, mask2, shuf_b, bit_m);
             __m256i wu  = _mm256_shuffle_epi8(lut, idx);
             __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, qx), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xds), _mm256_cvtepi32_ps(p32), acc);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * xd), _mm256_cvtepi32_ps(p32), acc);
         };
         step_row(w0[b], q1_0, q0_0, acc0, m0);
         step_row(w1[b], q1_1, q0_1, acc1, m1);
         step_row(w2[b], q1_2, q0_2, acc2, m2);
         step_row(w3[b], q1_3, q0_3, acc3, m3);
     }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    hsum4_scale_store(acc0, acc1, acc2, acc3, sc, m0, m1, m2, m3, bias, out4);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_mxfp4_q8_batch4_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                    const uint32_t* STRATA_RESTRICT p1,
+                                                    const uint32_t* STRATA_RESTRICT p0,
+                                                    const Q8Block* const* STRATA_RESTRICT xs,
+                                                    const float* const* STRATA_RESTRICT xsums,
+                                                    float* STRATA_RESTRICT out4,
+                                                    int K) {
+    (void)p1; (void)p0;
+    const int nb = K >> 5;
+    const __m256i mask2  = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i shuf_b = bp_shuf_vec();
+    const __m256i bit_m  = bp_bitmask_vec();
+    const __m256i lut    = mxfp4_lut_vec(DEPTH);
+    constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
+    constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
+
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        _mm_prefetch((const char*)(w + b + 8), _MM_HINT_T0);
+        if constexpr (DEPTH >= 3) _mm_prefetch((const char*)(p1 + b + 16), _MM_HINT_T0);
+        if constexpr (DEPTH >= 4) _mm_prefetch((const char*)(p0 + b + 16), _MM_HINT_T0);
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        const __m256i idx = unpack_bp4_at<DEPTH>(w[b].hi2, p1, p0, (size_t)b, mask2, shuf_b, bit_m);
+        const __m256i wu  = _mm256_shuffle_epi8(lut, idx);
+        auto step = [&](const Q8Block& xb, float xs_b, __m256& acc, float& m_acc) {
+            m_acc += wd * xs_b;
+            __m256i qx  = _mm256_loadu_si256((const __m256i*)xb.qs);
+            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, qx), ones16);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(wd * f16_to_f32(xb.d)), _mm256_cvtepi32_ps(p32), acc);
+        };
+        step(xs[0][b], xsums[0][b], acc0, m0);
+        step(xs[1][b], xsums[1][b], acc1, m1);
+        step(xs[2][b], xsums[2][b], acc2, m2);
+        step(xs[3][b], xsums[3][b], acc3, m3);
+    }
+    hsum4_scale_store(acc0, acc1, acc2, acc3, sc, m0, m1, m2, m3, bias, out4);
 }
 
 template <typename Q8Block>
@@ -1849,51 +3697,19 @@ static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_REST
                                                const float* const* STRATA_RESTRICT xsums,
                                                float* STRATA_RESTRICT out4,
                                                int K) {
-    const int nb = K >> 5;
-    const __m256i mask2  = _mm256_set1_epi8(0x03);
-    const __m256i ones16 = _mm256_set1_epi16(1);
-    const __m256i shuf_b = bp_shuf_vec();
-    const __m256i bit_m  = bp_bitmask_vec();
-    const __m256i lut    = mxfp4_lut_vec(depth);
-    const float sc   = (depth == 4) ? 1.0f   : 0.5f;
-    const float bias = (depth == 4) ? -12.0f : (depth == 3) ? -10.0f : -7.5f;
-
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
-
-    for (int b = 0; b < nb; ++b) {
-        float wd  = e8m0_to_fp32_half_bp(w[b].e);
-        float wds = wd * sc, wdb = wd * bias;
-        __m256i idx = unpack_hi2_32(w[b].hi2, mask2);
-        if (depth >= 3) {
-            __m256i b1 = unpack_bitplane_ff_32(p1[b], shuf_b, bit_m);
-            idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), b1);
-        }
-        if (depth >= 4) {
-            __m256i b0v = unpack_bitplane_ff_32(p0[b], shuf_b, bit_m);
-            idx = _mm256_sub_epi8(_mm256_add_epi8(idx, idx), b0v);
-        }
-        __m256i wu = _mm256_shuffle_epi8(lut, idx);
-        auto step = [&](const Q8Block& xb, float xs_b, __m256& acc, float& m_acc) {
-            m_acc += wdb * xs_b;
-            __m256i qx  = _mm256_loadu_si256((const __m256i*)xb.qs);
-            __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, qx), ones16);
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(wds * f16_to_f32(xb.d)), _mm256_cvtepi32_ps(p32), acc);
-        };
-        step(xs[0][b], xsums[0][b], acc0, m0);
-        step(xs[1][b], xsums[1][b], acc1, m1);
-        step(xs[2][b], xsums[2][b], acc2, m2);
-        step(xs[3][b], xsums[3][b], acc3, m3);
-    }
-    hsum4_store(acc0, acc1, acc2, acc3, m0, m1, m2, m3, out4);
+    if (depth == 4 && p1 && p0) { dot_bp_mxfp4_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_mxfp4_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_mxfp4_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
 }
-#else // ARM64 NEON / Portable Scalar (MSB-MXFP4)
-static inline const uint8_t* mxfp4_lut_table(int depth) {
-    static constexpr uint8_t k_lut4[16] = { 12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0 };
-    static constexpr uint8_t k_lut3[16] = { 21, 25, 30, 40, 19, 15, 10,  0,  0,  0,  0, 0, 0, 0, 0, 0 };
-    static constexpr uint8_t k_lut2[16] = { 18, 30, 12,  0,  0,  0,  0,  0,  0,  0,  0, 0, 0, 0, 0, 0 };
-    return (depth == 4) ? k_lut4 : (depth == 3) ? k_lut3 : k_lut2;
+
+#elif defined(STRATAMOE_USE_NEON) // Native Vectorized ARM64 NEON (MSB-MXFP4, signed vqtbl1q_s8 LUT!)
+
+static inline int8x16_t mxfp4_lut_s8_neon(int depth) {
+    // Signed LUT maps [0..15] directly to exact signed MXFP4 values (scale=1.0 for d=4, 0.5 for d=2,3; bias=0!)
+    static const int8_t k_lut4[16] = { 0, 1, 2, 3, 4, 6, 8, 12,  0, -1, -2, -3, -4, -6, -8, -12 };
+    static const int8_t k_lut3[16] = { 1, 5, 10, 20, -1, -5, -10, -20,  0, 0, 0, 0, 0, 0, 0, 0 };
+    static const int8_t k_lut2[16] = { 3, 15, -3, -15,  0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0 };
+    return vld1q_s8((depth == 4) ? k_lut4 : (depth == 3) ? k_lut3 : k_lut2);
 }
 
 template <int DEPTH, typename Q8Block>
@@ -1903,22 +3719,126 @@ static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* STRATA_REST
                                                const Q8Block* STRATA_RESTRICT x,
                                                const float* STRATA_RESTRICT x_sums,
                                                int K) {
+    (void)p1; (void)p0; (void)x_sums;
     const int nb = K >> 5;
-    const uint8_t* lut = mxfp4_lut_table(DEPTH);
-    constexpr float sc   = (DEPTH == 4) ? 1.0f   : 0.5f;
-    constexpr float bias = (DEPTH == 4) ? -12.0f : (DEPTH == 3) ? -10.0f : -7.5f;
-    float acc = 0.0f;
-    alignas(16) uint8_t u[32];
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    const int8x16_t  lut     = mxfp4_lut_s8_neon(DEPTH);
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
     for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
         const float wd = e8m0_to_fp32_half_bp(w[b].e);
-        unpack_hi2_32_arr(w[b].hi2, u);
-        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
-        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
-        for (int k = 0; k < 32; ++k) u[k] = lut[u[k] & 15u];
-        int32_t sumi = dot_u8_i8_32(u, x[b].qs);
-        acc += wd * (sc * f16_to_f32(x[b].d) * (float)sumi + bias * x_sums[b]);
+        int8x16_t idx_lo, idx_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, idx_lo, idx_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t w_lo  = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_lo));
+        int8x16_t w_hi  = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_hi));
+        int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+        int32x4_t p32   = dot_s8_32_acc_neon(vdupq_n_s32(0), w_lo, w_hi, qx_lo, qx_hi);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(p32), vdupq_n_f32(wd * f16_to_f32(x[b].d)));
     }
-    return acc;
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc);
+    else                      return 0.5f * vaddvq_f32(acc);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                  const uint32_t* STRATA_RESTRICT p1,
+                                                  const uint32_t* STRATA_RESTRICT p0,
+                                                  const Q8Block* STRATA_RESTRICT x,
+                                                  const float* STRATA_RESTRICT x_d,
+                                                  const float* STRATA_RESTRICT x_sums,
+                                                  int K) {
+    (void)p1; (void)p0; (void)x_sums;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    const int8x16_t  lut     = mxfp4_lut_s8_neon(DEPTH);
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        int8x16_t idx_lo, idx_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, idx_lo, idx_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t w_lo  = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_lo));
+        int8x16_t w_hi  = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_hi));
+        int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+        int32x4_t p32   = dot_s8_32_acc_neon(vdupq_n_s32(0), w_lo, w_hi, qx_lo, qx_hi);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(p32), vdupq_n_f32(wd * x_d[b]));
+    }
+    if constexpr (DEPTH == 4) return vaddvq_f32(acc);
+    else                      return 0.5f * vaddvq_f32(acc);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w0,
+                                                 const uint32_t* STRATA_RESTRICT p1_0,
+                                                 const uint32_t* STRATA_RESTRICT p0_0,
+                                                 const BlockBaseMXFP4* STRATA_RESTRICT w1,
+                                                 const uint32_t* STRATA_RESTRICT p1_1,
+                                                 const uint32_t* STRATA_RESTRICT p0_1,
+                                                 const Q8Block* STRATA_RESTRICT x,
+                                                 const float* STRATA_RESTRICT x_d,
+                                                 const float* STRATA_RESTRICT x_sums,
+                                                 float& out0,
+                                                 float& out1,
+                                                 int K) {
+    (void)p1_0; (void)p0_0; (void)p1_1; (void)p0_1; (void)x_sums;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    const int8x16_t  lut     = mxfp4_lut_s8_neon(DEPTH);
+
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w0 + b + 8);
+        strata_neon_prefetch(w1 + b + 8);
+        const float xd = x_d[b];
+        const int8x16_t qx_lo = vld1q_s8(x[b].qs);
+        const int8x16_t qx_hi = vld1q_s8(x[b].qs + 16);
+
+        const float wd0 = e8m0_to_fp32_half_bp(w0[b].e);
+        int8x16_t idx0_lo, idx0_hi;
+        unpack_bp4_32_neon<DEPTH>(w0[b].hi2, p1_0, p0_0, (size_t)b, idx0_lo, idx0_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t w0_lo = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx0_lo));
+        int8x16_t w0_hi = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx0_hi));
+        int32x4_t p32_0 = dot_s8_32_acc_neon(vdupq_n_s32(0), w0_lo, w0_hi, qx_lo, qx_hi);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(p32_0), vdupq_n_f32(wd0 * xd));
+
+        const float wd1 = e8m0_to_fp32_half_bp(w1[b].e);
+        int8x16_t idx1_lo, idx1_hi;
+        unpack_bp4_32_neon<DEPTH>(w1[b].hi2, p1_1, p0_1, (size_t)b, idx1_lo, idx1_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t w1_lo = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx1_lo));
+        int8x16_t w1_hi = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx1_hi));
+        int32x4_t p32_1 = dot_s8_32_acc_neon(vdupq_n_s32(0), w1_lo, w1_hi, qx_lo, qx_hi);
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(p32_1), vdupq_n_f32(wd1 * xd));
+    }
+    if constexpr (DEPTH == 4) {
+        out0 = vaddvq_f32(acc0);
+        out1 = vaddvq_f32(acc1);
+    } else {
+        out0 = 0.5f * vaddvq_f32(acc0);
+        out1 = 0.5f * vaddvq_f32(acc1);
+    }
 }
 
 template <typename Q8Block>
@@ -1952,6 +3872,46 @@ static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT b
     }
 }
 
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_mxfp4_q8_batch4_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                    const uint32_t* STRATA_RESTRICT p1,
+                                                    const uint32_t* STRATA_RESTRICT p0,
+                                                    const Q8Block* const* STRATA_RESTRICT xs,
+                                                    const float* const* STRATA_RESTRICT xsums,
+                                                    float* STRATA_RESTRICT out4,
+                                                    int K) {
+    (void)p1; (void)p0; (void)xsums;
+    const int nb = K >> 5;
+    const int8x16_t  sh_lo   = bp_neon_shift_lo();
+    const int8x16_t  sh_hi   = bp_neon_shift_hi();
+    const uint8x16_t mask2   = vdupq_n_u8(0x03);
+    const uint8x16_t shuf_lo = bp_neon_shuf_lo();
+    const uint8x16_t shuf_hi = bp_neon_shuf_hi();
+    const uint8x16_t bitm    = bp_neon_bitm();
+    const int8x16_t  lut     = mxfp4_lut_s8_neon(DEPTH);
+
+    float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
+    for (int b = 0; b < nb; ++b) {
+        strata_neon_prefetch(w + b + 8);
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        int8x16_t idx_lo, idx_hi;
+        unpack_bp4_32_neon<DEPTH>(w[b].hi2, p1, p0, (size_t)b, idx_lo, idx_hi,
+                                  sh_lo, sh_hi, mask2, shuf_lo, shuf_hi, bitm);
+        int8x16_t w_lo = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_lo));
+        int8x16_t w_hi = vqtbl1q_s8(lut, vreinterpretq_u8_s8(idx_hi));
+        for (int t = 0; t < 4; ++t) {
+            int8x16_t qx_lo = vld1q_s8(xs[t][b].qs);
+            int8x16_t qx_hi = vld1q_s8(xs[t][b].qs + 16);
+            int32x4_t p32   = dot_s8_32_acc_neon(vdupq_n_s32(0), w_lo, w_hi, qx_lo, qx_hi);
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(p32), vdupq_n_f32(wd * f16_to_f32(xs[t][b].d)));
+        }
+    }
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = vaddvq_f32(acc[t]);
+        else                      out4[t] = 0.5f * vaddvq_f32(acc[t]);
+    }
+}
+
 template <typename Q8Block>
 static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
                                                const uint32_t* STRATA_RESTRICT p1,
@@ -1961,25 +3921,163 @@ static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_REST
                                                const float* const* STRATA_RESTRICT xsums,
                                                float* STRATA_RESTRICT out4,
                                                int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_mxfp4_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_mxfp4_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_mxfp4_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
+}
+
+#else // Portable Scalar (MSB-MXFP4)
+static inline const int8_t* mxfp4_lut_s8_table(int depth) {
+    static constexpr int8_t k_lut4[16] = { 0, 1, 2, 3, 4, 6, 8, 12,  0, -1, -2, -3, -4, -6, -8, -12 };
+    static constexpr int8_t k_lut3[16] = { 1, 5, 10, 20, -1, -5, -10, -20,  0, 0, 0, 0, 0, 0, 0, 0 };
+    static constexpr int8_t k_lut2[16] = { 3, 15, -3, -15,  0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0 };
+    return (depth == 4) ? k_lut4 : (depth == 3) ? k_lut3 : k_lut2;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
+                                               const Q8Block* STRATA_RESTRICT x,
+                                               const float* STRATA_RESTRICT x_sums,
+                                               int K) {
+    (void)p1; (void)p0; (void)x_sums;
     const int nb = K >> 5;
-    const uint8_t* lut = mxfp4_lut_table(depth);
-    const float sc   = (depth == 4) ? 1.0f   : 0.5f;
-    const float bias = (depth == 4) ? -12.0f : (depth == 3) ? -10.0f : -7.5f;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    alignas(16) uint8_t u[32];
+    const int8_t* lut = mxfp4_lut_s8_table(DEPTH);
+    float acc = 0.0f;
+    uint8_t u[32];
     for (int b = 0; b < nb; ++b) {
         const float wd = e8m0_to_fp32_half_bp(w[b].e);
         unpack_hi2_32_arr(w[b].hi2, u);
-        if (depth >= 3) add_bitplane_32_arr(p1[b], u);
-        if (depth >= 4) add_bitplane_32_arr(p0[b], u);
-        for (int k = 0; k < 32; ++k) u[k] = lut[u[k] & 15u];
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        int32_t sumi = 0;
+        for (int k = 0; k < 32; ++k) sumi += (int32_t)lut[u[k] & 15u] * (int32_t)x[b].qs[k];
+        acc += wd * f16_to_f32(x[b].d) * (float)sumi;
+    }
+    if constexpr (DEPTH == 4) return acc;
+    else                      return 0.5f * acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                  const uint32_t* STRATA_RESTRICT p1,
+                                                  const uint32_t* STRATA_RESTRICT p0,
+                                                  const Q8Block* STRATA_RESTRICT x,
+                                                  const float* STRATA_RESTRICT x_d,
+                                                  const float* STRATA_RESTRICT x_sums,
+                                                  int K) {
+    (void)p1; (void)p0; (void)x_sums;
+    const int nb = K >> 5;
+    const int8_t* lut = mxfp4_lut_s8_table(DEPTH);
+    float acc = 0.0f;
+    uint8_t u[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        int32_t sumi = 0;
+        for (int k = 0; k < 32; ++k) sumi += (int32_t)lut[u[k] & 15u] * (int32_t)x[b].qs[k];
+        acc += wd * x_d[b] * (float)sumi;
+    }
+    if constexpr (DEPTH == 4) return acc;
+    else                      return 0.5f * acc;
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot2_bp_mxfp4_q8_xd_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w0,
+                                                 const uint32_t* STRATA_RESTRICT p1_0,
+                                                 const uint32_t* STRATA_RESTRICT p0_0,
+                                                 const BlockBaseMXFP4* STRATA_RESTRICT w1,
+                                                 const uint32_t* STRATA_RESTRICT p1_1,
+                                                 const uint32_t* STRATA_RESTRICT p0_1,
+                                                 const Q8Block* STRATA_RESTRICT x,
+                                                 const float* STRATA_RESTRICT x_d,
+                                                 const float* STRATA_RESTRICT x_sums,
+                                                 float& out0,
+                                                 float& out1,
+                                                 int K) {
+    out0 = dot1_bp_mxfp4_q8_xd_tmpl_avx2<DEPTH>(w0, p1_0, p0_0, x, x_d, x_sums, K);
+    out1 = dot1_bp_mxfp4_q8_xd_tmpl_avx2<DEPTH>(w1, p1_1, p0_1, x, x_d, x_sums, K);
+}
+
+template <typename Q8Block>
+static inline float dot1_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                          const uint32_t* STRATA_RESTRICT p1,
+                                          const uint32_t* STRATA_RESTRICT p0,
+                                          int depth,
+                                          const Q8Block* STRATA_RESTRICT x,
+                                          const float* STRATA_RESTRICT x_sums,
+                                          int K) {
+    if (depth == 4 && p1 && p0) return dot1_bp_mxfp4_q8_tmpl_avx2<4>(w, p1, p0, x, x_sums, K);
+    if (depth >= 3 && p1)       return dot1_bp_mxfp4_q8_tmpl_avx2<3>(w, p1, nullptr, x, x_sums, K);
+    return dot1_bp_mxfp4_q8_tmpl_avx2<2>(w, nullptr, nullptr, x, x_sums, K);
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot4_bp_mxfp4_q8_avx2(const BlockBaseMXFP4* STRATA_RESTRICT b0,
+                                         const uint32_t* STRATA_RESTRICT p1_0,
+                                         const uint32_t* STRATA_RESTRICT p0_0,
+                                         size_t blk_stride,
+                                         const Q8Block* STRATA_RESTRICT x,
+                                         const float* STRATA_RESTRICT x_sums,
+                                         float* STRATA_RESTRICT out4,
+                                         int K) {
+    for (int r = 0; r < 4; ++r) {
+        out4[r] = dot1_bp_mxfp4_q8_tmpl_avx2<DEPTH>(
+            b0 + r * blk_stride,
+            p1_0 ? (p1_0 + r * blk_stride) : nullptr,
+            p0_0 ? (p0_0 + r * blk_stride) : nullptr,
+            x, x_sums, K);
+    }
+}
+
+template <int DEPTH, typename Q8Block>
+static inline void dot_bp_mxfp4_q8_batch4_tmpl_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                                    const uint32_t* STRATA_RESTRICT p1,
+                                                    const uint32_t* STRATA_RESTRICT p0,
+                                                    const Q8Block* const* STRATA_RESTRICT xs,
+                                                    const float* const* STRATA_RESTRICT xsums,
+                                                    float* STRATA_RESTRICT out4,
+                                                    int K) {
+    (void)p1; (void)p0; (void)xsums;
+    const int nb = K >> 5;
+    const int8_t* lut = mxfp4_lut_s8_table(DEPTH);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t u[32];
+    int8_t wv[32];
+    for (int b = 0; b < nb; ++b) {
+        const float wd = e8m0_to_fp32_half_bp(w[b].e);
+        unpack_hi2_32_arr(w[b].hi2, u);
+        if constexpr (DEPTH >= 3) add_bitplane_32_arr(p1[b], u);
+        if constexpr (DEPTH >= 4) add_bitplane_32_arr(p0[b], u);
+        for (int k = 0; k < 32; ++k) wv[k] = lut[u[k] & 15u];
         for (int t = 0; t < 4; ++t) {
-            int32_t sumi = dot_u8_i8_32(u, xs[t][b].qs);
-            acc[t] += wd * (sc * f16_to_f32(xs[t][b].d) * (float)sumi + bias * xsums[t][b]);
+            int32_t sumi = 0;
+            for (int k = 0; k < 32; ++k) sumi += (int32_t)wv[k] * (int32_t)xs[t][b].qs[k];
+            acc[t] += wd * f16_to_f32(xs[t][b].d) * (float)sumi;
         }
     }
-    for (int t = 0; t < 4; ++t) out4[t] = acc[t];
+    for (int t = 0; t < 4; ++t) {
+        if constexpr (DEPTH == 4) out4[t] = acc[t];
+        else                      out4[t] = 0.5f * acc[t];
+    }
 }
-#endif // STRATAMOE_USE_AVX2 (MXFP4)
+
+template <typename Q8Block>
+static inline void dot_bp_mxfp4_q8_batch4_avx2(const BlockBaseMXFP4* STRATA_RESTRICT w,
+                                               const uint32_t* STRATA_RESTRICT p1,
+                                               const uint32_t* STRATA_RESTRICT p0,
+                                               int depth,
+                                               const Q8Block* const* STRATA_RESTRICT xs,
+                                               const float* const* STRATA_RESTRICT xsums,
+                                               float* STRATA_RESTRICT out4,
+                                               int K) {
+    if (depth == 4 && p1 && p0) { dot_bp_mxfp4_q8_batch4_tmpl_avx2<4>(w, p1, p0, xs, xsums, out4, K); return; }
+    if (depth >= 3 && p1)       { dot_bp_mxfp4_q8_batch4_tmpl_avx2<3>(w, p1, nullptr, xs, xsums, out4, K); return; }
+    dot_bp_mxfp4_q8_batch4_tmpl_avx2<2>(w, nullptr, nullptr, xs, xsums, out4, K);
+}
+#endif // MXFP4
 
 } // namespace stratamoe

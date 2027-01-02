@@ -13,21 +13,36 @@ Zero-dependency CLI wrapper around StrataMoE v2-powered llama.cpp (CPU_STRATAMOE
 import argparse
 import concurrent.futures
 import ctypes
+import ctypes.util
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 IS_WINDOWS = (sys.platform == "win32")
 IS_MACOS   = (sys.platform == "darwin")
 EXE_EXT    = ".exe" if IS_WINDOWS else ""
+CLI_HINT   = ".\\stratamoe.bat" if IS_WINDOWS else "./stratamoe"
+INST_HINT  = ".\\install.ps1" if IS_WINDOWS else "./install.sh"
+
+if IS_WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 ROOT_DIR   = Path(__file__).resolve().parent
 BIN_STRATA = ROOT_DIR / "build" / "llama-stratamoe" / "bin"
@@ -183,6 +198,67 @@ def read_meminfo() -> dict:
     return info
 
 
+def _windows_physical_cores() -> int:
+    """Query exact physical CPU core count via Win32 GetLogicalProcessorInformationEx."""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        relation_processor_core = 0
+        error_insufficient_buffer = 122
+
+        kernel32.GetLogicalProcessorInformationEx.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.GetLogicalProcessorInformationEx.restype = ctypes.c_int
+
+        buf_len = ctypes.c_uint32(0)
+        ok = kernel32.GetLogicalProcessorInformationEx(
+            relation_processor_core, None, ctypes.byref(buf_len)
+        )
+        if not ok and ctypes.get_last_error() != error_insufficient_buffer:
+            return 0
+        if buf_len.value < 8:
+            return 0
+
+        buf = ctypes.create_string_buffer(buf_len.value)
+        if not kernel32.GetLogicalProcessorInformationEx(
+            relation_processor_core, buf, ctypes.byref(buf_len)
+        ):
+            return 0
+
+        raw = buf.raw[:buf_len.value]
+        offset = 0
+        count = 0
+        while offset + 8 <= len(raw):
+            rel, size = struct.unpack_from("<II", raw, offset)
+            if size < 8 or offset + size > len(raw):
+                break
+            if rel == relation_processor_core:
+                count += 1
+            offset += size
+        return count
+    except Exception:
+        return 0
+
+
+def _linux_sysfs_physical_cores() -> int:
+    """Fallback physical core count from Linux sysfs topology when lscpu is unavailable."""
+    try:
+        cpu_root = Path("/sys/devices/system/cpu")
+        cores = set()
+        for topo in cpu_root.glob("cpu[0-9]*/topology"):
+            cid_p = topo / "core_id"
+            pkg_p = topo / "physical_package_id"
+            if cid_p.exists():
+                cid = cid_p.read_text().strip()
+                pkg = pkg_p.read_text().strip() if pkg_p.exists() else "0"
+                cores.add((pkg, cid))
+        return len(cores)
+    except Exception:
+        return 0
+
+
 def physical_cores() -> int:
     if IS_MACOS:
         for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
@@ -194,15 +270,21 @@ def physical_cores() -> int:
                 pass
         return max(1, os.cpu_count() or 4)
     if IS_WINDOWS:
-        return max(1, (os.cpu_count() or 4) // 2)
+        phys = _windows_physical_cores()
+        if phys > 0:
+            return phys
+        return max(1, os.cpu_count() or 4)
     try:
-        out = subprocess.check_output(["lscpu", "-p=CORE"], text=True)
+        out = subprocess.check_output(["lscpu", "-p=CORE"], text=True, stderr=subprocess.DEVNULL)
         cores = {line.strip() for line in out.splitlines() if line and not line.startswith("#")}
         if cores:
             return len(cores)
     except Exception:
         pass
-    return max(1, (os.cpu_count() or 4) // 2)
+    phys = _linux_sysfs_physical_cores()
+    if phys > 0:
+        return phys
+    return max(1, os.cpu_count() or 4)
 
 
 _SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
@@ -248,6 +330,37 @@ def default_pack_path(gguf_path: Path) -> Path:
     return base.with_name(base.name + ".v2.stmoe")
 
 
+def _replace_with_retry(src: Path, dst: Path, retries: int = 8) -> None:
+    """Atomically replace dst with src, retrying briefly on Windows antivirus/indexer locks."""
+    if not src.exists():
+        raise FileNotFoundError(f"Expected temporary file not found: {src}")
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as e:
+            win_lock = IS_WINDOWS and (isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32))
+            if not win_lock or attempt == retries - 1:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
+def _prepend_lib_path(env: dict, dirs: list) -> None:
+    """Prepend existing library/DLL search directories to the platform-appropriate env var."""
+    seen = []
+    for d in dirs:
+        p = Path(d)
+        if p.exists():
+            s = str(p)
+            if s not in seen:
+                seen.append(s)
+    if not seen:
+        return
+    var = "PATH" if IS_WINDOWS else ("DYLD_LIBRARY_PATH" if IS_MACOS else "LD_LIBRARY_PATH")
+    cur = env.get(var, "")
+    env[var] = os.pathsep.join(seen + ([cur] if cur else []))
+
+
 def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: bool = True,
                   cliques: str = None, spine_out: Path = None, ple_min_mb: int = None) -> Path:
     if gguf_path.name.endswith(".spine.gguf"):
@@ -256,13 +369,14 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
         sys.exit(
             f"[stratamoe] Missing companion expert pack for .spine.gguf: {pack_path}\n"
             f"  A .spine.gguf contains only the Resident Spine (experts live in .v2.stmoe).\n"
-            f"  Download both files together (e.g. `stratamoe pull <org>/<repo>`) or pass `--pack <file.v2.stmoe>`."
+            f"  Download both files together (e.g. `{CLI_HINT} pull <org>/<repo>`) or pass `--pack <file.v2.stmoe>`."
         )
     if pack_path.exists() and pack_path.stat().st_size > 4096 and spine_out is None:
         return pack_path
     if not STMOE_PACK.exists():
-        sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
+        sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run `{INST_HINT}` (or download a pre-built GitHub Release) first.")
 
+    pack_path.parent.mkdir(parents=True, exist_ok=True)
     gguf_sz = total_gguf_input_bytes(gguf_path)
     need_bytes = int(gguf_sz * (0.95 if (v2 or no_q2) else 1.45))
     free_bytes = shutil.disk_usage(pack_path.parent).free
@@ -294,14 +408,14 @@ def ensure_packed(gguf_path: Path, pack_path: Path, no_q2: bool = False, v2: boo
         if tmp_path.exists():
             tmp_path.unlink()
         sys.exit(f"[stratamoe] stmoe_pack failed with exit code {rc}")
-    os.replace(tmp_path, pack_path)
+    _replace_with_retry(tmp_path, pack_path)
     return pack_path
 
 
 def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: int,
                      hobbit_tau: float, turbo_beta: float, stats: bool,
                      audit_tau: float = 1.20, missstop: bool = True,
-                     ple_cache_mb: int = 64) -> dict:
+                     ple_cache_mb: int = 64, extra_lib_dirs: list = None) -> dict:
     env = os.environ.copy()
     mode_map = {
         "exact": "exact",
@@ -321,17 +435,90 @@ def build_strata_env(pack_path: Path, preset: str, cache_mb: str, reserve_mb: in
     env["STRATAMOE_MISSSTOP"] = "1" if missstop else "0"
     env["STRATAMOE_PLE_CACHE_MB"] = str(ple_cache_mb)
     env["STRATAMOE_STATS"] = "1" if stats else "0"
-    lib_dirs = [str(d) for d in (resolve_tool_binary("llama-cli").parent, BIN_STRATA, ROOT_DIR / "bin") if d.exists()]
-    if IS_WINDOWS:
-        cur_p = env.get("PATH", "")
-        env["PATH"] = os.pathsep.join(lib_dirs + ([cur_p] if cur_p else []))
-    elif IS_MACOS:
-        cur_d = env.get("DYLD_LIBRARY_PATH", "")
-        env["DYLD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([cur_d] if cur_d else []))
-    else:
-        cur_l = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([cur_l] if cur_l else []))
+    lib_dirs = list(extra_lib_dirs or []) + [
+        resolve_tool_binary("llama-cli").parent,
+        BIN_STRATA,
+        BIN_STRATA / "Release",
+        ROOT_DIR / "bin",
+        ROOT_DIR / "bin" / "Release",
+    ]
+    _prepend_lib_path(env, lib_dirs)
     return env
+
+
+def _detect_pe_gpu_backend(exe_path: Path) -> str:
+    """Inspect a Windows PE executable's Import Table to detect statically-linked GPU backends."""
+    try:
+        with open(exe_path, "rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return ""
+            e_lfanew = struct.unpack_from("<I", dos, 60)[0]
+            f.seek(e_lfanew)
+            pe_hdr = f.read(24)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+                return ""
+            num_sections = struct.unpack_from("<H", pe_hdr, 6)[0]
+            opt_size = struct.unpack_from("<H", pe_hdr, 20)[0]
+            opt = f.read(opt_size)
+            if len(opt) < 128:
+                return ""
+            magic = struct.unpack_from("<H", opt, 0)[0]
+            if magic == 0x20B:      # PE32+ (x64/ARM64)
+                imp_dir_off = 120
+            elif magic == 0x10B:    # PE32 (x86)
+                imp_dir_off = 104
+            else:
+                return ""
+            if imp_dir_off + 8 > len(opt):
+                return ""
+            imp_rva, _imp_size = struct.unpack_from("<II", opt, imp_dir_off)
+            if imp_rva == 0:
+                return ""
+            sec_raw = f.read(num_sections * 40)
+            sections = []
+            for i in range(num_sections):
+                base = i * 40
+                if base + 40 > len(sec_raw):
+                    break
+                vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", sec_raw, base + 8)
+                sections.append((vaddr, max(vsize, raw_size), raw_ptr))
+
+            def rva_to_off(rva: int):
+                for vaddr, span, raw_ptr in sections:
+                    if vaddr <= rva < vaddr + span:
+                        return raw_ptr + (rva - vaddr)
+                return None
+
+            imp_off = rva_to_off(imp_rva)
+            if imp_off is None:
+                return ""
+            found_vulkan = False
+            for idx in range(512):
+                f.seek(imp_off + idx * 20)
+                desc = f.read(20)
+                if len(desc) < 20 or desc == b"\x00" * 20:
+                    break
+                name_rva = struct.unpack_from("<I", desc, 12)[0]
+                if name_rva == 0:
+                    break
+                name_off = rva_to_off(name_rva)
+                if name_off is None:
+                    continue
+                f.seek(name_off)
+                raw_name = f.read(128).split(b"\x00", 1)[0]
+                dll = raw_name.decode("ascii", errors="ignore").lower()
+                if "cudart" in dll or "cublas" in dll or dll == "nvcuda.dll" or "ggml-cuda" in dll:
+                    return "cuda"
+                if "amdhip" in dll or "rocblas" in dll or "ggml-hip" in dll:
+                    return "rocm"
+                if dll == "vulkan-1.dll" or "ggml-vulkan" in dll:
+                    found_vulkan = True
+            if found_vulkan:
+                return "vulkan"
+    except Exception:
+        pass
+    return ""
 
 
 def detect_built_gpu_backend() -> str:
@@ -350,32 +537,57 @@ def detect_built_gpu_backend() -> str:
                 return "rocm"
         except Exception:
             pass
-    search_dirs = [resolve_tool_binary("llama-cli").parent, BIN_STRATA, ROOT_DIR / "bin"]
-    lib_checks = (
-        ("libggml-cuda.so", "cuda"), ("ggml-cuda.dll", "cuda"),
-        ("libggml-metal.dylib", "metal"),
-        ("libggml-vulkan.so", "vulkan"), ("ggml-vulkan.dll", "vulkan"), ("libggml-vulkan.dylib", "vulkan"),
-        ("libggml-hip.so", "rocm"), ("ggml-hip.dll", "rocm"),
+    cli = resolve_tool_binary("llama-cli")
+    search_dirs = [
+        cli.parent,
+        BIN_STRATA,
+        BIN_STRATA / "Release",
+        ROOT_DIR / "bin",
+        ROOT_DIR / "bin" / "Release",
+    ]
+    lib_globs = (
+        ("libggml-cuda.so*", "cuda"), ("ggml-cuda*.dll", "cuda"),
+        ("libggml-metal*.dylib", "metal"),
+        ("libggml-vulkan.so*", "vulkan"), ("ggml-vulkan*.dll", "vulkan"), ("libggml-vulkan*.dylib", "vulkan"),
+        ("libggml-hip.so*", "rocm"), ("ggml-hip*.dll", "rocm"),
     )
+    seen_dirs = set()
     for d in search_dirs:
-        for name, tag in lib_checks:
-            if (d / name).exists():
+        if d in seen_dirs or not d.is_dir():
+            continue
+        seen_dirs.add(d)
+        for pattern, tag in lib_globs:
+            if any(d.glob(pattern)):
                 return tag
-    if IS_MACOS and platform.machine().lower() in ("arm64", "aarch64"):
-        # Metal may be statically linked into llama binaries on Apple Silicon
-        cli = resolve_tool_binary("llama-cli")
-        if cli.exists():
+    if cli.exists():
+        if IS_WINDOWS:
+            pe_tag = _detect_pe_gpu_backend(cli)
+            if pe_tag:
+                return pe_tag
+        elif IS_MACOS:
+            # Metal may be statically linked into llama binaries on Apple Silicon
             try:
                 out = subprocess.check_output(["otool", "-L", str(cli)], text=True, stderr=subprocess.DEVNULL)
                 if "Metal.framework" in out:
                     return "metal"
             except Exception:
                 pass
+        elif shutil.which("ldd"):
+            try:
+                out = subprocess.check_output(["ldd", str(cli)], text=True, stderr=subprocess.DEVNULL, timeout=3).lower()
+                if "libcudart" in out or "libggml-cuda" in out:
+                    return "cuda"
+                if "libamdhip" in out or "libggml-hip" in out:
+                    return "rocm"
+                if "libvulkan" in out or "libggml-vulkan" in out:
+                    return "vulkan"
+            except Exception:
+                pass
     return "cpu"
 
 
 def detect_nvidia_gpus() -> list:
-    """Return list of 'GPU Name (VRAM MiB)' strings if nvidia-smi is available."""
+    """Return list of 'GPU Name, VRAM MiB' strings if nvidia-smi is available."""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -386,11 +598,177 @@ def detect_nvidia_gpus() -> list:
         return []
 
 
+def detect_rocm_gpus() -> list:
+    """Return list of AMD ROCm GPU names if rocm-smi or rocminfo is available."""
+    if shutil.which("rocm-smi"):
+        try:
+            out = subprocess.check_output(
+                ["rocm-smi", "--showproductname"],
+                text=True, stderr=subprocess.DEVNULL, timeout=3,
+            )
+            gpus = []
+            for ln in out.splitlines():
+                m = re.search(r"Card\s+(?:Series|Model)\s*:\s*(.+)", ln, re.IGNORECASE)
+                if m:
+                    name = m.group(1).strip()
+                    if name and name not in gpus:
+                        gpus.append(name)
+            if gpus:
+                return gpus
+        except Exception:
+            pass
+    if shutil.which("rocminfo"):
+        try:
+            out = subprocess.check_output(
+                ["rocminfo"], text=True, stderr=subprocess.DEVNULL, timeout=3,
+            )
+            gpus = []
+            cur_name = None
+            for ln in out.splitlines():
+                s = ln.strip()
+                if s.startswith("Marketing Name:"):
+                    cur_name = s.split(":", 1)[1].strip()
+                elif s.startswith("Device Type:") and "GPU" in s and cur_name:
+                    if cur_name not in gpus:
+                        gpus.append(cur_name)
+                    cur_name = None
+            return gpus
+        except Exception:
+            pass
+    return []
+
+
+def detect_metal_gpus() -> list:
+    """Detect Apple Silicon / macOS Metal GPU capability."""
+    if not IS_MACOS:
+        return []
+    arch = platform.machine().lower()
+    if arch in ("arm64", "aarch64"):
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True, stderr=subprocess.DEVNULL, timeout=2,
+            ).strip()
+            if brand:
+                return [f"{brand} (Apple Silicon Metal)"]
+        except Exception:
+            pass
+        return ["Apple Silicon Metal"]
+    if Path("/System/Library/Frameworks/Metal.framework").exists():
+        return ["macOS Metal GPU"]
+    return []
+
+
+def _is_software_gpu(name: str) -> bool:
+    low = name.lower()
+    return any(s in low for s in (
+        "llvmpipe", "swiftshader", "lavapipe", "microsoft basic", "remote display",
+    ))
+
+
+def _detect_os_display_gpus() -> list:
+    """Fallback hardware GPU adapter discovery via lspci (Linux) or winreg (Windows)."""
+    gpus = []
+    if IS_WINDOWS:
+        try:
+            import winreg
+            key_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as root:
+                for idx in range(32):
+                    try:
+                        subname = winreg.EnumKey(root, idx)
+                    except OSError:
+                        break
+                    if not subname.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, subname) as sub:
+                            desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                            desc = str(desc).strip()
+                            if desc and not _is_software_gpu(desc) and desc not in gpus:
+                                gpus.append(desc)
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        return gpus
+    if not IS_MACOS and shutil.which("lspci"):
+        try:
+            out = subprocess.check_output(["lspci"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+            for ln in out.splitlines():
+                if not re.search(r"\b(VGA compatible controller|3D controller|Display controller)\b", ln, re.IGNORECASE):
+                    continue
+                parts = ln.split(": ", 1)
+                desc = parts[1].strip() if len(parts) == 2 else ln.strip()
+                if any(v in desc.lower() for v in ("nvidia", "amd", "ati", "radeon", "intel", "arc", "qualcomm", "adreno", "mali")):
+                    if not _is_software_gpu(desc) and desc not in gpus:
+                        gpus.append(desc)
+        except Exception:
+            pass
+    return gpus
+
+
+def detect_vulkan_info() -> dict:
+    """Detect Vulkan hardware GPUs and runtime loader presence across Linux, Windows, and macOS."""
+    runtime_ok = False
+    gpus = []
+
+    if shutil.which("vulkaninfo"):
+        try:
+            out = subprocess.check_output(
+                ["vulkaninfo", "--summary"],
+                text=True, stderr=subprocess.DEVNULL, timeout=4,
+            )
+            runtime_ok = True
+            for ln in out.splitlines():
+                m = re.search(r"deviceName\s*=\s*(.+)", ln)
+                if m:
+                    name = m.group(1).strip()
+                    if name and not _is_software_gpu(name) and name not in gpus:
+                        gpus.append(name)
+        except Exception:
+            pass
+
+    if not runtime_ok:
+        if IS_WINDOWS:
+            sys32_vk = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll"
+            if sys32_vk.exists() or ctypes.util.find_library("vulkan-1"):
+                runtime_ok = True
+        elif IS_MACOS:
+            if ctypes.util.find_library("vulkan") or any(
+                Path(p).exists() for p in ("/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib")
+            ):
+                runtime_ok = True
+        else:
+            if ctypes.util.find_library("vulkan") or any(
+                Path(p).exists() for p in (
+                    "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+                    "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+                    "/usr/lib64/libvulkan.so.1",
+                    "/usr/lib/libvulkan.so.1",
+                    "/lib/x86_64-linux-gnu/libvulkan.so.1",
+                )
+            ):
+                runtime_ok = True
+
+    if not gpus:
+        gpus = _detect_os_display_gpus()
+
+    return {"runtime": runtime_ok, "gpus": gpus}
+
+
 def cmd_doctor(_args):
     mem = read_meminfo()
     cores = physical_cores()
     built_gpu = detect_built_gpu_backend()
     nv_gpus = detect_nvidia_gpus()
+    rocm_gpus = detect_rocm_gpus()
+    metal_gpus = detect_metal_gpus()
+    vk_info = detect_vulkan_info()
+    vk_gpus = vk_info["gpus"]
+    vk_runtime = vk_info["runtime"]
+    has_gpu = bool(nv_gpus or rocm_gpus or metal_gpus or vk_gpus)
+
     print("=== StrataMoE Hardware Doctor ===")
     print(f"OS / Kernel   : {platform.system()} {platform.release()} ({platform.machine()})")
     print(f"Physical Cores: {cores} (logical: {os.cpu_count()})")
@@ -416,6 +794,15 @@ def cmd_doctor(_args):
         print(f"SIMD Flags    : {', '.join(simd)}")
     if nv_gpus:
         print(f"NVIDIA GPU    : {' | '.join(nv_gpus)}")
+    if rocm_gpus:
+        print(f"AMD ROCm GPU  : {' | '.join(rocm_gpus)}")
+    if metal_gpus:
+        print(f"Apple GPU     : {' | '.join(metal_gpus)}")
+    if vk_gpus:
+        rt_note = "Vulkan runtime OK" if vk_runtime else "Vulkan loader not found"
+        print(f"Vulkan GPU    : {' | '.join(vk_gpus)} ({rt_note})")
+    elif vk_runtime:
+        print("Vulkan Runtime: OK (driver loader detected)")
     print(f"Build Backend : {built_gpu.upper()} (CPU_STRATAMOE + CPU_REPACK{' + ' + built_gpu.upper() + ' Spine' if built_gpu != 'cpu' else ''})")
 
     # Check NVMe / storage drives on Linux
@@ -437,18 +824,34 @@ def cmd_doctor(_args):
 
     avail = mem.get("MemAvailable", 0)
     print("\nRecommendation:")
-    if nv_gpus and built_gpu == "cpu":
-        print("  -> NVIDIA GPU detected! Rebuild with `./install.sh --cuda` (or `--vulkan`) to enable")
-        print("     3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe hybrid acceleration.")
+    if has_gpu and built_gpu == "cpu":
+        if IS_WINDOWS:
+            extra_src = " or `.\\install.ps1 -Cuda`" if nv_gpus else ""
+            print("  -> GPU detected! For 3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe acceleration:")
+            print("     Download pre-built `stratamoe-windows-x64-vulkan.zip` from GitHub Releases,")
+            print(f"     or rebuild from source with `.\\install.ps1 -Vulkan`{extra_src}.")
+        elif IS_MACOS:
+            print("  -> Apple GPU detected! Download pre-built `stratamoe-macos-arm64-metal.tar.gz`")
+            print("     or rebuild with `./install.sh --metal` for 3-tier Metal hybrid acceleration.")
+        else:
+            extra_opts = []
+            if nv_gpus:
+                extra_opts.append("`--cuda`")
+            if rocm_gpus:
+                extra_opts.append("`--rocm`")
+            extra_src = f" (or {' / '.join(extra_opts)})" if extra_opts else ""
+            print("  -> GPU detected! For 3-tier VRAM (Spine+KV) -> RAM (Hot Experts) -> NVMe acceleration:")
+            print("     Download pre-built `stratamoe-linux-x64-vulkan.tar.gz` from GitHub Releases,")
+            print(f"     or rebuild from source with `./install.sh --vulkan`{extra_src}.")
     elif built_gpu != "cpu":
         print(f"  -> 3-tier {built_gpu.upper()} hybrid ready! Spine + KV offload to VRAM while routed experts stay on CPU_STRATAMOE.")
-        print("  -> Example: stratamoe run <model.spine.gguf> --ngl auto --preset bitaudit")
+        print(f"  -> Example: {CLI_HINT} run <model.spine.gguf> --ngl auto --preset bitaudit")
     if avail >= 3200:
         print("  -> Ideal for Gemma 4 26B A4B or Qwen3.6-35B (bitaudit / adaptive / exact) with `--cache auto --reserve 900`")
-        print("  -> Example: stratamoe run <model.spine.gguf> --preset bitaudit")
+        print(f"  -> Example: {CLI_HINT} run <model.spine.gguf> --preset bitaudit")
     elif avail >= 2200:
         print("  -> Ready for Gemma 4 26B A4B or Qwen3-30B-A3B; close heavy browser tabs for higher hit rate.")
-        print("  -> Example: stratamoe run <model.spine.gguf> --preset adaptive --reserve 768")
+        print(f"  -> Example: {CLI_HINT} run <model.spine.gguf> --preset adaptive --reserve 768")
     else:
         print("  -> Tight free RAM (<2.2 GiB). Close background apps or use Qwen3-30B-A3B (0.93 GiB Spine).")
 
@@ -463,7 +866,7 @@ def cmd_pack(args):
 
     if args.spine_only:
         if not STMOE_PACK.exists():
-            sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run ./install.sh or `make bin/stmoe_pack` first.")
+            sys.exit(f"[stratamoe] Missing {STMOE_PACK}. Run `{INST_HINT}` (or download a pre-built GitHub Release) first.")
         if spine_out.exists() and not args.force:
             print(f"[stratamoe] Already exists: {spine_out} (use --force to overwrite)")
             return
@@ -495,18 +898,170 @@ def cmd_pack(args):
     )
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header when following cross-host redirects (e.g. HF -> S3/CDN presigned URL)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlparse(new_req.full_url).hostname or "").lower()
+            if old_host != new_host:
+                new_req.remove_header("Authorization")
+                new_req.remove_header("authorization")
+        return new_req
+
+
+def _build_http_opener():
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _is_hf_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return (
+        host == "huggingface.co"
+        or host.endswith(".huggingface.co")
+        or host == "hf.co"
+        or host.endswith(".hf.co")
+    )
+
+
+def _hf_token() -> str:
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+
+
+def _http_headers(url: str, extra: dict = None) -> dict:
+    hdrs = {"User-Agent": "StrataMoE/2"}
+    if _is_hf_url(url):
+        tok = _hf_token()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    cur = exc
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if "CERTIFICATE_VERIFY_FAILED" in str(cur):
+            return True
+        nxt = getattr(cur, "reason", None)
+        if isinstance(nxt, BaseException):
+            cur = nxt
+            continue
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _ssl_cert_fix_tip() -> str:
+    if IS_MACOS:
+        return 'Tip (macOS): run "/Applications/Python 3.x/Install Certificates.command" or `pip install --upgrade certifi`.'
+    if IS_WINDOWS:
+        return "Tip (Windows): update Windows Root Certificates or install Python from python.org / run `pip install --upgrade certifi`."
+    return "Tip (Linux): install/update system CA certificates (e.g. `sudo apt install ca-certificates`)."
+
+
+def _windows_set_sparse(fd: int) -> bool:
+    """Mark an open Windows file descriptor as NTFS sparse so ftruncate + parallel writes never stall zero-filling."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import msvcrt
+        fsctl_set_sparse = 0x000900C4
+        handle = msvcrt.get_osfhandle(fd)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.DeviceIoControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        kernel32.DeviceIoControl.restype = ctypes.c_int
+        bytes_returned = ctypes.c_uint32(0)
+        return bool(kernel32.DeviceIoControl(
+            ctypes.c_void_p(handle),
+            fsctl_set_sparse,
+            None, 0,
+            None, 0,
+            ctypes.byref(bytes_returned),
+            None,
+        ))
+    except Exception:
+        return False
+
+
+def _probe_remote_size(opener, url: str) -> int:
+    """Determine remote file size via HEAD (Content-Length/X-Linked-Size), falling back to GET Range: bytes=0-0."""
+    head_err = None
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=_http_headers(url))
+        with opener.open(req, timeout=20) as r:
+            for key in ("Content-Length", "X-Linked-Size"):
+                val = r.headers.get(key)
+                if val is not None and val.strip().isdigit():
+                    return int(val.strip())
+    except urllib.error.HTTPError as e:
+        head_err = e
+    except Exception as e:
+        if _is_ssl_cert_error(e):
+            raise
+        head_err = e
+
+    # Fallback: GET with Range: bytes=0-0 and parse Content-Range: bytes 0-0/<total>
+    req = urllib.request.Request(url, method="GET", headers=_http_headers(url, {"Range": "bytes=0-0"}))
+    try:
+        with opener.open(req, timeout=20) as r:
+            cr = r.headers.get("Content-Range") or ""
+            m = re.search(r"bytes\s+\d+-\d+/(\d+)", cr, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+            xls = r.headers.get("X-Linked-Size")
+            if xls is not None and xls.strip().isdigit():
+                return int(xls.strip())
+            cl = r.headers.get("Content-Length")
+            if getattr(r, "status", 200) == 200 and cl is not None and cl.strip().isdigit():
+                return int(cl.strip())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403) and _is_hf_url(url) and not _hf_token():
+            sys.exit(
+                f"[stratamoe] HTTP {e.code} accessing {url}. "
+                f"If this is a gated/private Hugging Face repo, set HF_TOKEN=<your_token> and retry."
+            )
+        raise
+
+    raise RuntimeError(f"Could not determine remote file size for {url}" + (f" (HEAD error: {head_err})" if head_err else ""))
+
+
 def download_url_zero_bloat(url: str, out_path: Path, desc: str):
     """Download a large file with chunk-level resume and zero Linux page-cache bloat."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = out_path.with_name(out_path.name + ".part")
     state_path = out_path.with_name(out_path.name + ".chunks")
+    opener = _build_http_opener()
 
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "StrataMoE/2"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        total = int(r.headers["Content-Length"])
+    try:
+        total = _probe_remote_size(opener, url)
+    except Exception as e:
+        if _is_ssl_cert_error(e):
+            sys.exit(f"[stratamoe] SSL certificate verification failed: {e}\n  {_ssl_cert_fix_tip()}")
+        raise
 
     if out_path.exists() and out_path.stat().st_size == total:
         print(f"[stratamoe] Already downloaded: {out_path} ({total/1e9:.2f} GB)")
+        return
+
+    if total == 0:
+        out_path.write_bytes(b"")
+        print(f"[stratamoe] Download complete: {out_path} (0 bytes)")
         return
 
     chunk = 16 * 1024 * 1024
@@ -527,6 +1082,7 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
 
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
     fd = os.open(part_path, open_flags, 0o644)
+    _windows_set_sparse(fd)
     if os.fstat(fd).st_size != total:
         os.ftruncate(fd, total)
         done_set.clear()
@@ -538,36 +1094,109 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
     t0 = time.monotonic()
     bytes_this_run = 0
     write_lock = threading.Lock()
+    fd_cond = threading.Condition()
+    active_writers = 0
+    fd_closed = False
+    cancel_ev = threading.Event()
     has_pwrite = hasattr(os, "pwrite")
+
+    def _safe_write_chunk(offset: int, data: bytes) -> bool:
+        nonlocal active_writers
+        with fd_cond:
+            if fd_closed or cancel_ev.is_set():
+                return False
+            active_writers += 1
+        try:
+            view = memoryview(data)
+            if has_pwrite:
+                pos = offset
+                while view:
+                    n = os.pwrite(fd, view, pos)
+                    if n <= 0:
+                        raise IOError("short pwrite")
+                    pos += n
+                    view = view[n:]
+            else:
+                with write_lock:
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    while view:
+                        n = os.write(fd, view)
+                        if n <= 0:
+                            raise IOError("short write")
+                        view = view[n:]
+            return True
+        finally:
+            with fd_cond:
+                active_writers -= 1
+                if active_writers == 0:
+                    fd_cond.notify_all()
 
     def fetch(item):
         idx, s, e = item
+        expected = e - s + 1
         for attempt in range(8):
+            if cancel_ev.is_set():
+                return None
             try:
                 rq = urllib.request.Request(
                     url,
-                    headers={"Range": f"bytes={s}-{e}", "User-Agent": "StrataMoE/2"},
+                    headers=_http_headers(url, {"Range": f"bytes={s}-{e}"}),
                 )
-                with urllib.request.urlopen(rq, timeout=90) as resp:
-                    data = resp.read()
-                if len(data) != (e - s + 1):
-                    raise IOError("short read")
-                if has_pwrite:
-                    os.pwrite(fd, data, s)
-                else:
-                    with write_lock:
-                        os.lseek(fd, s, os.SEEK_SET)
-                        os.write(fd, data)
-                return idx, len(data)
-            except Exception:
-                if attempt == 7:
+                buf = bytearray()
+                with opener.open(rq, timeout=90) as resp:
+                    while True:
+                        if cancel_ev.is_set():
+                            return None
+                        piece = resp.read(262144)
+                        if not piece:
+                            break
+                        buf.extend(piece)
+                if len(buf) != expected:
+                    raise IOError(f"short read ({len(buf)} != {expected})")
+                if not _safe_write_chunk(s, bytes(buf)):
+                    return None
+                return idx, expected
+            except urllib.error.HTTPError as err:
+                if err.code in (401, 403, 404) or attempt == 7:
                     raise
-                time.sleep(2.0 * (attempt + 1))
+                if cancel_ev.wait(2.0 * (attempt + 1)):
+                    return None
+            except Exception as err:
+                if _is_ssl_cert_error(err) or attempt == 7:
+                    raise
+                if cancel_ev.wait(2.0 * (attempt + 1)):
+                    return None
 
+    max_workers = 6
+    completed = False
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    in_flight = set()
     try:
         with open(state_path, "a", buffering=1) as state_f:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-                for i, (idx, n) in enumerate(ex.map(fetch, todo), 1):
+            todo_iter = iter(todo)
+
+            def _refill():
+                while len(in_flight) < max_workers * 2 and not cancel_ev.is_set():
+                    try:
+                        item = next(todo_iter)
+                    except StopIteration:
+                        break
+                    in_flight.add(ex.submit(fetch, item))
+
+            _refill()
+            i = 0
+            while in_flight:
+                done_futs, in_flight = concurrent.futures.wait(
+                    in_flight,
+                    timeout=0.25,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    res = fut.result()
+                    if res is None:
+                        continue
+                    idx, n = res
+                    i += 1
                     done += n
                     bytes_this_run += n
                     state_f.write(f"{idx}\n")
@@ -588,18 +1217,44 @@ def download_url_zero_bloat(url: str, out_path: Path, desc: str):
                         rate = bytes_this_run / 1e6 / dt
                         eta_min = ((total - done) / 1e6 / max(rate, 0.1)) / 60.0
                         print(f"  [{100.0*done/total:5.1f}%] {done/1e9:5.2f}/{total/1e9:.2f} GB ({rate:.1f} MB/s, ETA ~{eta_min:.0f}m)", flush=True)
+                _refill()
 
         os.fsync(fd)
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         except Exception:
             pass
+        completed = True
+    except KeyboardInterrupt:
+        cancel_ev.set()
+        for fut in in_flight:
+            fut.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+        print("\n[stratamoe] Download paused (Ctrl+C). Re-run the same command to resume.", file=sys.stderr)
+        sys.exit(130)
+    except Exception as e:
+        cancel_ev.set()
+        for fut in in_flight:
+            fut.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+        if _is_ssl_cert_error(e):
+            sys.exit(f"[stratamoe] SSL certificate verification failed: {e}\n  {_ssl_cert_fix_tip()}")
+        raise
     finally:
+        if completed:
+            ex.shutdown(wait=True)
+        with fd_cond:
+            fd_closed = True
+            while active_writers > 0:
+                fd_cond.wait(timeout=1.0)
         os.close(fd)
-    os.replace(part_path, out_path)
-    if state_path.exists():
-        state_path.unlink()
-    print(f"[stratamoe] Download complete: {out_path}")
+
+    if completed:
+        _replace_with_retry(part_path, out_path)
+        if state_path.exists():
+            state_path.unlink()
+        print(f"[stratamoe] Download complete: {out_path}")
 
 
 def cmd_pull(args):
@@ -642,11 +1297,21 @@ def cmd_pull(args):
     if "/" in target and not target.startswith("/") and not target.startswith("."):
         repo = target.strip("/")
         api_url = f"https://huggingface.co/api/models/{repo}?blobs=false"
+        opener = _build_http_opener()
         try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": "StrataMoE/2"})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            req = urllib.request.Request(api_url, headers=_http_headers(api_url))
+            with opener.open(req, timeout=20) as r:
                 info = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and not _hf_token():
+                sys.exit(
+                    f"[stratamoe] Failed to query Hugging Face repo '{repo}': HTTP {e.code}.\n"
+                    f"  If this repo is gated/private, set HF_TOKEN=<your_token> and retry."
+                )
+            sys.exit(f"[stratamoe] Failed to query Hugging Face repo '{repo}': {e}")
         except Exception as e:
+            if _is_ssl_cert_error(e):
+                sys.exit(f"[stratamoe] SSL certificate verification failed querying '{repo}': {e}\n  {_ssl_cert_fix_tip()}")
             sys.exit(f"[stratamoe] Failed to query Hugging Face repo '{repo}': {e}")
 
         files = [s["rfilename"] for s in info.get("siblings", [])]
@@ -693,8 +1358,8 @@ def cmd_pull(args):
                 f"{repo} :: {pk_rel} (Lossless 3-Plane Experts)",
             )
             print(f"\n[stratamoe] Ready! Zero packing required — run immediately:")
-            print(f"  stratamoe serve {sp_out}")
-            print(f"  stratamoe run   {sp_out}")
+            print(f"  {CLI_HINT} serve {sp_out}")
+            print(f"  {CLI_HINT} run   {sp_out}")
             return
 
         if len(ggufs) == 1:
@@ -722,6 +1387,48 @@ def cmd_pull(args):
     sys.exit(1)
 
 
+def _default_fit_target_mib(built_gpu: str) -> str:
+    """Default VRAM headroom margin (MiB) for --fit-target: 1024 on Apple Metal unified RAM, 512 on discrete GPUs."""
+    return "1024" if built_gpu == "metal" else "512"
+
+
+def _has_fit_override(extra_args: list) -> bool:
+    for a in extra_args:
+        if a in ("-fitt", "--fit-target", "-fit", "--fit"):
+            return True
+        if a.startswith("--fit-target=") or a.startswith("--fit="):
+            return True
+    return False
+
+
+def _strip_moe_cache_flags(extra_args: list) -> list:
+    """Ignore llama.cpp --moe-cache-* flags when StrataMoE is active to avoid redundant dummy loads."""
+    val_flags = {"--moe-cache-mib", "--moe-cache-host-mib", "--moe-cache-cpu-share"}
+    bool_flags = {"--moe-cache-fit"}
+    cleaned = []
+    dropped = []
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg in bool_flags or any(arg.startswith(f + "=") for f in (val_flags | bool_flags)):
+            dropped.append(arg)
+            i += 1
+            continue
+        if arg in val_flags:
+            dropped.append(arg)
+            i += 2 if (i + 1 < len(extra_args)) else 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    if dropped:
+        print(
+            f"[stratamoe] Note: ignoring llama.cpp MoE cache flag(s) ({', '.join(dropped)}); "
+            "StrataMoE manages expert caching via `--cache` and `--reserve`.",
+            file=sys.stderr,
+        )
+    return cleaned
+
+
 def launch_llama(binary_name: str, args, extra_args: list):
     bin_path = resolve_tool_binary(binary_name)
     if not bin_path.exists():
@@ -735,6 +1442,7 @@ def launch_llama(binary_name: str, args, extra_args: list):
     pack_path = Path(args.pack).resolve() if args.pack else default_pack_path(gguf_path)
     pack_path = ensure_packed(gguf_path, pack_path, no_q2=(args.preset == "exact" and args.no_q2), v2=True)
 
+    extra_args = _strip_moe_cache_flags(list(extra_args))
     threads = args.threads or physical_cores()
     env = build_strata_env(pack_path, args.preset, args.cache, args.reserve,
                            args.hobbit_tau, args.turbo_beta, not args.no_stats,
@@ -765,11 +1473,20 @@ def launch_llama(binary_name: str, args, extra_args: list):
         except ValueError:
             sys.exit(f"[stratamoe] Invalid --ngl value '{args.ngl}' (use 'auto' or an integer like 0, 20, 99).")
         if ngl_int > 0 and built_gpu == "cpu":
-            print("[stratamoe] Note: current build is CPU-only; run `./install.sh --cuda` (or `--vulkan`) for 3-tier GPU Spine offload.",
+            if IS_WINDOWS:
+                gpu_tip = "download pre-built `stratamoe-windows-x64-vulkan.zip` or run `.\\install.ps1 -Vulkan` (or `-Cuda`)"
+            elif IS_MACOS:
+                gpu_tip = "download pre-built `stratamoe-macos-arm64-metal.tar.gz` or run `./install.sh --metal`"
+            else:
+                gpu_tip = "download pre-built `stratamoe-linux-x64-vulkan.tar.gz` or run `./install.sh --vulkan` (or `--cuda` / `--rocm`)"
+            print(f"[stratamoe] Note: current build is CPU-only; {gpu_tip} for 3-tier GPU Spine offload.",
                   file=sys.stderr)
         cmd += ["-ngl", str(ngl_int)]
     elif built_gpu != "cpu":
-        print(f"[stratamoe] 3-Tier {built_gpu.upper()} hybrid active: Spine+KV -> VRAM (-ngl auto), Experts -> CPU_STRATAMOE (RAM+NVMe)",
+        fit_mib = _default_fit_target_mib(built_gpu)
+        if not _has_fit_override(extra_args):
+            cmd += ["--fit-target", fit_mib]
+        print(f"[stratamoe] 3-Tier {built_gpu.upper()} hybrid active: Spine+KV -> VRAM (-ngl auto, --fit-target {fit_mib}), Experts -> CPU_STRATAMOE (RAM+NVMe)",
               file=sys.stderr)
     spec_choice = args.spec
     if args.mtp:
@@ -827,7 +1544,7 @@ def launch_llama(binary_name: str, args, extra_args: list):
             base_url = f"http://{args.host}:{args.port}"
             print(f"[stratamoe] Starting Agentic API Server (OpenAI + Anthropic /v1/messages) at {base_url}")
             print(f"  Profile     : ctx={ctx_val}, spec={spec_choice}, cache-ram={cache_ram} MiB, jinja=on, reasoning-budget=512")
-            print(f"  StrataCode  : stratamoe code --url {base_url}")
+            print(f"  StrataCode  : {CLI_HINT} code --url {base_url}")
             print(f"  Claude Code : ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN=stratamoe claude --model {gguf_path.stem}")
         else:
             print(f"[stratamoe] Starting OpenAI API + Web Chat UI at http://{args.host}:{args.port}")
@@ -852,16 +1569,25 @@ def launch_llama(binary_name: str, args, extra_args: list):
     os.execvpe(cmd[0], cmd, env)
 
 
-def cmd_bench(args):
+def cmd_bench(args, extra_args: list = None):
+    bench_strata = resolve_tool_binary("llama-bench")
+    if not bench_strata.exists():
+        sys.exit(f"[stratamoe] Missing {bench_strata}. Run `{INST_HINT}` (or download a pre-built GitHub Release) first.")
+
     gguf_path = Path(args.model).resolve()
     if not gguf_path.exists():
         sys.exit(f"[stratamoe] Model not found: {gguf_path}")
     pack_path = Path(args.pack).resolve() if args.pack else default_pack_path(gguf_path)
     pack_path = ensure_packed(gguf_path, pack_path, no_q2=False)
 
-    bench_strata = resolve_tool_binary("llama-bench")
-    bench_stock  = BIN_STOCK / ("llama-bench" + EXE_EXT)
+    extra_args = _strip_moe_cache_flags(list(extra_args or []))
+    bench_stock = BIN_STOCK / ("llama-bench" + EXE_EXT)
+    if not bench_stock.exists():
+        alt_stock = BIN_STOCK / "Release" / ("llama-bench" + EXE_EXT)
+        if alt_stock.exists():
+            bench_stock = alt_stock
     threads = args.threads or physical_cores()
+    built_gpu = detect_built_gpu_backend()
 
     all_modes = {"exact": "exact", "bitaudit": "bitaudit", "adaptive": "adaptive", "hobbit": "hobbit", "turbo": "turbo"}
     req = [m.strip() for m in args.presets.split(",") if m.strip()]
@@ -870,7 +1596,10 @@ def cmd_bench(args):
     ngl_arg = str(getattr(args, "ngl", "auto")).strip().lower()
     for label, preset in modes:
         print(f"\n=== StrataMoE v2 Benchmark: {label} (cache={args.cache}, reserve={args.reserve} MiB, kv={kv_type}, ngl={ngl_arg}) ===")
-        env = build_strata_env(pack_path, preset, args.cache, args.reserve, 0.13, 0.28, True)
+        env = build_strata_env(
+            pack_path, preset, args.cache, args.reserve, 0.13, 0.28, True,
+            extra_lib_dirs=[bench_strata.parent],
+        )
         cmd = [
             str(bench_strata), "-m", str(gguf_path),
             "-t", str(threads), "-p", str(args.pp), "-n", str(args.tg),
@@ -880,6 +1609,10 @@ def cmd_bench(args):
             cmd += ["-fa", "1"]
         if ngl_arg != "auto":
             cmd += ["-ngl", ngl_arg]
+        elif built_gpu != "cpu" and not _has_fit_override(extra_args):
+            # llama-bench defaults fit_params_target=0 (do_fit=false), which can OOM 4 GB GPUs on large Spines.
+            cmd += ["--fit-target", _default_fit_target_mib(built_gpu)]
+        cmd += extra_args
         subprocess.call(cmd, env=env)
 
     if args.compare_stock and bench_stock.exists():
@@ -887,8 +1620,7 @@ def cmd_bench(args):
         print("  Note: --repack 0 is required so stock llama.cpp does not OOM/swap-lock trying to repack 14.4 GB into 8 GB RAM.")
         env = os.environ.copy()
         env.pop("STRATAMOE_PACK", None)
-        ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{BIN_STOCK}:{ld}" if ld else str(BIN_STOCK)
+        _prepend_lib_path(env, [bench_stock.parent, BIN_STOCK])
         cmd = [
             str(bench_stock), "-m", str(gguf_path),
             "-t", str(threads), "-p", str(args.pp), "-n", str(args.tg),
@@ -998,7 +1730,7 @@ def main():
     elif args.cmd == "serve":
         launch_llama("llama-server", args, extra)
     elif args.cmd == "bench":
-        cmd_bench(args)
+        cmd_bench(args, extra)
 
 
 if __name__ == "__main__":

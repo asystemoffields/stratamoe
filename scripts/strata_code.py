@@ -16,21 +16,48 @@ for local 8 GB+ laptops running StrataMoE (`Qwen3.6-35B-A3B`, `Kvark-Sparkle-2.2
   - Auto-attaches to a running `stratamoe serve` or auto-launches `stratamoe serve --agent`
 """
 
+from __future__ import annotations
+
 import argparse
+import ctypes
 import difflib
 import fnmatch
 import json
 import os
 import re
-import readline  # noqa: F401 (enables line editing & history in input())
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import readline  # noqa: F401 (enables line editing & history in input())
+except ImportError:
+    pass
+
+IS_WINDOWS = (sys.platform == "win32")
+IS_MACOS   = (sys.platform == "darwin")
+
+if IS_WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    try:
+        _k32 = ctypes.windll.kernel32
+        _h_out = _k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        _mode = ctypes.c_uint32(0)
+        if _k32.GetConsoleMode(_h_out, ctypes.byref(_mode)):
+            _k32.SetConsoleMode(_h_out, _mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------------------
 # ANSI Styling (auto-disabled if not a TTY)
@@ -382,27 +409,94 @@ class ToolRunner:
         target = self._resolve(rel)
         if not target.exists():
             return f"Error: path not found: {rel}", f"[grep {pattern}: path not found]"
+        if not pattern:
+            return "Error: empty search pattern", "[grep: empty pattern]"
+
         rg = shutil.which("rg")
-        if rg:
-            cmd = [rg, "-n", "--no-heading", "--color=never", "-m", str(max_res)]
-            for sd in SKIP_DIRS:
-                cmd += ["--glob", f"!{sd}/**"]
-            if fglob:
-                cmd += ["--glob", fglob]
-            cmd += [pattern, str(target)]
+        grep_bin = None if rg else shutil.which("grep")
+
+        if rg or grep_bin:
+            if rg:
+                cmd = [rg, "-n", "--no-heading", "--color=never", "-m", str(max_res)]
+                for sd in SKIP_DIRS:
+                    cmd += ["--glob", f"!{sd}/**"]
+                if fglob:
+                    cmd += ["--glob", fglob]
+                cmd += [pattern, str(target)]
+            else:
+                cmd = [grep_bin, "-rn", "-E", pattern, str(target)]
+                for sd in SKIP_DIRS:
+                    cmd += [f"--exclude-dir={sd}"]
+                if fglob:
+                    cmd += [f"--include={fglob}"]
+            proc = subprocess.run(
+                cmd, cwd=self.root, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=20,
+            )
+            if proc.returncode == 2 and proc.stderr and not proc.stdout.strip():
+                err = proc.stderr.strip().splitlines()[0]
+                return f"Error in grep_search: {err}", f"[grep '{pattern}': error]"
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            root_prefix = str(self.root) + os.sep
+            root_prefix_posix = str(self.root).replace("\\", "/") + "/"
+            cleaned = []
+            for ln in lines[:max_res]:
+                if ln.startswith(root_prefix):
+                    ln = ln[len(root_prefix):]
+                elif ln.startswith(root_prefix_posix):
+                    ln = ln[len(root_prefix_posix):]
+                cleaned.append(ln)
+            more = max(0, len(lines) - max_res)
         else:
-            cmd = ["grep", "-rn", "-E", pattern, str(target)]
-            for sd in SKIP_DIRS:
-                cmd += [f"--exclude-dir={sd}"]
-            if fglob:
-                cmd += [f"--include={fglob}"]
-        proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=20)
-        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-        root_prefix = str(self.root) + "/"
-        cleaned = [ln.replace(root_prefix, "") for ln in lines[:max_res]]
+            # Pure-Python fallback (e.g. standard Windows without rg/grep installed)
+            try:
+                rx = re.compile(pattern)
+            except re.error as e:
+                return f"Error: invalid regex '{pattern}': {e}", f"[grep '{pattern}': invalid regex]"
+
+            def _iter_files():
+                if target.is_file():
+                    yield target
+                    return
+                for cur, dirs, files in os.walk(target):
+                    dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+                    for fn in sorted(files):
+                        yield Path(cur) / fn
+
+            matches = []
+            more_found = False
+            for fpath in _iter_files():
+                try:
+                    rpath = str(fpath.relative_to(self.root))
+                except ValueError:
+                    rpath = str(fpath)
+                if fglob and not (fnmatch.fnmatch(fpath.name, fglob) or fnmatch.fnmatch(rpath.replace("\\", "/"), fglob)):
+                    continue
+                try:
+                    if fpath.stat().st_size > 10 * 1024 * 1024:
+                        continue
+                    with open(fpath, "rb") as fb:
+                        sample = fb.read(4096)
+                        if b"\x00" in sample:
+                            continue
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as ft:
+                        for lineno, line in enumerate(ft, 1):
+                            if rx.search(line):
+                                if len(matches) >= max_res:
+                                    more_found = True
+                                    break
+                                matches.append(f"{rpath}:{lineno}:{line.rstrip()}")
+                except OSError:
+                    continue
+                if more_found:
+                    break
+            cleaned = matches
+            more = 1 if more_found else 0
+
         out = "\n".join(cleaned) if cleaned else "(no matches)"
-        if len(lines) > max_res:
-            out += f"\n... (+{len(lines) - max_res} more matches; narrow path or pattern)"
+        if more:
+            suffix = f"+{more} more" if (rg or grep_bin) else "more"
+            out += f"\n... ({suffix} matches; narrow path or pattern)"
         out = truncate_head_tail(out, MAX_READ_CHARS)
         return out, f"[compacted: grep '{pattern}' in {rel} ({len(cleaned)} matches)]"
 
@@ -419,13 +513,20 @@ class ToolRunner:
         if not is_safe_ro:
             if not self._confirm(f"Run shell command: {bold(command)}", cmd_key=f"bash:{cmd_head}"):
                 return "User declined running this shell command.", f"[run_bash declined: {command[:50]}]"
+        if IS_WINDOWS:
+            ps = shutil.which("powershell") or shutil.which("pwsh")
+            shell_cmd = [ps, "-NoProfile", "-Command", command] if ps else ["cmd", "/c", command]
+        else:
+            shell_cmd = ["bash", "-lc", command]
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
-                ["bash", "-lc", command],
+                shell_cmd,
                 cwd=self.root,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             dt = time.monotonic() - t0
@@ -824,6 +925,63 @@ def pct_str(r: float) -> str:
 
 
 def read_host_mem() -> str:
+    if IS_WINDOWS:
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                mib = 1024 * 1024
+                avail = int(ms.ullAvailPhys // mib)
+                phys_used = max(0, ms.ullTotalPhys - ms.ullAvailPhys)
+                commit_used = max(0, ms.ullTotalPageFile - ms.ullAvailPageFile)
+                swap_used = int(max(0, commit_used - phys_used) // mib)
+                return f"MemAvail={avail} MiB | SwapUsed={swap_used} MiB"
+        except Exception:
+            pass
+        return "unknown"
+    if IS_MACOS:
+        try:
+            vm = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            ps_m = re.search(r"page size of (\d+) bytes", vm)
+            page_sz = int(ps_m.group(1)) if ps_m else 16384
+            pages = {}
+            for ln in vm.splitlines():
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    num = v.strip().rstrip(".")
+                    if num.isdigit():
+                        pages[k.strip()] = int(num)
+            avail_pages = (
+                pages.get("Pages free", 0)
+                + pages.get("Pages inactive", 0)
+                + pages.get("Pages purgeable", 0)
+            )
+            avail = (avail_pages * page_sz) // (1024 * 1024)
+            swap_used = 0
+            try:
+                sw_out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, timeout=2)
+                sw_m = re.search(r"used\s*=\s*([0-9.]+)([MGK])", sw_out)
+                if sw_m:
+                    val = float(sw_m.group(1))
+                    unit = sw_m.group(2)
+                    swap_used = int(val * 1024 if unit == "G" else (val / 1024 if unit == "K" else val))
+            except Exception:
+                pass
+            return f"MemAvail={avail} MiB | SwapUsed={swap_used} MiB"
+        except Exception:
+            return "unknown"
     try:
         info = {}
         with open("/proc/meminfo") as f:
@@ -849,32 +1007,51 @@ def server_healthy(base_url: str) -> bool:
 
 
 def find_default_model() -> Path | None:
-    preferred = [
-        "/data/models/Qwen3.6-35B-A3B-Q4_K_M.spine.gguf",
-        "/data/models/Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.spine.gguf",
-        "/data/models/Qwen3-Coder-Next-Q4_K_M.spine.gguf",
-        "/data/models/Qwen4-35B-A3B-Q4_K_M.spine.gguf",
-        "/data/models/gemma-4-26B_q4_0-it.spine.gguf",
+    preferred_names = [
+        "Qwen3.6-35B-A3B-Q4_K_M.spine.gguf",
+        "Kvark-Sparkle-2.2-35B-A3B-UD-Q4_K_XL.spine.gguf",
+        "Qwen3-Coder-Next-Q4_K_M.spine.gguf",
+        "Qwen4-35B-A3B-Q4_K_M.spine.gguf",
+        "gemma-4-26B_q4_0-it.spine.gguf",
     ]
-    for p in preferred:
-        if Path(p).exists():
-            return Path(p)
-    mdir = Path("/data/models")
-    if mdir.exists():
-        spines = sorted(mdir.glob("*.spine.gguf"))
+    search_dirs = [
+        Path.cwd() / "models",
+        Path(__file__).resolve().parent.parent / "models",
+        Path.home() / "models",
+    ]
+    if not IS_WINDOWS:
+        search_dirs.append(Path("/data/models"))
+
+    seen = set()
+    for d in search_dirs:
+        try:
+            rd = d.resolve()
+        except Exception:
+            rd = d
+        if rd in seen or not rd.is_dir():
+            continue
+        seen.add(rd)
+        for name in preferred_names:
+            cand = rd / name
+            if cand.is_file():
+                return cand
+        spines = sorted(p for p in rd.glob("*.spine.gguf") if p.is_file())
         if spines:
             return spines[0]
     return None
 
 
-def launch_local_server(stratamoe_bin: Path, model: Path, port: int, ctx: int, preset: str, reserve: int):
-    log_path = Path("/tmp/stratamoe_code_server.log")
+def launch_local_server(stratamoe_bin: Path, model: Path, port: int, ctx: int, preset: str, reserve: int,
+                        ngl: str = "auto", kv_type: str = "q8_0"):
+    log_path = Path(tempfile.gettempdir()) / "stratamoe_code_server.log"
     cmd = [
-        str(stratamoe_bin), "serve", str(model),
+        sys.executable, str(stratamoe_bin), "serve", str(model),
         "--agent",
         "--preset", preset,
         "--ctx", str(ctx),
         "--reserve", str(reserve),
+        "--kv-type", kv_type,
+        "--ngl", str(ngl),
         "--port", str(port),
     ]
     print(cyan(f"[StrataCode] Starting local StrataMoE agent server ({model.name}, ctx={ctx})..."))
@@ -910,6 +1087,10 @@ def main():
     p.add_argument("--ctx", type=int, default=16384, help="Context window tokens (default: 16384 on 8 GB RAM)")
     p.add_argument("--preset", default="adaptive", choices=["adaptive", "bitaudit", "exact"])
     p.add_argument("--reserve", type=int, default=900, help="OS MemAvailable floor in MiB (default: 900)")
+    p.add_argument("--kv-type", choices=["q8_0", "q4_0", "f16"], default="q8_0",
+                   help="KV cache quantization type if auto-launching server (default: q8_0)")
+    p.add_argument("-ngl", "--ngl", "--gpu-layers", dest="ngl", default="auto",
+                   help="GPU offload layers for Spine+KV if auto-launching server (default: auto)")
     p.add_argument("--think", choices=["off", "low", "med", "high"], default="low",
                    help="Thinking token budget: off=0, low=512 (default), med=1536, high=unlimited")
     p.add_argument("--no-show-thinking", action="store_true", help="Hide thinking stream in terminal")
@@ -932,12 +1113,16 @@ def main():
     else:
         model_path = Path(args.model).resolve() if args.model else find_default_model()
         if not model_path or not model_path.exists():
+            cli_hint = ".\\stratamoe.bat" if IS_WINDOWS else "./stratamoe"
             sys.exit(
                 "[StrataCode] No running server found and no local model detected.\n"
-                "  Pull one first: stratamoe pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE"
+                f"  Pull one first: {cli_hint} pull Asystemoffields/Qwen3.6-35B-A3B-StrataMoE"
             )
         stratamoe_bin = Path(__file__).resolve().parent.parent / "stratamoe"
-        srv_proc, srv_log = launch_local_server(stratamoe_bin, model_path, args.port, args.ctx, args.preset, args.reserve)
+        srv_proc, srv_log = launch_local_server(
+            stratamoe_bin, model_path, args.port, args.ctx, args.preset, args.reserve,
+            ngl=args.ngl, kv_type=args.kv_type,
+        )
 
     def cleanup(*_):
         if srv_proc is not None and srv_proc.poll() is None:
@@ -950,7 +1135,10 @@ def main():
         if srv_log is not None:
             srv_log.close()
 
-    signal.signal(signal.SIGTERM, lambda *_: (cleanup(), sys.exit(0)))
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: (cleanup(), sys.exit(0)))
+    except (AttributeError, ValueError, OSError):
+        pass
 
     try:
         runner = ToolRunner(workspace, yolo=args.yes)

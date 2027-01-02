@@ -73,7 +73,7 @@ public:
             max_base_slots_   = std::min<uint32_t>(total_keys, std::max<uint32_t>(16, (uint32_t)(total_bytes / base_bytes_)));
             max_suffix_slots_ = 0;
         } else {
-            uint64_t base_budget = (uint64_t)((double)total_bytes * (double)std::clamp(base_ratio, 0.45f, 0.85f));
+            uint64_t base_budget = (uint64_t)((double)total_bytes * (double)std::clamp(base_ratio, 0.30f, 0.88f));
             max_base_slots_      = std::min<uint32_t>(total_keys, std::max<uint32_t>(16, (uint32_t)(base_budget / base_bytes_)));
             uint64_t used_base_b = (uint64_t)max_base_slots_ * base_bytes_;
             uint64_t suff_budget = (total_bytes > used_base_b) ? (total_bytes - used_base_b) : 0;
@@ -124,6 +124,11 @@ public:
         free_cache_b_.clear(); free_trans_b_.clear();
         cached_base_keys_.clear(); cached_p1_keys_.clear(); cached_p0_keys_.clear();
         meta_.clear();
+        current_step_     = 0;
+        next_decay_step_  = 32;
+        next_gov_step_    = 8;
+        last_shrink_step_ = 0;
+        has_shrunk_       = false;
     }
 
     inline uint32_t make_key(uint32_t layer, uint32_t expert) const {
@@ -132,11 +137,13 @@ public:
 
     void begin_step(uint64_t step) {
         current_step_ = step;
-        if (step > 0 && (step % 32) == 0) {
+        if (step >= next_decay_step_) {
             for (auto& m : meta_) m.crf_score *= 0.88f;
+            next_decay_step_ = ((step / 32ULL) + 1ULL) * 32ULL;
         }
-        if (step > 0 && (step % 8) == 0) {
+        if (step >= next_gov_step_) {
             enforce_memory_governor();
+            next_gov_step_ = ((step / 8ULL) + 1ULL) * 8ULL;
         }
     }
 
@@ -327,12 +334,25 @@ public:
         }
     }
 
-    // Suffix-First Elastic OS Memory Governor: sheds P0 -> P1 -> Base via madvise(MADV_DONTNEED)
+    // Suffix-First Elastic OS Memory Governor: sheds P0 -> P1 -> Base via strata_vm_release_pages
     void enforce_memory_governor() {
         HostMemStatus st = query_host_memory();
-        if (st.mem_avail_mib == 0) return;
+        if (st.mem_avail_mib == 0 || base_bytes_ == 0) return;
 
         if (st.mem_avail_mib < os_reserve_mib_) {
+#if defined(_WIN32) || defined(__APPLE__)
+            static constexpr uint64_t SHRINK_COOLDOWN_STEPS = 64;
+#else
+            static constexpr uint64_t SHRINK_COOLDOWN_STEPS = 16;
+#endif
+            // Cooldown prevents lazy VM reclamation on Windows/macOS (or transient dips on Linux)
+            // from ratcheting active_base_limit_ down to 32 slots; bypass if critically low.
+            const bool critical_low = (st.mem_avail_mib < (os_reserve_mib_ / 2));
+            if (!critical_low && has_shrunk_ && current_step_ >= last_shrink_step_ &&
+                (current_step_ - last_shrink_step_) < SHRINK_COOLDOWN_STEPS) {
+                return;
+            }
+
             uint64_t deficit = (os_reserve_mib_ - st.mem_avail_mib) * 1048576ULL;
             uint64_t freed = 0;
 
@@ -360,6 +380,8 @@ public:
                     shrink_base_to_limit();
                 }
             }
+            last_shrink_step_ = current_step_;
+            has_shrunk_ = true;
             governor_shrinks_++;
         } else if (st.mem_avail_mib > os_reserve_mib_ + 384) {
             if (active_base_limit_ < max_base_slots_) {
@@ -397,12 +419,14 @@ private:
         return m.crf_score * (0.7f + 0.3f * age);
     }
 
+    static constexpr size_t VICTIM_SAMPLE_K = 48;
+
     int32_t sample_victim(const std::vector<uint32_t>& keys, float& floor_ema) {
         if (keys.empty()) return -1;
         int32_t best_pos = -1;
         float min_u = 1e30f;
         const size_t n = keys.size();
-        const size_t k = std::min<size_t>(n, 24);
+        const size_t k = std::min<size_t>(n, VICTIM_SAMPLE_K);
         for (size_t s = 0; s < k; ++s) {
             size_t pos = next_rand() % n;
             uint32_t ck = keys[pos];
@@ -426,14 +450,16 @@ private:
         }
     }
 
-    void release_suffix_for_key(uint32_t key) {
+    void release_suffix_for_key(uint32_t key, bool release_vm = false) {
         auto& m = meta_[key];
         if (m.p0_slab != INVALID_SLOT) {
+            if (release_vm) strata_vm_release_pages(pool_b_ptrs_[m.p0_slab], plane_bytes_);
             free_cache_b_.push_back(m.p0_slab);
             m.p0_slab = INVALID_SLOT;
             remove_key_from_vec(cached_p0_keys_, key);
         }
         if (m.p1_slab != INVALID_SLOT) {
+            if (release_vm) strata_vm_release_pages(pool_b_ptrs_[m.p1_slab], plane_bytes_);
             free_cache_b_.push_back(m.p1_slab);
             m.p1_slab = INVALID_SLOT;
             remove_key_from_vec(cached_p1_keys_, key);
@@ -480,7 +506,7 @@ private:
             int32_t best_pos = -1;
             float min_u = 1e30f;
             const size_t n = cached_p1_keys_.size();
-            for (size_t s = 0; s < std::min<size_t>(n, 24); ++s) {
+            for (size_t s = 0; s < std::min<size_t>(n, VICTIM_SAMPLE_K); ++s) {
                 size_t pos = next_rand() % n;
                 uint32_t ck = cached_p1_keys_[pos];
                 if (meta_[ck].pin_count > 0 || meta_[ck].p0_slab != INVALID_SLOT) continue;
@@ -544,7 +570,7 @@ private:
             int32_t vpos = sample_victim(cached_base_keys_, evict_floor_a_);
             if (vpos < 0) break;
             uint32_t vk = cached_base_keys_[vpos];
-            release_suffix_for_key(vk);
+            release_suffix_for_key(vk, /*release_vm=*/true);
             int32_t sid = meta_[vk].base_slab;
             meta_[vk].base_slab = INVALID_SLOT;
             strata_vm_release_pages(pool_a_ptrs_[sid], base_bytes_);
@@ -571,6 +597,10 @@ private:
     std::vector<uint32_t>    cached_base_keys_, cached_p1_keys_, cached_p0_keys_;
 
     uint64_t current_step_ = 0;
+    uint64_t next_decay_step_ = 32;
+    uint64_t next_gov_step_ = 8;
+    uint64_t last_shrink_step_ = 0;
+    bool     has_shrunk_ = false;
     uint64_t rng_ = 0xD1B54A32D192ED03ULL;
     float    evict_floor_a_ = 2.2f;
     float    evict_floor_b_ = 2.2f;

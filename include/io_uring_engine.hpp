@@ -27,10 +27,13 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#  include <sys/uio.h>
+#endif
+
 #if defined(__linux__) && !defined(STRATAMOE_FORCE_PREAD_IO)
 #  include <linux/io_uring.h>
 #  include <sys/syscall.h>
-#  include <sys/uio.h>
 #  define STRATAMOE_HAS_IO_URING 1
 #else
 #  define STRATAMOE_HAS_IO_URING 0
@@ -151,8 +154,8 @@ public:
 
         uint64_t off = req.file_offset;
         for (uint8_t k = 0; k < nseg; ++k) {
-            void*    buf = (nseg == 1 && req.iov_cnt == 0) ? req.dst_buf : req.iov_bufs[k];
-            uint32_t len = (nseg == 1 && req.iov_cnt == 0) ? req.length  : req.iov_lens[k];
+            void*    buf = (req.iov_cnt < 2) ? req.dst_buf : req.iov_bufs[k];
+            uint32_t len = (req.iov_cnt < 2) ? req.length  : req.iov_lens[k];
 
             auto& seg = segs_[(size_t)rid * 3 + k];
             memset(&seg.ov, 0, sizeof(seg.ov));
@@ -422,9 +425,9 @@ public:
         std::sort(reqs.begin(), reqs.end(),
                   [](const IoRequest& a, const IoRequest& b) { return a.file_offset < b.file_offset; });
         for (const auto& r : reqs) {
-            if (!enqueue_read(r)) {
-                submit(0);
-                enqueue_read(r);
+            while (!enqueue_read(r)) {
+                int rc = submit(1);
+                if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
             }
         }
     }
@@ -436,7 +439,13 @@ public:
             pending_submit_ = 0;
             if (to_sub == 0 && min_complete == 0) return 0;
             uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
-            return (int)syscall(__NR_io_uring_enter, ring_fd_, to_sub, min_complete, flags, nullptr, 0);
+            int ret = (int)syscall(__NR_io_uring_enter, ring_fd_, to_sub, min_complete, flags, nullptr, 0);
+            if (ret < 0) {
+                pending_submit_ = *sq_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            } else if ((uint32_t)ret < to_sub) {
+                pending_submit_ = to_sub - (uint32_t)ret;
+            }
+            return ret;
         }
 #endif
         if (!pending_pool_.empty()) {
@@ -520,23 +529,68 @@ public:
     void reset_stats() { total_bytes_read_ = 0; total_ops_ = 0; }
 
 private:
-    static constexpr uint32_t POOL_THREADS = 4;
+    static constexpr uint32_t POOL_THREADS = 8;
 
     int32_t exec_pread_req(const IoRequest& req) {
         int32_t total = 0;
         uint64_t off = req.file_offset;
         uint8_t nseg = (req.iov_cnt >= 2 && req.iov_cnt <= 3) ? req.iov_cnt : 1;
-        for (uint8_t k = 0; k < nseg; ++k) {
-            uint8_t* buf = (uint8_t*)((nseg == 1 && req.iov_cnt == 0) ? req.dst_buf : req.iov_bufs[k]);
-            uint32_t len = (nseg == 1 && req.iov_cnt == 0) ? req.length : req.iov_lens[k];
-            uint32_t done = 0;
-            while (done < len) {
-                ssize_t r = ::pread(fd_, buf + done, len - done, (off_t)(off + done));
-                if (r <= 0) return (r < 0) ? -errno : -EIO;
-                done += (uint32_t)r;
+
+#if defined(__linux__) || defined(__APPLE__)
+        if (nseg >= 2) {
+            struct iovec iovs[3];
+            size_t expected = 0;
+            for (uint8_t k = 0; k < nseg; ++k) {
+                iovs[k].iov_base = req.iov_bufs[k];
+                iovs[k].iov_len  = req.iov_lens[k];
+                expected += req.iov_lens[k];
             }
-            off += len;
-            total += (int32_t)len;
+            uint8_t cur = 0;
+            size_t done = 0;
+            while (done < expected && cur < nseg) {
+                while (cur < nseg && iovs[cur].iov_len == 0) ++cur;
+                if (cur >= nseg) break;
+                ssize_t r = ::preadv(fd_, &iovs[cur], (int)(nseg - cur), (off_t)(off + (uint64_t)done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return -errno;
+                }
+                if (r == 0) return -EIO;
+                size_t got = (size_t)r;
+                done += got;
+                size_t rem = got;
+                while (rem > 0 && cur < nseg) {
+                    if (rem >= iovs[cur].iov_len) {
+                        rem -= iovs[cur].iov_len;
+                        iovs[cur].iov_len = 0;
+                        ++cur;
+                    } else {
+                        iovs[cur].iov_base = (uint8_t*)iovs[cur].iov_base + rem;
+                        iovs[cur].iov_len -= rem;
+                        rem = 0;
+                    }
+                }
+            }
+            total = (int32_t)done;
+        } else
+#endif
+        {
+            for (uint8_t k = 0; k < nseg; ++k) {
+                uint8_t* buf = (uint8_t*)((req.iov_cnt < 2) ? req.dst_buf : req.iov_bufs[k]);
+                uint32_t len = (req.iov_cnt < 2) ? req.length : req.iov_lens[k];
+                uint32_t done = 0;
+                while (done < len) {
+                    ssize_t r = ::pread(fd_, buf + done, len - done, (off_t)(off + done));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        return -errno;
+                    }
+                    if (r == 0) return -EIO;
+                    done += (uint32_t)r;
+                }
+                off += len;
+                total += (int32_t)len;
+            }
         }
 #if defined(__linux__)
         if (needs_fadvise_ && total > 0) {
@@ -566,7 +620,7 @@ private:
                         std::lock_guard<std::mutex> lk(pool_mtx_);
                         pool_cq_.push_back({req.tag, res});
                     }
-                    pool_cv_cq_.notify_all();
+                    pool_cv_cq_.notify_one();
                 }
             });
         }

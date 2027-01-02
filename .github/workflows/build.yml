@@ -11,45 +11,210 @@ on:
 permissions:
   contents: write
 
+env:
+  LLAMA_CPP_REV: d2b107c85f86c8d1c287da126690b0e99f4fad22
+  VULKAN_SDK_VERSION: 1.4.357.0
+
 jobs:
-  build:
+  build-linux:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: windows-x64-avx2
-            os: windows-latest
-            artifact: stratamoe-windows-x64-avx2
-            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=ON"
-            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
-            archive: zip
-          - name: windows-x64-compat
-            os: windows-latest
-            artifact: stratamoe-windows-x64-compat
-            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=OFF"
-            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
-            archive: zip
-          - name: macos-arm64-metal
-            os: macos-15
-            artifact: stratamoe-macos-arm64-metal
-            tools_cmake: "-DSTRATAMOE_NATIVE=ON"
-            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_METAL=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
-            archive: tar.gz
           - name: linux-x64-avx2
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: stratamoe-linux-x64-avx2
+            vulkan: false
             tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=ON"
             llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
-            archive: tar.gz
+          - name: linux-x64-vulkan
+            os: ubuntu-24.04
+            artifact: stratamoe-linux-x64-vulkan
+            vulkan: true
+            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=ON"
+            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_CUDA=OFF -DGGML_VULKAN=ON"
           - name: linux-arm64
             os: ubuntu-24.04-arm
             artifact: stratamoe-linux-arm64
+            vulkan: false
             tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=OFF"
             llama_cmake: "-DGGML_NATIVE=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
-            archive: tar.gz
 
+    steps:
+      - name: Install build toolchain in Ubuntu 22.04 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git python3 ca-certificates wget
+          if [ "${{ matrix.vulkan }}" = "true" ]; then
+            wget -qO /etc/apt/trusted.gpg.d/lunarg.asc https://packages.lunarg.com/lunarg-signing-key-pub.asc
+            wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+            apt-get update -qq
+            apt-get install -y --no-install-recommends vulkan-headers libvulkan-dev
+          fi
+
+      - name: Checkout StrataMoE
+        uses: actions/checkout@v4
+
+      - name: Mark workspace safe for git (container)
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Fetch pinned llama.cpp & apply StrataMoE patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/llama.cpp
+          git -C third_party/llama.cpp init -q
+          git -C third_party/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C third_party/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_REV}"
+          git -C third_party/llama.cpp checkout -q FETCH_HEAD
+          git -C third_party/llama.cpp apply ../../patches/llama-cpp-stratamoe.patch
+
+      - name: Build stmoe_pack & run all 7 correctness tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/tools -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            ${{ matrix.tools_cmake }}
+          cmake --build build/tools --parallel
+          mkdir -p .test_tmp
+          ./build/tools/test_correctness ./build/tools/stmoe_pack .test_tmp
+          rm -rf .test_tmp
+
+      - name: Build StrataMoE-powered llama.cpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S third_party/llama.cpp -B build/llama-stratamoe -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_OPENMP=OFF \
+            ${{ matrix.llama_cmake }} \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_OPENSSL=OFF
+          cmake --build build/llama-stratamoe \
+            --target llama-cli llama-server llama-bench --parallel
+
+      - name: Package self-contained release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG="dist/${{ matrix.artifact }}"
+          mkdir -p "${PKG}/bin" "${PKG}/scripts"
+          cp stratamoe README.md LICENSE "${PKG}/"
+          chmod +x "${PKG}/stratamoe"
+          cp scripts/strata_code.py "${PKG}/scripts/"
+          cp build/tools/stmoe_pack "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-cli "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-server "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-bench "${PKG}/bin/"
+          cp -a build/llama-stratamoe/bin/*.so* "${PKG}/bin/"
+          tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+
+      - name: Verify unpacked Linux bundle (RPATH, GLIBC <= 2.35, zero OpenMP, relocated exec)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build
+          VERIFY_DIR="/tmp/verify_${{ matrix.artifact }}"
+          rm -rf "${VERIFY_DIR}" && mkdir -p "${VERIFY_DIR}"
+          tar -xzf "dist/${{ matrix.artifact }}.tar.gz" -C "${VERIFY_DIR}"
+          B="${VERIFY_DIR}/${{ matrix.artifact }}"
+
+          python3 - "${B}/bin" "${{ matrix.vulkan }}" <<'PY'
+          import os, re, subprocess, sys
+          bin_dir, is_vk = sys.argv[1], (sys.argv[2] == "true")
+
+          def ver_tuple(v): return tuple(int(x) for x in v.split("."))
+
+          elfs = []
+          for fn in sorted(os.listdir(bin_dir)):
+              p = os.path.join(bin_dir, fn)
+              if os.path.islink(p) or not os.path.isfile(p): continue
+              with open(p, "rb") as f:
+                  if f.read(4) == b"\x7fELF":
+                      elfs.append((fn, p))
+          assert elfs, "No ELF files found in bin/"
+
+          max_glibc = (0,)
+          max_glibcxx = (0,)
+          found_vk_so = False
+          found_strata_syms = set()
+
+          for fn, p in elfs:
+              dyn = subprocess.check_output(["readelf", "-d", p], text=True)
+              for bad in ("/home/runner", "/github", "/__w/", "build/"):
+                  assert bad not in dyn, f"{fn} leaked path '{bad}' in readelf -d:\n{dyn}"
+              needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+              rpaths = re.findall(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]*)\]", dyn)
+              if any(n.startswith(("libllama", "libggml", "libmtmd")) for n in needed):
+                  assert rpaths == ["$ORIGIN"], f"{fn} expected RUNPATH ['$ORIGIN'], got {rpaths}"
+              for lib in needed:
+                  assert not lib.startswith("libgomp"), f"{fn} unexpectedly links {lib} (OpenMP must be OFF)"
+                  assert not lib.startswith(("libssl", "libcrypto", "libcurl")), f"{fn} unexpectedly links {lib}"
+                  assert not lib.startswith("libshaderc"), f"{fn} unexpectedly links dynamic {lib}"
+                  if not is_vk:
+                      assert "vulkan" not in lib.lower(), f"CPU binary {fn} links {lib}"
+              if fn.startswith("libggml-vulkan.so"):
+                  found_vk_so = True
+                  assert "libvulkan.so.1" in needed, f"{fn} missing libvulkan.so.1 in NEEDED: {needed}"
+              vinfo = subprocess.check_output(["readelf", "--version-info", p], text=True, stderr=subprocess.DEVNULL)
+              for v in re.findall(r"GLIBC_([0-9.]+)", vinfo):
+                  vt = ver_tuple(v)
+                  if vt > max_glibc: max_glibc = vt
+                  assert vt <= (2, 35), f"{fn} requires GLIBC_{v} (> 2.35)!"
+              for v in re.findall(r"GLIBCXX_([0-9.]+)", vinfo):
+                  vt = ver_tuple(v)
+                  if vt > max_glibcxx: max_glibcxx = vt
+                  assert vt <= (3, 4, 30), f"{fn} requires GLIBCXX_{v} (> 3.4.30)!"
+              if fn.startswith("libggml-cpu.so"):
+                  nm_out = subprocess.check_output(["nm", "-D", "--defined-only", p], text=True)
+                  for sym in (
+                      "ggml_backend_cpu_stratamoe_buffer_type",
+                      "ggml_backend_cpu_stratamoe_bitaudit_enabled",
+                      "ggml_backend_cpu_stratamoe_missstop_enabled",
+                  ):
+                      if sym in nm_out: found_strata_syms.add(sym)
+
+          if is_vk:
+              assert found_vk_so, "Vulkan bundle missing libggml-vulkan.so*!"
+          assert len(found_strata_syms) == 3, f"Missing StrataMoE exported symbols: {found_strata_syms}"
+          print(f"ELF audit PASSED: {len(elfs)} files, max GLIBC={max_glibc}, max GLIBCXX={max_glibcxx}, vulkan={is_vk}")
+          PY
+
+          (cd /tmp && env -u LD_LIBRARY_PATH "${B}/bin/llama-cli" --version)
+          (cd /tmp && env -u LD_LIBRARY_PATH "${B}/bin/llama-server" --version)
+          (cd /tmp && env -u LD_LIBRARY_PATH "${B}/bin/llama-bench" --help >/dev/null)
+          ("${B}/bin/stmoe_pack" 2>&1 || true) | grep -q "Usage:"
+          DOC_OUT="$(cd /tmp && env -u LD_LIBRARY_PATH python3 "${B}/stratamoe" doctor)"
+          echo "${DOC_OUT}"
+          if [ "${{ matrix.vulkan }}" = "true" ]; then
+            echo "${DOC_OUT}" | grep -qi "vulkan"
+          fi
+          rm -rf "${VERIFY_DIR}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+
+  build-macos:
+    name: macos-arm64-metal
+    runs-on: macos-15
     steps:
       - name: Checkout StrataMoE
         uses: actions/checkout@v4
@@ -61,7 +226,7 @@ jobs:
           mkdir -p third_party/llama.cpp
           git -C third_party/llama.cpp init -q
           git -C third_party/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
-          git -C third_party/llama.cpp fetch --depth 1 origin d2b107c85f86c8d1c287da126690b0e99f4fad22
+          git -C third_party/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_REV}"
           git -C third_party/llama.cpp checkout -q FETCH_HEAD
           git -C third_party/llama.cpp apply ../../patches/llama-cpp-stratamoe.patch
 
@@ -69,22 +234,200 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build/tools -DCMAKE_BUILD_TYPE=Release ${{ matrix.tools_cmake }}
-          cmake --build build/tools --config Release --parallel
+          cmake -S . -B build/tools \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DSTRATAMOE_NATIVE=ON
+          cmake --build build/tools --parallel
           mkdir -p .test_tmp
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            ./build/tools/Release/test_correctness.exe 'build\tools\Release\stmoe_pack.exe' .test_tmp
-          else
-            ./build/tools/test_correctness ./build/tools/stmoe_pack .test_tmp
-          fi
+          ./build/tools/test_correctness ./build/tools/stmoe_pack .test_tmp
           rm -rf .test_tmp
 
-      - name: Build StrataMoE-powered llama.cpp
+      - name: Build StrataMoE-powered llama.cpp (Metal embedded)
         shell: bash
         run: |
           set -euo pipefail
           cmake -S third_party/llama.cpp -B build/llama-stratamoe \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_MACOSX_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_CUDA=OFF \
+            -DGGML_VULKAN=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_OPENSSL=OFF
+          cmake --build build/llama-stratamoe \
+            --target llama-cli llama-server llama-bench --parallel
+
+      - name: Package self-contained release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG="dist/stratamoe-macos-arm64-metal"
+          mkdir -p "${PKG}/bin" "${PKG}/scripts"
+          cp stratamoe README.md LICENSE "${PKG}/"
+          chmod +x "${PKG}/stratamoe"
+          cp scripts/strata_code.py "${PKG}/scripts/"
+          cp build/tools/stmoe_pack "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-cli "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-server "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/llama-bench "${PKG}/bin/"
+          cp -a build/llama-stratamoe/bin/*.dylib "${PKG}/bin/"
+          tar -C dist -czf "dist/stratamoe-macos-arm64-metal.tar.gz" "stratamoe-macos-arm64-metal"
+
+      - name: Verify unpacked macOS bundle (@loader_path, minos <= 13.3, embedded Metal, SIP-safe exec)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build
+          VERIFY_DIR="/tmp/verify_macos"
+          rm -rf "${VERIFY_DIR}" && mkdir -p "${VERIFY_DIR}"
+          tar -xzf "dist/stratamoe-macos-arm64-metal.tar.gz" -C "${VERIFY_DIR}"
+          B="${VERIFY_DIR}/stratamoe-macos-arm64-metal"
+
+          python3 - "${B}/bin" <<'PY'
+          import os, re, subprocess, sys
+          bin_dir = sys.argv[1]
+          def ver_tuple(v): return tuple(int(x) for x in v.split("."))
+
+          files = [
+              (fn, os.path.join(bin_dir, fn))
+              for fn in sorted(os.listdir(bin_dir))
+              if not os.path.islink(os.path.join(bin_dir, fn)) and os.path.isfile(os.path.join(bin_dir, fn))
+          ]
+          found_embedded_metal = False
+          found_strata_syms = set()
+
+          for fn, p in files:
+              lc = subprocess.check_output(["otool", "-l", p], text=True)
+              deps = subprocess.check_output(["otool", "-L", p], text=True)
+              for bad in ("/Users/runner", "/opt/homebrew", "/usr/local", "build/"):
+                  assert bad not in lc, f"{fn} leaked '{bad}' in otool -l"
+                  assert bad not in deps, f"{fn} leaked '{bad}' in otool -L"
+              m_minos = re.search(r"minos\s+([0-9.]+)", lc)
+              assert m_minos, f"{fn} missing LC_BUILD_VERSION minos"
+              assert ver_tuple(m_minos.group(1)) <= (13, 3), f"{fn} minos {m_minos.group(1)} > 13.3!"
+              if "@rpath/" in deps:
+                  rpaths = re.findall(r"cmd LC_RPATH\n\s+cmdsize \d+\n\s+path ([^\s(]+)", lc)
+                  assert rpaths == ["@loader_path"], f"{fn} expected LC_RPATH ['@loader_path'], got {rpaths}"
+              for line in deps.splitlines()[1:]:
+                  lib = line.strip().split(" ", 1)[0]
+                  if fn.endswith(".dylib") and lib == f"@rpath/{fn}": continue
+                  assert lib.startswith(("@rpath/", "/usr/lib/", "/System/Library/")), f"{fn} non-portable dep: {lib}"
+              if fn.startswith("libggml-metal") and "sectname __ggml_metallib" in lc:
+                  found_embedded_metal = True
+              if fn.startswith("libggml-cpu"):
+                  nm_out = subprocess.check_output(["nm", "-gU", p], text=True)
+                  for sym in (
+                      "_ggml_backend_cpu_stratamoe_buffer_type",
+                      "_ggml_backend_cpu_stratamoe_bitaudit_enabled",
+                      "_ggml_backend_cpu_stratamoe_missstop_enabled",
+                  ):
+                      if sym in nm_out: found_strata_syms.add(sym)
+
+          assert found_embedded_metal, "libggml-metal missing embedded __DATA,__ggml_metallib section!"
+          assert len(found_strata_syms) == 3, f"Missing StrataMoE exports: {found_strata_syms}"
+          print(f"Mach-O audit PASSED: {len(files)} files, minos<=13.3, @loader_path, embedded Metal OK")
+          PY
+
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "${B}/bin/llama-cli" --version)
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "${B}/bin/llama-server" --version)
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "${B}/bin/llama-bench" --help >/dev/null)
+          ("${B}/bin/stmoe_pack" 2>&1 || true) | grep -q "Usage:"
+          DOC_OUT="$(cd /tmp && env -u DYLD_LIBRARY_PATH python3 "${B}/stratamoe" doctor)"
+          echo "${DOC_OUT}"
+          echo "${DOC_OUT}" | grep -qi "metal"
+          rm -rf "${VERIFY_DIR}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratamoe-macos-arm64-metal
+          path: dist/stratamoe-macos-arm64-metal.tar.gz
+
+  build-windows:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64-avx2
+            artifact: stratamoe-windows-x64-avx2
+            vulkan: false
+            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=ON"
+            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
+          - name: windows-x64-vulkan
+            artifact: stratamoe-windows-x64-vulkan
+            vulkan: true
+            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=ON"
+            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_CUDA=OFF -DGGML_VULKAN=ON"
+          - name: windows-x64-compat
+            artifact: stratamoe-windows-x64-compat
+            vulkan: false
+            tools_cmake: "-DSTRATAMOE_NATIVE=OFF -DSTRATAMOE_AVX2=OFF"
+            llama_cmake: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF"
+
+    steps:
+      - name: Checkout StrataMoE
+        uses: actions/checkout@v4
+
+      - name: Install LunarG Vulkan SDK (Vulkan build only)
+        if: ${{ matrix.vulkan }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vkVer = $env:VULKAN_SDK_VERSION
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$vkVer/windows/vulkansdk-windows-X64-$vkVer.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK install failed ($LASTEXITCODE)" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$vkVer"
+
+      - name: Fetch pinned llama.cpp & apply StrataMoE patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/llama.cpp
+          git -C third_party/llama.cpp init -q
+          git -C third_party/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C third_party/llama.cpp fetch --depth 1 origin "${LLAMA_CPP_REV}"
+          git -C third_party/llama.cpp checkout -q FETCH_HEAD
+          git -C third_party/llama.cpp apply ../../patches/llama-cpp-stratamoe.patch
+
+      - name: Build stmoe_pack & run all 7 correctness tests (static /MT CRT)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/tools \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+            ${{ matrix.tools_cmake }}
+          cmake --build build/tools --config Release --parallel
+          mkdir -p .test_tmp
+          ./build/tools/Release/test_correctness.exe 'build\tools\Release\stmoe_pack.exe' .test_tmp
+          rm -rf .test_tmp
+
+      - name: Build StrataMoE-powered llama.cpp (static /MT, zero OpenMP, zero VC++ redist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S third_party/llama.cpp -B build/llama-stratamoe \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_OPENMP=OFF \
             ${{ matrix.llama_cmake }} \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -93,60 +436,126 @@ jobs:
           cmake --build build/llama-stratamoe --config Release \
             --target llama-cli llama-server llama-bench --parallel
 
-      - name: Smoke-test CLI doctor & binary load
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p bin
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp build/tools/Release/stmoe_pack.exe bin/
-            python stratamoe doctor
-            ./build/llama-stratamoe/bin/Release/llama-cli.exe --version
-          else
-            cp build/tools/stmoe_pack bin/
-            python3 stratamoe doctor
-            LD_LIBRARY_PATH="build/llama-stratamoe/bin:${LD_LIBRARY_PATH:-}" \
-            DYLD_LIBRARY_PATH="build/llama-stratamoe/bin:${DYLD_LIBRARY_PATH:-}" \
-              ./build/llama-stratamoe/bin/llama-cli --version
-          fi
-
       - name: Package self-contained release bundle
         shell: bash
         run: |
           set -euo pipefail
           PKG="dist/${{ matrix.artifact }}"
           mkdir -p "${PKG}/bin" "${PKG}/scripts"
-          cp stratamoe README.md "${PKG}/"
+          cp stratamoe stratamoe.bat install.ps1 README.md LICENSE "${PKG}/"
           cp scripts/strata_code.py "${PKG}/scripts/"
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            cp stratamoe.bat install.ps1 "${PKG}/"
-            cp build/tools/Release/stmoe_pack.exe "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/Release/llama-cli.exe "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/Release/llama-server.exe "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/Release/llama-bench.exe "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/Release/*.dll "${PKG}/bin/" || true
-            (cd dist && 7z a -tzip "${{ matrix.artifact }}.zip" "${{ matrix.artifact }}")
-          else
-            chmod +x "${PKG}/stratamoe"
-            cp build/tools/stmoe_pack "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/llama-cli "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/llama-server "${PKG}/bin/"
-            cp build/llama-stratamoe/bin/llama-bench "${PKG}/bin/"
-            cp -a build/llama-stratamoe/bin/*.so* "${PKG}/bin/" 2>/dev/null || true
-            cp -a build/llama-stratamoe/bin/*.dylib "${PKG}/bin/" 2>/dev/null || true
-            cp -a build/llama-stratamoe/bin/*.metal "${PKG}/bin/" 2>/dev/null || true
-            tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          cp build/tools/Release/stmoe_pack.exe "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/Release/llama-cli.exe "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/Release/llama-server.exe "${PKG}/bin/"
+          cp build/llama-stratamoe/bin/Release/llama-bench.exe "${PKG}/bin/"
+          (cd dist && 7z a -tzip "${{ matrix.artifact }}.zip" "${{ matrix.artifact }}")
+
+      - name: Verify unpacked Windows ZIP (PE imports, zero VCOMP/MSVCP/VCRUNTIME, StrataMoE exports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build
+          VERIFY_DIR="${RUNNER_TEMP}/verify_${{ matrix.artifact }}"
+          rm -rf "${VERIFY_DIR}" && mkdir -p "${VERIFY_DIR}"
+          7z x -y -o"${VERIFY_DIR}" "dist/${{ matrix.artifact }}.zip" >/dev/null
+          B="${VERIFY_DIR}/${{ matrix.artifact }}"
+
+          python - "${B}/bin" "${{ matrix.vulkan }}" <<'PY'
+          import os, struct, sys
+          bin_dir, is_vk = sys.argv[1], (sys.argv[2] == "true")
+
+          def parse_pe(path):
+              with open(path, "rb") as f: data = f.read()
+              assert data[:2] == b"MZ", f"{path} not MZ"
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              assert data[pe_off:pe_off+4] == b"PE\0\0"
+              n_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              exp_rva, exp_sz = struct.unpack_from("<II", data, dd_off)
+              imp_rva, imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+              sec_off = opt_off + opt_sz
+              secs = []
+              for i in range(n_sec):
+                  s = sec_off + i * 40
+                  vsize, vrva, rsize, roff = struct.unpack_from("<IIII", data, s + 8)
+                  secs.append((vrva, max(vsize, rsize), roff))
+              def rva_to_off(rva):
+                  for vrva, span, roff in secs:
+                      if vrva <= rva < vrva + span:
+                          return roff + (rva - vrva)
+                  return None
+              def read_cstr(off):
+                  end = data.index(b"\0", off)
+                  return data[off:end].decode("ascii", errors="replace")
+              imports = []
+              if imp_rva and imp_sz:
+                  off = rva_to_off(imp_rva)
+                  while off is not None:
+                      name_rva = struct.unpack_from("<I", data, off + 12)[0]
+                      if name_rva == 0: break
+                      imports.append(read_cstr(rva_to_off(name_rva)).lower())
+                      off += 20
+              exports = set()
+              if exp_rva and exp_sz:
+                  off = rva_to_off(exp_rva)
+                  n_names, _, names_rva = struct.unpack_from("<III", data, off + 24)
+                  no = rva_to_off(names_rva)
+                  for i in range(n_names):
+                      nrva = struct.unpack_from("<I", data, no + i * 4)[0]
+                      exports.add(read_cstr(rva_to_off(nrva)))
+              return imports, exports
+
+          forbidden_prefixes = (
+              "vcomp", "libomp", "msvcp", "vcruntime", "concrt", "mfc", "libssl", "libcrypto", "shaderc"
+          )
+          exes = sorted(f for f in os.listdir(bin_dir) if f.lower().endswith((".exe", ".dll")))
+          assert set(exes) == {"stmoe_pack.exe", "llama-cli.exe", "llama-server.exe", "llama-bench.exe"}, f"Unexpected bin/: {exes}"
+
+          for fn in exes:
+              imps, exps = parse_pe(os.path.join(bin_dir, fn))
+              for dll in imps:
+                  for bad in forbidden_prefixes:
+                      assert not dll.startswith(bad), f"{fn} imports forbidden DLL '{dll}' (all={imps})"
+              if fn == "stmoe_pack.exe":
+                  assert "vulkan-1.dll" not in imps, f"stmoe_pack.exe should not import vulkan-1.dll"
+              else:
+                  if is_vk:
+                      assert "vulkan-1.dll" in imps, f"Vulkan {fn} missing vulkan-1.dll import (all={imps})"
+                  else:
+                      assert "vulkan-1.dll" not in imps, f"CPU {fn} unexpectedly imports vulkan-1.dll"
+              if fn in ("llama-cli.exe", "llama-server.exe"):
+                  for sym in (
+                      "ggml_backend_cpu_stratamoe_buffer_type",
+                      "ggml_backend_cpu_stratamoe_bitaudit_enabled",
+                      "ggml_backend_cpu_stratamoe_missstop_enabled",
+                  ):
+                      assert sym in exps, f"Static {fn} missing PE export '{sym}' (needed by GetProcAddress!)"
+          print(f"PE audit PASSED: {exes}, zero VCOMP/MSVCP/VCRUNTIME, StrataMoE exports OK, vulkan={is_vk}")
+          PY
+
+          "${B}/bin/llama-cli.exe" --version
+          "${B}/bin/llama-server.exe" --version
+          "${B}/bin/llama-bench.exe" --help >/dev/null
+          ("${B}/bin/stmoe_pack.exe" 2>&1 || true) | grep -q "Usage:"
+          DOC_OUT="$(python "${B}/stratamoe" doctor)"
+          echo "${DOC_OUT}"
+          if [ "${{ matrix.vulkan }}" = "true" ]; then
+            echo "${DOC_OUT}" | grep -qi "vulkan"
           fi
+          rm -rf "${VERIFY_DIR}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+          path: dist/${{ matrix.artifact }}.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform bundles

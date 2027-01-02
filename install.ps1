@@ -20,10 +20,31 @@ $ToolsBuild = Join-Path $Root "build\tools"
 $LlamaBuild = Join-Path $Root "build\llama-stratamoe"
 $LlamaRev = "d2b107c85f86c8d1c287da126690b0e99f4fad22"
 
-foreach ($cmd in @("git", "cmake", "python")) {
+foreach ($cmd in @("git", "cmake")) {
     if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
-        Write-Error "Required tool '$cmd' not found in PATH. Install Git, CMake, and Python 3 (or grab a pre-built ZIP from GitHub Releases)."
+        Write-Error "Required tool '$cmd' not found in PATH. Install Git, CMake, and Python 3.10+ (or grab a pre-built ZIP from GitHub Releases)."
     }
+}
+
+function Test-PythonCmd {
+    param([string]$Exe, [string[]]$ExtraArgs = @())
+    if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ExtraArgs -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+if (-not ((Test-PythonCmd "py" @("-3")) -or (Test-PythonCmd "python") -or (Test-PythonCmd "python3"))) {
+    Write-Error "Python 3.9+ was not found (checked 'py -3', 'python', 'python3'). Install Python 3.10+ from https://www.python.org/downloads/ and check 'Add python.exe to PATH' (or grab a pre-built ZIP from GitHub Releases)."
 }
 
 $Backend = "cpu"
@@ -57,13 +78,27 @@ if (-not (Test-Path $Lcpp)) {
 if ($Clean) {
     if (Test-Path $ToolsBuild) { Remove-Item -Recurse -Force $ToolsBuild }
     if (Test-Path $LlamaBuild) { Remove-Item -Recurse -Force $LlamaBuild }
+} else {
+    $LlamaCache = Join-Path $LlamaBuild "CMakeCache.txt"
+    if (Test-Path $LlamaCache) {
+        $CacheTxt = Get-Content $LlamaCache -Raw -ErrorAction SilentlyContinue
+        $PrevBackend = "cpu"
+        if ($CacheTxt -match "(?m)^GGML_CUDA:BOOL=ON") { $PrevBackend = "cuda" }
+        elseif ($CacheTxt -match "(?m)^GGML_VULKAN:BOOL=ON") { $PrevBackend = "vulkan" }
+        if ($PrevBackend -ne $Backend) {
+            Write-Host ">>> Backend changed ($PrevBackend -> $Backend); resetting $LlamaBuild ..."
+            Remove-Item -Recurse -Force $LlamaBuild
+        }
+    }
 }
 
 $Avx2Opt = if ($Compat) { "OFF" } else { "ON" }
 
 Write-Host ">>> Building stmoe_pack.exe & running all 7 correctness tests..."
 cmake -S $Root -B $ToolsBuild -DSTRATAMOE_NATIVE=OFF "-DSTRATAMOE_AVX2=$Avx2Opt"
+if ($LASTEXITCODE -ne 0) { throw "CMake configure for stmoe_pack failed!" }
 cmake --build $ToolsBuild --config Release --parallel
+if ($LASTEXITCODE -ne 0) { throw "Build of stmoe_pack failed!" }
 
 $BinDir = Join-Path $Root "bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
@@ -79,21 +114,25 @@ Remove-Item -Recurse -Force $TmpTest
 
 Write-Host ">>> Building StrataMoE-powered llama.cpp ($Backend)..."
 $ArchFlags = if ($Compat) {
-    @("-DGGML_NATIVE=OFF", "-DGGML_AVX=OFF", "-DGGML_AVX2=OFF", "-DGGML_FMA=OFF", "-DGGML_F16C=OFF")
+    @("-DGGML_NATIVE=OFF", "-DGGML_SSE42=ON", "-DGGML_AVX=OFF", "-DGGML_AVX2=OFF", "-DGGML_BMI2=OFF")
 } else {
-    @("-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON")
+    @("-DGGML_NATIVE=OFF", "-DGGML_AVX2=ON")
 }
 
 cmake -S $Lcpp -B $LlamaBuild `
     -DCMAKE_BUILD_TYPE=Release `
     @ArchFlags `
     @GpuFlags `
+    -DGGML_BACKEND_DL=OFF `
+    -DGGML_OPENMP=OFF `
     -DLLAMA_BUILD_TESTS=OFF `
     -DLLAMA_BUILD_EXAMPLES=OFF `
     -DLLAMA_BUILD_TOOLS=ON `
     -DLLAMA_OPENSSL=OFF
+if ($LASTEXITCODE -ne 0) { throw "CMake configure for llama.cpp failed!" }
 
 cmake --build $LlamaBuild --config Release --target llama-cli llama-server llama-bench --parallel
+if ($LASTEXITCODE -ne 0) { throw "Build of llama.cpp failed!" }
 
 Write-Host ""
 Write-Host "================================================================"
@@ -101,6 +140,12 @@ Write-Host "StrataMoE Windows install complete! (backend: $Backend)"
 Write-Host "Quick start (run from $Root or add it to your User PATH):"
 Write-Host "  .\stratamoe.bat doctor"
 Write-Host "  .\stratamoe.bat pull Asystemoffields/gemma-4-26B-A4B-it-StrataMoE --dir .\models"
-Write-Host "  .\stratamoe.bat run  .\models\gemma-4-26B_q4_0-it.spine.gguf"
-Write-Host "  .\stratamoe.bat serve .\models\gemma-4-26B_q4_0-it.spine.gguf --port 8080"
+if ($Backend -ne "cpu") {
+    Write-Host "  # 3-Tier GPU Hybrid (Spine + KV in VRAM, hot experts in RAM, cold tail on NVMe):"
+    Write-Host "  .\stratamoe.bat run   .\models\gemma-4-26B_q4_0-it.spine.gguf --ngl auto"
+    Write-Host "  .\stratamoe.bat serve .\models\gemma-4-26B_q4_0-it.spine.gguf --ngl auto --port 8080"
+} else {
+    Write-Host "  .\stratamoe.bat run   .\models\gemma-4-26B_q4_0-it.spine.gguf"
+    Write-Host "  .\stratamoe.bat serve .\models\gemma-4-26B_q4_0-it.spine.gguf --port 8080"
+}
 Write-Host "================================================================"

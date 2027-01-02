@@ -173,10 +173,29 @@ inline void strata_vm_free(void* ptr, size_t bytes) {
 inline void strata_vm_release_pages(void* ptr, size_t bytes) {
     if (!ptr || bytes == 0) return;
 #if defined(_WIN32)
-    // MEM_RESET marks committed pages reclaimable by Windows without unmapping virtual addresses
+    // MEM_RESET + DiscardVirtualMemory (Win 8.1+) mark committed pages cleanly discardable
+    // without unmapping virtual addresses or requiring a separate reclaim call on reuse.
     VirtualAlloc(ptr, bytes, MEM_RESET, PAGE_READWRITE);
+    using DiscardVirtualMemoryFn = DWORD (WINAPI *)(PVOID, SIZE_T);
+    static const DiscardVirtualMemoryFn pDiscard = []() -> DiscardVirtualMemoryFn {
+        HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+        if (!hK32) return nullptr;
+        FARPROC proc = GetProcAddress(hK32, "DiscardVirtualMemory");
+        if (!proc) return nullptr;
+        DiscardVirtualMemoryFn fn = nullptr;
+        static_assert(sizeof(fn) == sizeof(proc), "FARPROC size mismatch");
+        memcpy(&fn, &proc, sizeof(fn));
+        return fn;
+    }();
+    if (pDiscard) {
+        (void)pDiscard(ptr, bytes);
+    }
 #elif defined(__APPLE__)
+#  if defined(MADV_FREE_REUSABLE)
+    madvise(ptr, bytes, MADV_FREE_REUSABLE);
+#  else
     madvise(ptr, bytes, MADV_FREE);
+#  endif
 #else
     madvise(ptr, bytes, MADV_DONTNEED);
 #endif

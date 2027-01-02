@@ -69,7 +69,7 @@ case "$GPU_BACKEND" in
       echo "Error: --metal is only supported on macOS."
       exit 1
     fi
-    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=OFF -DGGML_METAL=ON)
+    CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_HIP=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON)
     BACKEND_LABEL="Apple Metal (Spine+KV) + CPU_STRATAMOE (NEON/F_NOCACHE Experts)"
     ;;
   cuda)
@@ -86,9 +86,14 @@ case "$GPU_BACKEND" in
     BACKEND_LABEL="CUDA (Spine+KV) + CPU_STRATAMOE (Experts) + CPU_REPACK"
     ;;
   vulkan)
-    if ! command -v glslc >/dev/null 2>&1; then
-      echo "Error: --vulkan requested but 'glslc' (shaderc) was not found in PATH."
-      echo "Install Vulkan dev tools (e.g. libvulkan-dev + glslc / vulkan-tools) and re-run."
+    # llama.cpp d2b107c8 fetches & builds Shaderc automatically (no glslc required);
+    # only Vulkan C/C++ headers + loader (e.g. libvulkan-dev / vulkan-headers) are needed.
+    if [ ! -f /usr/include/vulkan/vulkan.h ] \
+       && [ ! -f /usr/local/include/vulkan/vulkan.h ] \
+       && [ ! -f "${VULKAN_SDK:-/nonexistent}/include/vulkan/vulkan.h" ] \
+       && ! (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists vulkan 2>/dev/null); then
+      echo "Error: --vulkan requested but Vulkan development headers (vulkan/vulkan.h) were not found."
+      echo "Install Vulkan dev headers (e.g. 'sudo apt install libvulkan-dev' or set VULKAN_SDK) and re-run."
       exit 1
     fi
     CMAKE_GPU_ARGS=(-DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_HIP=OFF -DGGML_METAL=OFF)
@@ -162,9 +167,18 @@ elif [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
   fi
 fi
 
+if [ "$UNAME_S" = "Darwin" ]; then
+  CMAKE_RPATH='@loader_path'
+else
+  CMAKE_RPATH='$ORIGIN'
+fi
+
 echo ">>> Building StrataMoE-powered llama.cpp ($BACKEND_LABEL)..."
 cmake -S "$LCPP" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_RPATH="$CMAKE_RPATH" \
+  -DCMAKE_INSTALL_RPATH="$CMAKE_RPATH" \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
   -DGGML_NATIVE=ON \
   "${CMAKE_GPU_ARGS[@]}" \
   -DLLAMA_BUILD_TESTS=OFF \
